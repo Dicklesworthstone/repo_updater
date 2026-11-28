@@ -2709,9 +2709,12 @@ before session setup; provide `--test-cmd` for a project-specific or combined
 suite. An explicit command replaces the automatic selection. Other quality
 gate callers retain the existing general detection precedence.
 
-Detection currently chooses npm when `package.json` exists, even beside a Yarn
-or pnpm lockfile. The npm scanner refuses those mixed inputs, so npm's view
-cannot classify a Yarn or pnpm project as current. Their own adapters remain pending.
+Node projects select a manager through `packageManager`, the manager named in
+`devEngines.packageManager`, or root manager files such as `yarn.lock`,
+`pnpm-lock.yaml`, and `package-lock.json`. Conflicting declarations or lockfiles
+produce a failed scan. A standalone `package.json` with no manager declaration
+defaults to npm. Yarn, pnpm, and Bun are detected but cannot yet produce a
+verified dependency preview.
 For a standalone Python `requirements.txt`, RU reads each `name==version` pin and
 queries the indexes configured for `python3 -m pip`. It compares PEP 440
 versions for the active interpreter and platform without installing packages.

@@ -56,7 +56,7 @@ extract_function() {
 }
 
 source <(extract_function "detect_package_managers" "$PROJECT_DIR/ru")
-for scan_function in _dep_scan_error _dep_scan_pip_pins _check_outdated_for_manager check_outdated_deps \
+for scan_function in _resolve_node_manager _dep_scan_error _dep_scan_pip_pins _check_outdated_for_manager check_outdated_deps \
     cmd_dep_update _dep_update_skipped_json _filter_outdated_deps _filter_major_updates \
     validate_ai_session_result detect_test_command detect_dep_update_test_command run_test_gate; do
     source_ru_function "$scan_function"
@@ -626,6 +626,8 @@ assert_dep_scan_result() {
 
 test_dep_scan_npm_contract() {
     (
+        # This test controls the npm transport independently of project selection.
+        _resolve_node_manager() { printf 'npm\tpackage.json\n'; }
         local scan_failures_before=$TF_ASSERTIONS_FAILED
         npm() {
             [[ "$PWD" == "$PROJECT_DIR" && "$*" == 'outdated --json' ]] || return 91
@@ -774,6 +776,57 @@ test_dep_scan_pip_pins() {
         cleanup_test_env
         [[ "$TF_ASSERTIONS_FAILED" -eq "$before" ]]
     )
+}
+
+test_node_manager_selection() {
+    setup_test_env
+    local fixture="$TEMP_DIR/project" before=$TF_ASSERTIONS_FAILED result rc manager
+    mkdir -p "$fixture"
+    (
+        # A wrong-tool invocation leaves an observable trace even though scans
+        # run in command substitutions.
+        npm() { echo called >> "$TEMP_DIR/npm-called"; printf '{}\n'; }
+        local JSON_OUTPUT=true ARGS=(--dry-run "--repo=$fixture")
+        for manager in pnpm yarn; do
+            printf '{"packageManager":"%s@4.0.0"}\n' "$manager" > "$fixture/package.json"
+            result=$(detect_package_managers "$fixture"); rc=$?
+            assert_dep_scan_result "$result" "$rc" 0 ".managers == [\"$manager\"]" "$manager declaration without lock"
+            result=$(cmd_dep_update); rc=$?
+            assert_dep_scan_result "$result" "$rc" 1 \
+                ".results[0].scan.results[0] | .manager == \"$manager\" and .error_code == \"unsupported_scan\"" "$manager selects its own scanner"
+            result=$(check_outdated_deps "$fixture" npm); rc=$?
+            assert_dep_scan_result "$result" "$rc" 3 '.results[0].error_code == "manager_mismatch"' "explicit npm scan rejects $manager"
+        done
+        printf '{"devEngines":{"packageManager":{"name":"pnpm","version":"11.x"}}}\n' > "$fixture/package.json"
+        result=$(detect_package_managers "$fixture"); rc=$?
+        assert_dep_scan_result "$result" "$rc" 0 '.managers == ["pnpm"]' "devEngines manager is honored"
+        local malformed
+        for malformed in false null; do
+            printf '{"devEngines":{"packageManager":%s}}\n' "$malformed" > "$fixture/package.json"
+            result=$(detect_package_managers "$fixture"); rc=$?
+            assert_dep_scan_result "$result" "$rc" 3 '.error_code == "node_manager_unresolved"' "invalid explicit engine manager $malformed"
+        done
+        mkdir -p "$fixture/lock-only"
+        printf '{}\n' > "$fixture/lock-only/package-lock.json"
+        result=$(check_outdated_deps "$fixture/lock-only" npm); rc=$?
+        assert_dep_scan_result "$result" "$rc" 3 '.results[0].error_code == "unsupported_scan"' "npm cannot discover an ancestor manifest for a lockfile-only root"
+        printf '{}\n' > "$fixture/package.json"
+        touch "$fixture/pnpm-lock.yaml"
+        result=$(detect_package_managers "$fixture"); rc=$?
+        assert_dep_scan_result "$result" "$rc" 0 '.managers == ["pnpm"] and .files.pnpm == "pnpm-lock.yaml"' "lockfile selects pnpm"
+        printf '{"packageManager":"npm@10.0.0"}\n' > "$fixture/package.json"
+        result=$(cmd_dep_update); rc=$?
+        assert_dep_scan_result "$result" "$rc" 1 '.failed == 1 and .results[0].error_code == "node_manager_unresolved"' "manifest and lockfile disagreement fails early"
+        printf '{}\n' > "$fixture/package.json"
+        touch "$fixture/yarn.lock"
+        result=$(cmd_dep_update); rc=$?
+        assert_dep_scan_result "$result" "$rc" 1 '.failed == 1 and .results[0].error_code == "node_manager_unresolved"' "competing manager lockfiles fail early"
+        assert_equals false "$(test -e "$TEMP_DIR/npm-called" && echo true || echo false)" "wrong npm tool was never invoked"
+        [[ "$TF_ASSERTIONS_FAILED" -eq "$before" ]]
+    )
+    local result_rc=$?
+    cleanup_test_env
+    return "$result_rc"
 }
 
 test_dep_scan_cargo_workspace_contract() {
@@ -1205,6 +1258,8 @@ test_dep_update_manager_test_selection() {
 
 test_dep_scan_missing_tools_and_partial_results() {
     (
+        # This test controls the npm transport independently of project selection.
+        _resolve_node_manager() { printf 'npm\tpackage.json\n'; }
         local scan_failures_before=$TF_ASSERTIONS_FAILED
         local scan_missing=jq result rc
         npm() { return 42; }
@@ -1249,6 +1304,8 @@ test_dep_scan_missing_tools_and_partial_results() {
 
 test_dep_update_counts_scan_failure() {
     (
+        # This test controls the npm transport independently of project selection.
+        _resolve_node_manager() { printf 'npm\tpackage.json\n'; }
         local scan_failures_before=$TF_ASSERTIONS_FAILED
         # Discovery must work on a machine that has never installed agent tools.
         command() {
@@ -1349,6 +1406,8 @@ test_dep_scan_npm_lockfile_contract() {
 # no project test, completed update or AI session is fabricated.
 test_dep_update_requires_test_command() {
     (
+        # This test controls the npm transport independently of project selection.
+        _resolve_node_manager() { printf 'npm\tpackage.json\n'; }
         local scan_failures_before=$TF_ASSERTIONS_FAILED result rc
         local detection_output='' detection_exit=1 expected_test_command="echo 'No tests configured'"
         local JSON_OUTPUT=true ARGS=(--major --no-push "--repo=$PROJECT_DIR")
@@ -1482,6 +1541,7 @@ main() {
     run_test test_dep_scan_npm_contract
     run_test test_dep_scan_other_manager_contracts
     run_test test_dep_scan_pip_pins
+    run_test test_node_manager_selection
     run_test test_dep_scan_cargo_workspace_contract
     run_test test_cargo_workspace_test_command
     run_test test_dep_update_manager_test_selection

@@ -772,6 +772,59 @@ repo_matches_filter() {
 # Detect which package manager(s) a repository uses for dep-update feature.
 #------------------------------------------------------------------------------
 
+# Choose the Node manager from declarations and root manager-owned files.
+# Print manager<TAB>file on success, return 1 without Node evidence, or print
+# a diagnostic and return 3 if the project inputs disagree or are unreadable.
+_resolve_node_manager() {
+    local repo="$1" declared="" manager="" evidence="" file owner
+    if [[ -e "$repo/package.json" || -L "$repo/package.json" ]]; then
+        if [[ ! -f "$repo/package.json" || -L "$repo/package.json" ]] ||
+           ! declared=$(jq -rse '
+                if length == 1 and (.[0] | type == "object") then .[0] else error("Invalid manifest") end |
+                (if has("packageManager") then .packageManager |
+                    if type == "string" and test("\\A[a-z][a-z0-9-]*@[0-9]+\\.[0-9]+\\.[0-9]+(-[0-9A-Za-z.-]+)?(\\+[0-9A-Za-z.-]+)?\\z")
+                    then split("@")[0] else error("Invalid packageManager") end
+                 else "" end) as $declared |
+                (.devEngines.packageManager) as $dev |
+                (if ((.devEngines | type) != "object" or (.devEngines | has("packageManager") | not)) then ""
+                 elif ($dev | type) == "object" and ($dev.name | type == "string" and test("\\A[a-z][a-z0-9-]*\\z"))
+                 then $dev.name else error("Invalid devEngines.packageManager") end) as $engine |
+                if $declared == "" then $engine elif $engine == "" or $engine == $declared then $declared
+                else error("Conflicting manager declarations") end
+           ' "$repo/package.json" 2>/dev/null); then
+            printf '%s\n' "Cannot read a single unambiguous package manager declaration from package.json"
+            return 3
+        fi
+        case "$declared" in
+            ""|npm|yarn|pnpm|bun) ;;
+            *) printf '%s\n' "Unrecognized Node package manager: $declared"; return 3 ;;
+        esac
+        manager="$declared"
+        evidence=package.json
+    fi
+    for file in package-lock.json npm-shrinkwrap.json yarn.lock .yarnrc.yml pnpm-lock.yaml pnpm-workspace.yaml bun.lock bun.lockb; do
+        [[ -e "$repo/$file" || -L "$repo/$file" ]] || continue
+        if [[ ! -f "$repo/$file" || -L "$repo/$file" ]]; then
+            printf '%s\n' "Cannot verify Node package manager evidence in $file"
+            return 3
+        fi
+        case "$file" in
+            package-lock.json|npm-shrinkwrap.json) owner=npm ;;
+            yarn.lock|.yarnrc.yml) owner=yarn ;;
+            pnpm-lock.yaml|pnpm-workspace.yaml) owner=pnpm ;;
+            bun.lock|bun.lockb) owner=bun ;;
+        esac
+        if [[ -n "$manager" && "$manager" != "$owner" ]]; then
+            printf '%s\n' "Conflicting Node package managers: $manager and $owner ($file)"
+            return 3
+        fi
+        if [[ -z "$manager" && ( -z "$evidence" || "$owner" != npm ) ]]; then evidence="$file"; fi
+        manager="$owner"
+    done
+    [[ -n "$evidence" ]] || return 1
+    printf '%s\t%s\n' "${manager:-npm}" "$evidence"
+}
+
 # Detect package managers in a repository by checking for manifest/lockfiles.
 # Usage: detect_package_managers /path/to/repo
 # Output: JSON to stdout with detected managers and trigger files
@@ -789,18 +842,16 @@ detect_package_managers() {
     local -A files=()
 
     # npm/yarn/pnpm (Node.js)
-    if [[ -f "$repo_path/package.json" ]]; then
-        managers+=("npm")
-        files["npm"]="package.json"
-    elif [[ -f "$repo_path/package-lock.json" ]]; then
-        managers+=("npm")
-        files["npm"]="package-lock.json"
-    elif [[ -f "$repo_path/yarn.lock" ]]; then
-        managers+=("yarn")
-        files["yarn"]="yarn.lock"
-    elif [[ -f "$repo_path/pnpm-lock.yaml" ]]; then
-        managers+=("pnpm")
-        files["pnpm"]="pnpm-lock.yaml"
+    local node_result node_manager node_file node_rc=0
+    node_result=$(_resolve_node_manager "$repo_path") || node_rc=$?
+    if [[ "$node_rc" -eq 0 ]]; then
+        IFS=$'\t' read -r node_manager node_file <<< "$node_result"
+        managers+=("$node_manager")
+        files["$node_manager"]="$node_file"
+    elif [[ "$node_rc" -ne 1 ]]; then
+        jq -cn --arg error "$node_result" \
+            '{managers:[],files:{},error_code:"node_manager_unresolved",error:$error}'
+        return 3
     fi
 
     # pip (Python)
@@ -1653,11 +1704,20 @@ _check_outdated_for_manager() {
 
     case "$manager" in
         npm)
-            # Detection may choose package.json before a different manager's
-            # lockfile. npm's result cannot establish that project's currency.
-            if [[ -e "$repo_path/yarn.lock" || -L "$repo_path/yarn.lock" ||
-                  -e "$repo_path/pnpm-lock.yaml" || -L "$repo_path/pnpm-lock.yaml" ]]; then
-                _dep_scan_error "$manager" unsupported_scan "A Yarn or pnpm lockfile requires its own dependency scanner"
+            # Recheck ownership even for a caller selecting a manager directly.
+            local selection selected node_rc=0
+            selection=$(_resolve_node_manager "$repo_path") || node_rc=$?
+            if [[ "$node_rc" -ne 0 ]]; then
+                _dep_scan_error npm node_manager_unresolved "${selection:-No Node package manifest or lockfile found}"
+                return 3
+            fi
+            selected=${selection%%$'\t'*}
+            if [[ "$selected" != npm ]]; then
+                _dep_scan_error npm manager_mismatch "This project selects $selected; npm cannot report its dependency state"
+                return 3
+            fi
+            if [[ "$selection" != $'npm\tpackage.json' ]]; then
+                _dep_scan_error npm unsupported_scan "A root package.json is required for npm dependency discovery"
                 return 3
             fi
             tool=npm
@@ -4041,7 +4101,11 @@ cmd_dep_update() {
         '); then
             log_error "Could not detect package managers in $repo_name"
             ((failed++))
-            results+=("$(jq -cn --arg repo "$repo_path" '{repo:$repo,status:"failed",error:"Package manager detection failed"}')")
+            results+=("$(jq -cn --arg repo "$repo_path" --arg details "$managers_json" '
+                ($details | try fromjson catch null) as $cause |
+                if ($cause | type) == "object" and $cause.error_code == "node_manager_unresolved"
+                then {repo:$repo,status:"failed",error_code:$cause.error_code,error:$cause.error}
+                else {repo:$repo,status:"failed",error:"Package manager detection failed"} end')")
             continue
         fi
         if [[ "$managers_array" == "[]" ]]; then
