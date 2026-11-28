@@ -25853,7 +25853,7 @@ detect_main_pollution() {
     local branch="$3"
 
     local ahead
-    ahead=$(git -C "$repo_path" rev-list --count "${upstream_remote}/${branch}..${branch}" 2>/dev/null) || return 1
+    ahead=$(git -C "$repo_path" rev-list --count "refs/remotes/${upstream_remote}/${branch}..refs/heads/${branch}" 2>/dev/null) || return 1
     [[ "$ahead" -gt 0 ]]
 }
 
@@ -25863,6 +25863,7 @@ detect_main_pollution() {
 # Args:
 #   $1 - Repository path
 #   $2 - Branch name to rescue
+#   $3 - Exact commit inspected by the caller (optional)
 #
 # Outputs:
 #   Rescue branch name on stdout
@@ -25878,7 +25879,7 @@ create_rescue_branch() {
     timestamp=$(date -u +%Y%m%d_%H%M%S)
     local rescue_name="rescue/${branch}_${timestamp}"
 
-    if git -C "$repo_path" branch "$rescue_name" "$branch" 2>/dev/null; then
+    if git -C "$repo_path" branch "$rescue_name" "${3:-refs/heads/$branch}" 2>/dev/null; then
         echo "$rescue_name"
         return 0
     fi
@@ -26353,7 +26354,7 @@ cmd_fork_clean() {
             # Missing before state occurs only before any local branch operation.
             [[ -z "$_fc_before" ]] && _fc_before="$_fc_after"
             if _fc_removed=$(git -C "$_fc_path" rev-list --count "$_fc_after..$_fc_before" 2>/dev/null) &&
-               _fc_retained=$(git -C "$_fc_path" rev-list --count "${upstream_remote}/${_fc_branch}..$_fc_after" 2>/dev/null); then
+               _fc_retained=$(git -C "$_fc_path" rev-list --count "refs/remotes/${upstream_remote}/${_fc_branch}..$_fc_after" 2>/dev/null); then
                 _fc_details=$(printf '{"before_sha":"%s","after_sha":"%s","removed_commits":%d,"retained_commits":%d,"counts_available":true}' "$_fc_before" "$_fc_after" "$_fc_removed" "$_fc_retained")
                 removed_total=$((removed_total + _fc_removed))
                 retained_total=$((retained_total + _fc_retained))
@@ -26410,14 +26411,18 @@ cmd_fork_clean() {
             record_fork_clean_result "$repo_id" failed "unknown upstream branch" "$local_path"
             continue
         fi
-        if ! before_sha=$(git -C "$local_path" rev-parse "$up_branch"); then
+        local branch_ref="refs/heads/$up_branch" upstream_ref="refs/remotes/$upstream_remote/$up_branch"
+        local upstream_sha ahead
+        if ! before_sha=$(git -C "$local_path" rev-parse --verify "$branch_ref^{commit}") ||
+           ! upstream_sha=$(git -C "$local_path" rev-parse --verify "$upstream_ref^{commit}") ||
+           ! ahead=$(git -C "$local_path" rev-list --count "$upstream_sha..$before_sha" --); then
             failed=$((failed + 1))
-            record_fork_clean_result "$repo_id" failed "cannot inspect original branch" "$local_path"
+            record_fork_clean_result "$repo_id" failed "cannot compare local and upstream branches" "$local_path"
             continue
         fi
 
         # Check if polluted
-        if ! detect_main_pollution "$local_path" "$upstream_remote" "$up_branch"; then
+        if [[ "$ahead" == 0 ]]; then
             log_verbose "$repo_id is clean (no local commits on $up_branch)"
             skipped=$((skipped + 1))
             record_fork_clean_result "$repo_id" clean "no pollution" "$local_path"
@@ -26432,8 +26437,6 @@ cmd_fork_clean() {
             continue
         fi
 
-        local ahead
-        ahead=$(git -C "$local_path" rev-list --count "${upstream_remote}/${up_branch}..${up_branch}" 2>/dev/null || echo "?")
         if [[ "$DRY_RUN" == "true" ]]; then
             local action_desc="fast-forward while preserving local commits"
             [[ "$do_reset" == "true" ]] && action_desc="hard reset"
@@ -26446,7 +26449,7 @@ cmd_fork_clean() {
         # Create rescue branch before any destructive operation
         if [[ "$no_rescue" != "true" ]]; then
             local rescue_branch
-            if rescue_branch=$(create_rescue_branch "$local_path" "$up_branch"); then
+            if rescue_branch=$(create_rescue_branch "$local_path" "$up_branch" "$before_sha"); then
                 log_success "$repo_id: rescue branch created: $rescue_branch"
                 rescued=$((rescued + 1))
             else
@@ -26457,42 +26460,38 @@ cmd_fork_clean() {
             fi
         fi
 
-        # Switch to default branch if needed
-        local current_branch
-        current_branch=$(git -C "$local_path" symbolic-ref --short HEAD 2>/dev/null || echo "")
-        if [[ "$current_branch" != "$up_branch" ]]; then
-            if ! git -C "$local_path" checkout "$up_branch" --quiet 2>/dev/null; then
-                log_warn "Failed to checkout $up_branch for $repo_id"
-                failed=$((failed + 1))
-                record_fork_clean_result "$repo_id" failed "checkout failed" "$local_path"
-                continue
-            fi
+        # A rescue branch captures the inspected tip. Recheck it before acting.
+        local current_tip
+        if ! current_tip=$(git -C "$local_path" rev-parse --verify "$branch_ref^{commit}") ||
+           [[ "$current_tip" != "$before_sha" ]]; then
+            log_error "$repo_id: $up_branch changed during inspection"
+            failed=$((failed + 1))
+            record_fork_clean_result "$repo_id" failed "branch changed before cleanup" "$local_path"
+            continue
         fi
-
-        # Reset to upstream
-        local clean_ok="false"
-        if [[ "$do_reset" == "true" ]]; then
-            # Hard reset — requires --force
-            if git -C "$local_path" reset --hard "${upstream_remote}/${up_branch}" --quiet 2>/dev/null; then
-                clean_ok="true"
+        local current_ref clean_ok=false
+        current_ref=$(git -C "$local_path" symbolic-ref --quiet HEAD 2>/dev/null) || current_ref=""
+        if [[ "$current_ref" == "$branch_ref" ]]; then
+            if [[ "$do_reset" == true ]]; then
+                git -C "$local_path" reset --hard --quiet "$upstream_sha" && clean_ok=true
+            else
+                git -C "$local_path" merge --ff-only --quiet "$upstream_sha" && clean_ok=true
             fi
+        elif [[ "$do_reset" == true ]]; then
+            # Update the off-checkout branch without touching HEAD or the index.
+            # Git also refuses to move a branch checked out in another worktree.
+            git -C "$local_path" branch --force -- "$up_branch" "$upstream_sha" && clean_ok=true
         else
-            # Default: ff-only merge to upstream (non-destructive)
-            if git -C "$local_path" merge --ff-only "${upstream_remote}/${up_branch}" --quiet 2>/dev/null; then
-                clean_ok="true"
-            fi
-        fi
-
-        # Restore original branch if different
-        if [[ "$current_branch" != "$up_branch" && -n "$current_branch" ]]; then
-            git -C "$local_path" checkout "$current_branch" --quiet 2>/dev/null || true
+            # The ahead count is positive. An ff-only merge can succeed only
+            # when upstream is already an ancestor, which leaves the tip intact.
+            git -C "$local_path" merge-base --is-ancestor "$upstream_sha" "$before_sha" && clean_ok=true
         fi
 
         if [[ "$clean_ok" == "true" ]]; then
             local after_sha removed retained
-            if ! after_sha=$(git -C "$local_path" rev-parse "$up_branch") ||
+            if ! after_sha=$(git -C "$local_path" rev-parse --verify "$branch_ref^{commit}") ||
                ! removed=$(git -C "$local_path" rev-list --count "$after_sha..$before_sha") ||
-               ! retained=$(git -C "$local_path" rev-list --count "${upstream_remote}/${up_branch}..$after_sha"); then
+               ! retained=$(git -C "$local_path" rev-list --count "$upstream_sha..$after_sha"); then
                 failed=$((failed + 1))
                 record_fork_clean_result "$repo_id" failed "cannot verify resulting branch" "$local_path"
                 continue
@@ -26500,7 +26499,7 @@ cmd_fork_clean() {
             if [[ "$do_push" == "true" ]]; then
                 local -a push_options=()
                 [[ "$do_reset" == "true" ]] && push_options+=(--force-with-lease)
-                if ! git -C "$local_path" push origin "$up_branch" ${push_options[@]+"${push_options[@]}"} --quiet; then
+                if ! git -C "$local_path" push --quiet ${push_options[@]+"${push_options[@]}"} origin "$after_sha:$branch_ref"; then
                     log_warn "Failed to push $repo_id to origin"
                     failed=$((failed + 1))
                     record_fork_clean_result "$repo_id" failed "local operation completed; push failed" "$local_path"

@@ -274,6 +274,36 @@ test_reset_with_force() {
     e2e_cleanup
 }
 
+test_reset_uses_exact_refs_from_detached_checkout() {
+    e2e_setup
+    mkdir -p "$E2E_TEMP_DIR/remotes"
+    local UPSTREAM_DIR ORIGIN_DIR LOCAL_DIR
+    setup_fork_env shadowrepo
+    add_local_commit "$LOCAL_DIR" 'local commit to rescue'
+    local before upstream detached rescue out rc=0
+    before=$(git -C "$LOCAL_DIR" rev-parse refs/heads/main)
+    upstream=$(git -C "$UPSTREAM_DIR" rev-parse refs/heads/main)
+    git -C "$LOCAL_DIR" push -q origin refs/heads/main:refs/heads/main
+    git -C "$LOCAL_DIR" checkout -q --detach "$upstream"
+    git -C "$LOCAL_DIR" -c user.name=Fixture -c user.email=fixture@example.org commit --allow-empty -qm 'detached work'
+    detached=$(git -C "$LOCAL_DIR" rev-parse HEAD)
+    git -C "$LOCAL_DIR" tag main "$detached"
+    git -C "$LOCAL_DIR" tag upstream/main "$before"
+    init_fork_config test_owner/shadowrepo
+
+    out=$("$E2E_RU_SCRIPT" fork-clean --reset --force --push --no-fetch --json 2> "$E2E_LOG_DIR/shadow.stderr") || rc=$?
+    assert_equals 0 "$rc" "Reset can publish the precise branch despite shadowing tags"
+    assert_equals "$upstream" "$(git -C "$LOCAL_DIR" rev-parse refs/heads/main)" "Local branch moves to the upstream branch"
+    assert_equals "$upstream" "$(git -C "$ORIGIN_DIR" rev-parse refs/heads/main)" "Receiver contains the exact reset target"
+    assert_equals "$detached" "$(git -C "$LOCAL_DIR" rev-parse HEAD)" "Detached work stays checked out"
+    assert_equals '' "$(git -C "$LOCAL_DIR" symbolic-ref --quiet HEAD)" "HEAD remains detached"
+    assert_equals "$detached" "$(git -C "$LOCAL_DIR" rev-parse refs/tags/main)" "Same-named tag is preserved"
+    rescue=$(git -C "$LOCAL_DIR" for-each-ref --format='%(objectname)' refs/heads/rescue/)
+    assert_equals "$before" "$rescue" "Rescue points at the actual pre-reset branch tip"
+    assert_equals "$before $upstream 1" "$(jq -r '.data.results[0] | "\(.before_sha) \(.after_sha) \(.removed_commits)"' <<< "$out")" "Published evidence matches real revisions"
+    e2e_cleanup
+}
+
 test_dirty_working_tree_skipped() {
     e2e_setup
     mkdir -p "$E2E_TEMP_DIR/remotes"
@@ -396,6 +426,7 @@ run_test test_clean_repo_skipped
 run_test test_dry_run_no_changes
 run_test test_reset_requires_force
 run_test test_reset_with_force
+run_test test_reset_uses_exact_refs_from_detached_checkout
 run_test test_dirty_working_tree_skipped
 run_test test_diverged_default_preserves_history
 run_test test_push_failure_is_not_success
