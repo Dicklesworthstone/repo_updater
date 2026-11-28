@@ -668,6 +668,81 @@ test_is_repo_completed_last_item() {
     trap - EXIT
 }
 
+test_checkpoint_roundtrips_path_bytes() {
+    setup_test_env
+    local -a completed=("$TEMP_DIR/work,alt" "$TEMP_DIR/quote\"and]slash\\n" "$TEMP_DIR/"$'multi\nline\tname')
+    local -a pending=("$TEMP_DIR/work" "$TEMP_DIR/wait,[one]")
+    save_sync_state in_progress completed pending
+    load_sync_state
+    assert_equals 3 "${#SYNC_COMPLETED[@]}" "Commas in a checkout do not create extra completed entries"
+    assert_equals 2 "${#SYNC_PENDING[@]}" "Punctuation preserves the pending count"
+    local i
+    for i in "${!completed[@]}"; do
+        assert_equals "${completed[i]}" "${SYNC_COMPLETED[i]:-}" "Completed path $i survives checkpoint encoding"
+    done
+    for i in "${!pending[@]}"; do
+        assert_equals "${pending[i]}" "${SYNC_PENDING[i]:-}" "Pending path $i survives checkpoint encoding"
+    done
+    assert_fails "A prefix of a completed path remains pending" is_repo_completed "$TEMP_DIR/work"
+    cleanup_test_env
+}
+
+test_checkpoint_rejects_partial_or_ambiguous_json() {
+    setup_test_env
+    local filename="$RU_STATE_DIR/sync_state.json"
+    local compact='{"pending":[],"completed":["known"],"status":"in_progress","run_id":"test","config_hash":"hash"}'
+    printf '%s\n' "$compact" > "$filename"
+    assert_success "Older compact JSON with reordered keys loads" load_sync_state
+    assert_equals known "${SYNC_COMPLETED[0]:-}" "Compact checkpoint retains the exact path"
+    local bad
+    for bad in "${compact%?}" "${compact}[extra]" '{"run_id":"test","status":"failed","config_hash":"hash","completed":["wrong"],"pending":[],"completed":[]}'; do
+        printf '%s\n' "$bad" > "$filename"
+        assert_fails "Incomplete or ambiguous JSON cannot publish completions" load_sync_state
+        assert_equals known "${SYNC_COMPLETED[0]:-}" "Refused checkpoint leaves existing progress intact"
+    done
+    cleanup_test_env
+}
+
+test_parallel_worker_does_not_checkpoint_incomplete_results() {
+    setup_test_env
+    local probe_rc=0
+    (
+        local fn
+        for fn in mktemp_dir run_parallel_sync write_result; do
+            source <(sed -n "/^$fn()/,/^}/p" "$PROJECT_DIR/ru")
+        done
+        local mode rc row
+        local -a jobs_in=(owner/repo)
+        RESULTS_FILE="$TEMP_DIR/results"
+        RESULTS_LOCK_DIR=""
+        PROJECTS_DIR="$TEMP_DIR/projects"
+        LAYOUT=flat UPDATE_STRATEGY=ff-only AUTOSTASH=false
+        CLONE_ONLY=false PULL_ONLY=false FETCH_REMOTES=false SYNC_INTERRUPTED=false
+        checkpoint_completed_sync_repo() { : > "$TEMP_DIR/unexpected-completion"; }
+        process_single_repo_worker() {
+            case "$mode" in
+                crash) kill -KILL "$BASHPID" ;;
+                empty) : ;;
+                short_write) printf '%s' '{"repo":"owner/repo","action":"pull","status":"current","duration":0' > "$RESULTS_FILE" ;;
+                multiple) write_result owner/repo pull current 0; write_result owner/repo pull current 0 ;;
+                failed_after_receipt) write_result owner/repo pull current 0; return 1 ;;
+            esac
+        }
+        for mode in crash empty short_write multiple failed_after_receipt; do
+            : > "$RESULTS_FILE"
+            rc=0
+            run_parallel_sync jobs_in 1 || rc=$?
+            row=$(cat "$RESULTS_FILE")
+            if [[ "$rc" != 3 || -e "$TEMP_DIR/unexpected-completion" || "$row" != *'"status":"failed"'* || "$row" == *$'\n'* ]]; then
+                printf 'Unexpected %s worker outcome (exit %s): %s\n' "$mode" "$rc" "$row" >&2
+                exit 1
+            fi
+        done
+    ) || probe_rc=$?
+    assert_equals 0 "$probe_rc" "Crashes and incomplete worker records remain pending and report one failure each"
+    cleanup_test_env
+}
+
 #==============================================================================
 # Run All Tests
 #==============================================================================
@@ -696,6 +771,9 @@ run_test test_save_sync_state_handles_empty_arrays
 run_test test_save_sync_state_preserves_run_id
 run_test test_save_sync_state_generates_run_id_if_missing
 run_test test_save_sync_state_roundtrip
+run_test test_checkpoint_roundtrips_path_bytes
+run_test test_checkpoint_rejects_partial_or_ambiguous_json
+run_test test_parallel_worker_does_not_checkpoint_incomplete_results
 
 # cleanup_sync_state
 run_test test_cleanup_sync_state_removes_file

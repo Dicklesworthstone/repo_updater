@@ -242,6 +242,7 @@ RESULTS_LOCK_DIR=""
 RESUME="false"
 RESTART="false"
 SYNC_INTERRUPTED="false"
+SYNC_OWNED_LOCK=""
 
 # Init command options
 INIT_EXAMPLE="false"
@@ -10712,34 +10713,83 @@ load_sync_state() {
         return 1
     fi
 
-    # Parse JSON state file (using pure bash - no jq dependency)
-    local content
-    content=$(<"$state_file")
-
-    # Extract fields using grep/sed (simple JSON structure)
-    SYNC_RUN_ID=$(echo "$content" | grep -o '"run_id"[[:space:]]*:[[:space:]]*"[^"]*"' | sed 's/.*: *"\([^"]*\)"/\1/')
-    SYNC_STATUS=$(echo "$content" | grep -o '"status"[[:space:]]*:[[:space:]]*"[^"]*"' | sed 's/.*: *"\([^"]*\)"/\1/')
-    SYNC_CONFIG_HASH=$(echo "$content" | grep -o '"config_hash"[[:space:]]*:[[:space:]]*"[^"]*"' | sed 's/.*: *"\([^"]*\)"/\1/')
-
-    # Extract completed array (comma-separated inside brackets)
-    local completed_str
-    completed_str=$(echo "$content" | grep -o '"completed"[[:space:]]*:[[:space:]]*\[[^]]*\]' | sed 's/.*\[\([^]]*\)\]/\1/')
-    SYNC_COMPLETED=()
-    if [[ -n "$completed_str" ]]; then
-        while IFS= read -r item; do
-            [[ -n "$item" ]] && SYNC_COMPLETED+=("$item")
-        done < <(echo "$completed_str" | tr ',' '\n' | sed 's/[[:space:]]*"\([^"]*\)".*/\1/' | grep -v '^$')
-    fi
-
-    # Extract pending array
-    local pending_str
-    pending_str=$(echo "$content" | grep -o '"pending"[[:space:]]*:[[:space:]]*\[[^]]*\]' | sed 's/.*\[\([^]]*\)\]/\1/')
-    SYNC_PENDING=()
-    if [[ -n "$pending_str" ]]; then
-        while IFS= read -r item; do
-            [[ -n "$item" ]] && SYNC_PENDING+=("$item")
-        done < <(echo "$pending_str" | tr ',' '\n' | sed 's/[[:space:]]*"\([^"]*\)".*/\1/' | grep -v '^$')
-    fi
+    # Checkpoints are flat objects with string fields and two arrays of paths.
+    # Consume complete tokens so punctuation inside a path stays part of it.
+    local rest field encoded value escaped is_array
+    local object_start='^[[:space:]]*\{[[:space:]]*'
+    local object_end='^\}[[:space:]]*$'
+    local key='^"(run_id|status|config_hash|results_file|completed|pending)"[[:space:]]*:[[:space:]]*'
+    local string='^"(([^"\\[:cntrl:]]|\\["\\/bfnrt])*)"[[:space:]]*'
+    local array_start='^\[[[:space:]]*' array_end='^\][[:space:]]*' comma='^,[[:space:]]*'
+    local -A seen=() scalars=()
+    local -a completed=() pending=()
+    rest=$(<"$state_file") || return 1
+    [[ "$rest" =~ $object_start ]] || return 1
+    rest="${rest#"${BASH_REMATCH[0]}"}"
+    while :; do
+        [[ "$rest" =~ $key ]] || return 1
+        field=${BASH_REMATCH[1]}
+        rest="${rest#"${BASH_REMATCH[0]}"}"
+        [[ -z "${seen[$field]:-}" ]] || return 1
+        seen[$field]=1
+        is_array=false
+        if [[ "$field" == completed || "$field" == pending ]]; then
+            [[ "$rest" =~ $array_start ]] || return 1
+            rest="${rest#"${BASH_REMATCH[0]}"}"
+            is_array=true
+        fi
+        if [[ "$is_array" == true && "$rest" =~ $array_end ]]; then
+            rest="${rest#"${BASH_REMATCH[0]}"}"
+        else
+            while :; do
+                [[ "$rest" =~ $string ]] || return 1
+                encoded=${BASH_REMATCH[1]}
+                rest="${rest#"${BASH_REMATCH[0]}"}"
+                value=""
+                # Decode the same escapes that json_escape writes. In particular,
+                # a literal backslash followed by n must survive as two bytes.
+                while [[ "$encoded" == *\\* ]]; do
+                    value+="${encoded%%\\*}"
+                    encoded="${encoded#*\\}"
+                    case "${encoded:0:1}" in
+                        '"'|\\|/) escaped=${encoded:0:1} ;;
+                        n) escaped=$'\n' ;;
+                        t) escaped=$'\t' ;;
+                        r) escaped=$'\r' ;;
+                        b) escaped=$'\b' ;;
+                        f) escaped=$'\f' ;;
+                    esac
+                    value+="$escaped"
+                    encoded="${encoded:1}"
+                done
+                value+="$encoded"
+                case "$field" in
+                    completed) completed+=("$value") ;;
+                    pending) pending+=("$value") ;;
+                    *) scalars[$field]="$value"; break ;;
+                esac
+                if [[ "$rest" =~ $array_end ]]; then
+                    rest="${rest#"${BASH_REMATCH[0]}"}"
+                    break
+                fi
+                [[ "$rest" =~ $comma ]] || return 1
+                rest="${rest#"${BASH_REMATCH[0]}"}"
+            done
+        fi
+        [[ "$rest" =~ $object_end ]] && break
+        [[ "$rest" =~ $comma ]] || return 1
+        rest="${rest#"${BASH_REMATCH[0]}"}"
+    done
+    # Publish only a fully parsed checkpoint. An invalid file cannot mark a
+    # repository complete, so the caller can safely recheck the configured list.
+    for field in run_id status config_hash completed pending; do
+        [[ -n "${seen[$field]:-}" ]] || return 1
+    done
+    SYNC_RUN_ID="${scalars[run_id]}"
+    SYNC_STATUS="${scalars[status]}"
+    SYNC_CONFIG_HASH="${scalars[config_hash]}"
+    SYNC_COMPLETED=("${completed[@]+"${completed[@]}"}")
+    SYNC_PENDING=("${pending[@]+"${pending[@]}"}")
 
     return 0
 }
@@ -12083,7 +12133,11 @@ cmd_sync() {
             pending_repos=("${repos[@]}")
         fi
     else
-        # No state file - fresh start
+        if [[ -f "$(get_sync_state_file)" ]]; then
+            log_warn "Unreadable or invalid sync checkpoint; rechecking all destinations"
+        fi
+        SYNC_COMPLETED=()
+        SYNC_RUN_ID=""
         pending_repos=("${repos[@]}")
     fi
 
