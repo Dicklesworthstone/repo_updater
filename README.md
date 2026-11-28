@@ -1728,6 +1728,11 @@ ru review --max-runtime=30 --plan
 ru review --skip-days=14 --plan
 ```
 
+The review scheduler checks `--max-runtime` while agents are active and before
+starting another session. When the deadline expires, it stops active sessions,
+saves unfinished repositories for `ru review --resume`, and exits with code 5.
+A failure to stop a session or save its state gives exit code 3.
+
 ### Review Analytics
 
 View statistics on past reviews:

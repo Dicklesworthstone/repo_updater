@@ -15495,10 +15495,22 @@ local_driver_get_session_state() {
 # Local driver: Stop/kill a session gracefully
 local_driver_stop_session() {
     local session_id="$1"
+    [[ -n "$session_id" ]] || return 1
 
-    # Kill tmux session
-    tmux kill-session -t "$session_id" 2>/dev/null || true
-
+    # Exact targeting prevents a vanished session from matching a longer name.
+    tmux kill-session -t "=$session_id" 2>/dev/null && return 0
+    local observed_sessions name
+    observed_sessions=$(LC_ALL=C tmux list-sessions -F '#{session_name}' 2>&1) || {
+        # tmux uses exit 1 for absent servers and for connection errors.
+        [[ $? == 1 && "$observed_sessions" != *$'\n'* ]] || return 1
+        case "$observed_sessions" in
+            'no server running on /'?*|'error connecting to /'?*' (No such file or directory)') return 0 ;;
+            *) return 1 ;;
+        esac
+    }
+    while IFS= read -r name; do
+        [[ "$name" == "$session_id" ]] && return 1
+    done < <(printf '%s\n' "$observed_sessions")
     return 0
 }
 
@@ -16969,6 +16981,17 @@ declare -g COST_BUDGET_REPOS_PROCESSED=0
 declare -g COST_BUDGET_QUESTIONS_ASKED=0
 declare -g COST_BUDGET_START_TIME=0
 
+check_review_runtime() {
+    [[ -n "${REVIEW_MAX_RUNTIME:-}" ]] || return 0
+    local limit=$((10#$REVIEW_MAX_RUNTIME)) now
+    (( limit > 0 )) || return 0
+    now=$(date +%s) || return 1
+    if (( (now - COST_BUDGET_START_TIME) / 60 >= limit )); then
+        log_warn "Cost budget: max runtime (${REVIEW_MAX_RUNTIME}m) reached"
+        return 1
+    fi
+}
+
 # Check if cost budget allows continuing
 # Uses REVIEW_MAX_REPOS, REVIEW_MAX_RUNTIME, REVIEW_MAX_QUESTIONS
 # Returns:
@@ -16982,16 +17005,7 @@ check_cost_budget() {
         fi
     fi
 
-    # Check runtime limit (in minutes)
-    if [[ -n "${REVIEW_MAX_RUNTIME:-}" && "${REVIEW_MAX_RUNTIME:-0}" -gt 0 ]]; then
-        local now elapsed_minutes
-        now=$(date +%s)
-        elapsed_minutes=$(( (now - COST_BUDGET_START_TIME) / 60 ))
-        if [[ $elapsed_minutes -ge $REVIEW_MAX_RUNTIME ]]; then
-            log_warn "Cost budget: max runtime (${REVIEW_MAX_RUNTIME}m) reached"
-            return 1
-        fi
-    fi
+    check_review_runtime || return 1
 
     # Check questions limit
     if [[ -n "${REVIEW_MAX_QUESTIONS:-}" && "${REVIEW_MAX_QUESTIONS:-0}" -gt 0 ]]; then
@@ -17277,6 +17291,11 @@ review_orchestration_is_done() {
 
 review_orchestration_tick() {
     [[ "$ORCH_INITIALIZED" == "true" ]] || return 0
+    # A deadline also applies when every repository has already started.
+    # Returning through finalize stops active drivers and checkpoints their work.
+    if ! review_orchestration_is_done; then
+        check_review_runtime || return 5
+    fi
 
     # Refresh governor state to honor rate limits before starting sessions.
     if declare -f governor_update &>/dev/null; then
@@ -17302,12 +17321,17 @@ review_orchestration_tick() {
 
     # Start new sessions if capacity and pause state allow
     while can_start_new_session "${#ORCH_ACTIVE_SESSIONS[@]}" && [[ ${#ORCH_PENDING_REPOS[@]} -gt 0 ]]; do
+        check_cost_budget || break
         if start_next_queued_session ORCH_ACTIVE_SESSIONS ORCH_PENDING_REPOS ORCH_REPO_ITEMS; then
             increment_repos_processed
         else
             break
         fi
     done
+
+    if [[ ${#ORCH_ACTIVE_SESSIONS[@]} -gt 0 ]]; then
+        check_review_runtime || return 5
+    fi
 
     # Monitor active sessions (snapshot keys so unsets never mutate iteration)
     local active_keys="" repo_id=""
@@ -17423,12 +17447,7 @@ review_orchestration_tick() {
 }
 
 review_orchestration_finalize() {
-    local forced_exit="${1:-0}"
-
-    if [[ -n "$ORCH_LOCK_FILE" ]]; then
-        rm -f "$ORCH_LOCK_FILE"
-        ORCH_LOCK_FILE=""
-    fi
+    local forced_exit="${1:-0}" shutdown_failed=false
 
     # Stop any still-running sessions if exiting early (e.g., dashboard quit / interrupt)
     if [[ ${#ORCH_ACTIVE_SESSIONS[@]} -gt 0 ]]; then
@@ -17437,7 +17456,15 @@ review_orchestration_finalize() {
         while IFS= read -r repo_id; do
             [[ -z "$repo_id" ]] && continue
             local sid="${ORCH_ACTIVE_SESSIONS[$repo_id]:-}"
-            [[ -n "$sid" ]] && driver_stop_session "$sid" 2>/dev/null || true
+            if driver_stop_session "$sid"; then
+                if ! update_review_state ".repos[\"$repo_id\"].status = \"pending\" | del(.repos[\"$repo_id\"].session_id)"; then
+                    log_error "Could not record the stopped review session for $repo_id"
+                    shutdown_failed=true
+                fi
+            else
+                log_error "Could not stop review session $sid for $repo_id"
+                shutdown_failed=true
+            fi
         done < <(printf "%s\n" "$active_keys")
     fi
 
@@ -17475,11 +17502,20 @@ review_orchestration_finalize() {
     local n_act=${#ORCH_ACTIVE_SESSIONS[@]}
     local n_rem=$((n_pend + n_def + n_act))
 
+    if [[ "$shutdown_failed" == true ]]; then final_code=3; fi
     if [[ "$final_code" -ne 0 ]]; then
-        review_save_orchestration_checkpoint || true
+        if ! review_save_orchestration_checkpoint; then
+            log_error "Could not checkpoint unfinished reviews"
+            final_code=3
+        fi
         log_warn "Orchestration finished with exit code $final_code ($n_done completed, $n_fail failed, $n_rem pending)"
     else
         log_success "Orchestration complete: $n_done repos processed"
+    fi
+
+    if [[ -n "$ORCH_LOCK_FILE" ]]; then
+        rm -f "$ORCH_LOCK_FILE"
+        ORCH_LOCK_FILE=""
     fi
 
     ORCH_INITIALIZED="false"
@@ -17496,14 +17532,15 @@ run_review_orchestration() {
         return "$init_rc"
     fi
 
+    local tick_rc=0
     while ! review_orchestration_is_done; do
-        review_orchestration_tick
+        review_orchestration_tick || { tick_rc=$?; break; }
         if ! review_orchestration_is_done; then
             sleep "$poll_interval"
         fi
     done
 
-    review_orchestration_finalize 0
+    review_orchestration_finalize "$tick_rc"
 }
 
 #------------------------------------------------------------------------------
@@ -18321,12 +18358,8 @@ ntm_driver_get_session_state() {
 
 # ntm driver: Stop a session
 ntm_driver_stop_session() {
-    local session_id="$1"
-    if tmux has-session -t "$session_id" 2>/dev/null; then
-        tmux kill-session -t "$session_id" 2>/dev/null
-        return $?
-    fi
-    return 0
+    # ntm review sessions are owned by the same tmux server as local reviews.
+    local_driver_stop_session "$1"
 }
 
 # ntm driver: Interrupt/pause a session
@@ -20532,7 +20565,11 @@ run_dashboard() {
     while [[ "${DASHBOARD_STATE[running]}" == "true" ]]; do
         # Advance live orchestration if callback is wired
         if [[ -n "${DASHBOARD_TICK_CALLBACK:-}" ]] && declare -f "$DASHBOARD_TICK_CALLBACK" &>/dev/null; then
-            "$DASHBOARD_TICK_CALLBACK" || true
+            "$DASHBOARD_TICK_CALLBACK" || {
+                dashboard_record_exit_code "$?"
+                DASHBOARD_STATE[running]=false
+                break
+            }
         fi
 
         local now

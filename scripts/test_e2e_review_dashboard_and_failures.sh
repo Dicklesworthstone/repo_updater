@@ -58,7 +58,8 @@ create_tracking_mock_tmux() {
         "  has-session) exit 0 ;;" \
         "  list-panes) echo \"1\"; exit 0 ;;" \
         "  list-sessions) exit 0 ;;" \
-        "  send-keys|kill-session) exit 0 ;;" \
+        "  kill-session) printf '%s\\n' \"\${2:-}\" >> \"$spawn_log.stops\"; exit 0 ;;" \
+        "  send-keys) exit 0 ;;" \
         "  -V) echo \"tmux 3.4\"; exit 0 ;;" \
         "  *) exit 0 ;;" \
         "esac" > "$mock_bin/tmux"
@@ -235,6 +236,40 @@ test_session_failure_preserves_nonzero_exit_checkpoint_and_digest_isolation() {
 #------------------------------------------------------------------------------
 # Test 2: Missing plan fails and --resume skips completed repo and retries failed repo
 #------------------------------------------------------------------------------
+test_runtime_limit_stops_last_active_repo() {
+    log_test_start "e2e: deadline stops an active review after its queue empties"
+    require_review_tools || return 0
+    setup_review_env 1
+    local spawn="$E2E_TEMP_DIR/started" clock_bin="$E2E_TEMP_DIR/clock" rc=0
+    create_tracking_mock_tmux "$spawn"
+    mkdir -p "$clock_bin"
+    # Advance only ru's budget clock, after the actual session launch.
+    cat > "$clock_bin/date" <<'CLOCK'
+#!/usr/bin/env bash
+if [[ "${1:-}" == +%s ]]; then
+    if [[ -s "$REVIEW_TEST_STARTED" ]]; then echo 1700000060; else echo 1700000000; fi
+else
+    exec "$REVIEW_TEST_DATE" "$@"
+fi
+CLOCK
+    chmod +x "$clock_bin/date"
+    local output="$E2E_LOG_DIR/deadline.json" checkpoint="$RU_STATE_DIR/review/review-checkpoint.json"
+    REVIEW_TEST_STARTED="$spawn" REVIEW_TEST_DATE="$(command -v date)" PATH="$clock_bin:$PATH" \
+        "$E2E_RU_SCRIPT" review --mode=local --plan --parallel=1 --max-runtime=1 --non-interactive --json \
+        > "$output" 2> "$E2E_LOG_DIR/deadline.stderr" &
+    local pid=$!
+    wait_pid "$pid" 30 || rc=$?
+    assert_equals 5 "$rc" "Run exits interrupted at its runtime limit"
+    assert_equals 'interrupted' "$(jq -r '.data.status' "$output")" "Machine output reports the interruption"
+    assert_equals 'pending' "$(jq -r '.data.repos["owner/repo0"].status' "$output")" "Stopped review is no longer running"
+    assert_file_exists "$spawn.stops" "Driver was told to stop"
+    assert_not_empty "$(cat "$spawn")" "A real review session dispatch reached tmux"
+    assert_equals "=$(cat "$spawn")" "$(cat "$spawn.stops")" "Stopped exactly the dispatched session"
+    assert_equals '["owner/repo0"]' "$(jq -c '.pending_repos' "$checkpoint")" "Resume retains the active repository"
+    assert_equals '[]' "$(jq -c '.completed_repos' "$checkpoint")" "Unfinished review earns no completion"
+    e2e_cleanup
+}
+
 test_no_plan_fails_and_resume_skips_completed_repo() {
     local test_name="e2e: no_plan fails cleanly and --resume skips completed repo"
     log_test_start "$test_name"
@@ -910,6 +945,7 @@ test_portable_stat_and_date_capability_detection() {
 log_suite_start "E2E Tests: Review Dashboard, Failure Preservation, Local Driver, Portable Stat/Date"
 
 run_test test_session_failure_preserves_nonzero_exit_checkpoint_and_digest_isolation
+run_test test_runtime_limit_stops_last_active_repo
 run_test test_no_plan_fails_and_resume_skips_completed_repo
 run_test test_local_driver_direct_log_no_fifo_deadlock_and_nonzero_exit
 run_test test_non_interactive_auto_answer_fail_blocks_cleanly

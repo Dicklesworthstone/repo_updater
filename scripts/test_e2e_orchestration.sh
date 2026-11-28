@@ -38,6 +38,7 @@ source_ru_function "_set_out_var"
 source_ru_function "ensure_dir"
 source_ru_function "json_get_field"
 source_ru_function "json_escape"
+source_ru_function "check_review_runtime"
 source_ru_function "check_cost_budget"
 source_ru_function "increment_repos_processed"
 source_ru_function "increment_questions_asked"
@@ -300,6 +301,41 @@ test_review_max_repos_budget() {
     log_test_pass "e2e: max repos budget enforcement"
 }
 
+test_review_session_stop_failures() {
+    log_test_start "review drivers: verify exact session absence after a failed stop"
+    source_ru_function "local_driver_stop_session"
+    source_ru_function "ntm_driver_stop_session"
+    local sessions probe_rc driver rc
+    tmux() {
+        case "$1" in
+            kill-session) [[ "$2" == -t && "$3" == '=review-test' ]] || return 0; return 1 ;;
+            list-sessions) printf '%s\n' "$sessions"; return "$probe_rc" ;;
+            *) return 2 ;;
+        esac
+    }
+    for driver in local_driver_stop_session ntm_driver_stop_session; do
+        sessions=review-test probe_rc=0 rc=0
+        "$driver" review-test || rc=$?
+        assert_equals 1 "$rc" "$driver reports a still-running session after an unsuccessful exact stop"
+        sessions=review-test-extra rc=0
+        "$driver" review-test || rc=$?
+        assert_equals 0 "$rc" "$driver accepts only the longer namesake remaining"
+        probe_rc=2 rc=0
+        "$driver" review-test || rc=$?
+        assert_equals 1 "$rc" "$driver reports a failed presence check"
+        probe_rc=1
+        for sessions in 'no server running on /tmp/example' 'error connecting to /tmp/example (No such file or directory)'; do
+            rc=0
+            "$driver" review-test || rc=$?
+            assert_equals 0 "$rc" "$driver treats an absent server as already stopped"
+        done
+        sessions='error connecting to /tmp/example (Permission denied)' rc=0
+        "$driver" review-test || rc=$?
+        assert_equals 1 "$rc" "$driver preserves a socket permission failure"
+    done
+    unset -f tmux
+}
+
 test_review_max_runtime_budget() {
     log_test_start "e2e: max runtime budget enforcement"
     e2e_setup
@@ -345,6 +381,7 @@ run_test test_review_with_questions
 run_test test_review_parallel_limit
 run_test test_review_interrupted_resume
 run_test test_review_max_repos_budget
+run_test test_review_session_stop_failures
 run_test test_review_max_runtime_budget
 
 print_results
