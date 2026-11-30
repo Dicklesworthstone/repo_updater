@@ -10315,11 +10315,14 @@ repo_is_dirty_excluding_ru() {
 # Get repository status using git plumbing
 # Output fields in order: STATUS, AHEAD, BEHIND, DIRTY, FRESHNESS, BRANCH.
 # Optional third argument: report checkout drift from a configured branch/tag.
+# An explicit branch pin selects origin independently of tracking configuration.
+# The fourth argument disables drift classification for sync, which must still
+# inspect the current branch's safety before switching to another requested ref.
 get_repo_status() {
     local repo_path="$1"
     local do_fetch="${2:-false}"
 
-    local requested_ref="${3:-}" root
+    local requested_ref="${3:-}" report_pin_drift="${4:-true}" root
     # Git discovers enclosing repositories. Fetch only for the configured
     # worktree root itself, including roots of linked worktrees.
     if ! root=$(git -C "$repo_path" rev-parse --show-toplevel 2>/dev/null) || [[ ! "$repo_path" -ef "$root" ]]; then
@@ -10330,7 +10333,17 @@ get_repo_status() {
     local freshness=cached
     # A failed requested fetch cannot certify cached refs as current.
     if [[ "$do_fetch" == "true" ]]; then
-        if run_network_command git -C "$repo_path" fetch --quiet; then
+        local -a fetch_args=(fetch --quiet)
+        if [[ -n "$requested_ref" ]]; then
+            fetch_args+=(origin)
+            if git -C "$repo_path" show-ref --verify --quiet "refs/heads/$requested_ref" ||
+               git -C "$repo_path" show-ref --verify --quiet "refs/remotes/origin/$requested_ref"; then
+                # An explicit refspec also detects a deleted remote branch;
+                # ordinary fetch would leave its stale tracking ref behind.
+                fetch_args+=("+refs/heads/$requested_ref:refs/remotes/origin/$requested_ref")
+            fi
+        fi
+        if run_network_command git -C "$repo_path" "${fetch_args[@]}"; then
             freshness=fetched
         else
             freshness=failed
@@ -10343,16 +10356,18 @@ get_repo_status() {
         dirty="true"
     fi
 
-    # Get current branch
-    local branch
-    branch=$(git -C "$repo_path" symbolic-ref --short HEAD 2>/dev/null || echo "")
+    # Use the full branch ref for pin identity: --short can return heads/name
+    # when a tag shares the branch name.
+    local branch current_ref
+    current_ref=$(git -C "$repo_path" symbolic-ref --quiet HEAD 2>/dev/null) || current_ref=""
+    branch="${current_ref#refs/heads/}"
 
     if [[ "$freshness" == failed ]]; then
         echo "STATUS=fetch_failed AHEAD=-1 BEHIND=-1 DIRTY=$dirty FRESHNESS=failed BRANCH=$branch"
         return 1
     fi
 
-    if [[ -n "$requested_ref" ]]; then
+    if [[ -n "$requested_ref" && "$report_pin_drift" == true ]]; then
         if ! repo_matches_requested_ref "$repo_path" "$requested_ref"; then
             echo "STATUS=pin_mismatch AHEAD=-1 BEHIND=-1 DIRTY=$dirty FRESHNESS=$freshness BRANCH=$branch"
             return 0
@@ -10363,16 +10378,21 @@ get_repo_status() {
         fi
     fi
 
-    # Check for upstream tracking branch
-    if ! git -C "$repo_path" rev-parse --verify '@{u}' &>/dev/null; then
+    local comparison_ref='@{u}'
+    if [[ -n "$requested_ref" && "$current_ref" == "refs/heads/$requested_ref" ]]; then
+        comparison_ref="refs/remotes/origin/$requested_ref"
+    fi
+
+    # A matching explicit pin does not require changing or inventing an
+    # upstream. An unrelated checked-out branch retains no-upstream protection.
+    if ! git -C "$repo_path" rev-parse --verify "$comparison_ref" &>/dev/null; then
         echo "STATUS=no_upstream AHEAD=0 BEHIND=0 DIRTY=$dirty FRESHNESS=$freshness BRANCH=$branch"
         return 0
     fi
 
     # Get ahead/behind counts using plumbing (deterministic, locale-independent)
     local ahead=0 behind=0 output
-    # shellcheck disable=SC1083  # @{u} is valid git syntax for upstream tracking branch
-    if ! output=$(git -C "$repo_path" rev-list --left-right --count HEAD...@{u} 2>/dev/null); then
+    if ! output=$(git -C "$repo_path" rev-list --left-right --count "HEAD...$comparison_ref" 2>/dev/null); then
         # If rev-list fails (e.g. unrelated histories), use -1 to indicate unknown
         # (must be numeric for JSON output compatibility, ? would break printf %d)
         echo "STATUS=diverged AHEAD=-1 BEHIND=-1 DIRTY=$dirty FRESHNESS=$freshness BRANCH=$branch"
@@ -10736,6 +10756,11 @@ do_pull() {
     esac
 
     [[ "$autostash" == "true" ]] && pull_args+=(--autostash)
+    if [[ -n "$branch" ]]; then
+        # A pin selects origin's named branch without rewriting the user's
+        # branch.remote/merge settings or following an unrelated upstream.
+        pull_args+=(origin "refs/heads/$branch")
+    fi
 
     # Get current HEAD for comparison (don't parse "Already up to date")
     local old_head
@@ -10746,6 +10771,17 @@ do_pull() {
         local duration=$(($(date +%s) - start_time))
         local new_head
         new_head=$(git -C "$repo_path" rev-parse HEAD 2>/dev/null || echo "")
+
+        if [[ -n "$branch" ]]; then
+            local fetched_head
+            if ! repo_matches_requested_ref "$repo_path" "$branch" ||
+               ! fetched_head=$(git -C "$repo_path" rev-parse --verify 'FETCH_HEAD^{commit}' 2>/dev/null) ||
+               ! git -C "$repo_path" merge-base --is-ancestor "$fetched_head" "$new_head"; then
+                log_error "Could not verify requested origin branch after pull: $repo_name@$branch"
+                write_result "$repo_name" "pull" "failed" "$duration" "requested origin branch was not integrated into the selected branch" "$repo_path"
+                return 1
+            fi
+        fi
 
         # Git can exit zero after fast-forwarding and failing to reapply an
         # autostash. Unmerged index entries still need manual resolution.
@@ -11096,7 +11132,7 @@ process_single_repo_worker() {
         local status_info dirty status
         # Even a preliminary fetch updates refs and FETCH_HEAD.
         [[ "$DRY_RUN" == true ]] && fetch_remotes=false
-        status_info=$(get_repo_status "$local_path" "$fetch_remotes")
+        status_info=$(get_repo_status "$local_path" "$fetch_remotes" "$branch" false)
         status=${status_info#STATUS=}
         status=${status%% *}
         dirty=${status_info#* DIRTY=}
@@ -11258,7 +11294,7 @@ run_parallel_sync() {
                     process_single_repo_worker "$spec" "$PROJECTS_DIR" "$LAYOUT" \
                         "$UPDATE_STRATEGY" "$AUTOSTASH" "$CLONE_ONLY" "$PULL_ONLY" "$FETCH_REMOTES" >/dev/null
                 ) &
-                worker_pids[slot]=$!
+                worker_pids[slot]=${!:-}
                 ((next++))
                 ((active++))
             fi
@@ -12434,7 +12470,7 @@ cmd_status() {
             status_info=$(get_repo_status "$local_path" "$FETCH_REMOTES" "$branch") || :
             # Read by position. Valid Git branch names can contain equals signs
             # and text that resembles an internal status field.
-            read -r status ahead behind dirty freshness branch_name <<< "$status_info"
+            run_with_input "$status_info" read -r status ahead behind dirty freshness branch_name
             status=${status#STATUS=} ahead=${ahead#AHEAD=} behind=${behind#BEHIND=}
             dirty=${dirty#DIRTY=} freshness=${freshness#FRESHNESS=} branch_name=${branch_name#BRANCH=}
             if [[ "$status" != not_git ]] && check_remote_mismatch "$local_path" "$url"; then

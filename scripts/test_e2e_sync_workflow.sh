@@ -729,6 +729,140 @@ test_sync_can_change_a_detached_pin() {
     done
 }
 
+# A configured branch pin must select origin's branch even when an existing
+# checkout deliberately tracks another branch or another remote. Exercise both
+# the cached-current shortcut and the actual pull with native Git objects.
+test_sync_branch_pin_uses_requested_origin() {
+    local parallel remote clone branch base expected alternate_work unrelated_tip status_json status_rc
+    for parallel in 1 2; do
+        sync_test_setup
+        create_test_remote pins tracking 1
+        remote="${REMOTE_REGISTRY[pins/tracking]}"
+        branch=$(git -C "$remote" symbolic-ref --short HEAD)
+        base=$(git -C "$remote" rev-parse HEAD)
+        git -C "$remote" branch alternate "$base"
+        configure_ru_repos "pins/tracking@$branch"
+        sync_test_finalize_mock
+        clone="$RU_PROJECTS_DIR/tracking"
+
+        run_ru_sync "--parallel=$parallel" --json
+        assert_equals 0 "$RU_EXIT_CODE" "Pinned checkout is created with parallel=$parallel"
+        git -C "$clone" branch --set-upstream-to=origin/alternate "$branch" >/dev/null
+        add_commit_to_remote pins/tracking 'requested first update'
+        expected=$(git -C "$remote" rev-parse "refs/heads/$branch")
+
+        run_ru_sync "--parallel=$parallel" --json
+        assert_equals 0 "$RU_EXIT_CODE" "A different tracking branch does not redirect pinned sync"
+        assert_equals "$expected" "$(git -C "$clone" rev-parse HEAD)" "Cached alternate status cannot hide an origin pin update"
+        assert_equals 1 "$(jq -r '.data.summary.updated' <<< "$RU_STDOUT")" "Requested branch advancement is counted as updated"
+        assert_equals origin/alternate "$(git -C "$clone" rev-parse --abbrev-ref '@{u}')" "Pinned sync preserves the user's tracking branch"
+
+        alternate_work="$E2E_TEMP_DIR/alternate-work"
+        git clone -q --branch alternate "$remote" "$alternate_work"
+        printf 'unrelated branch content\n' > "$alternate_work/alternate-only.txt"
+        git -C "$alternate_work" add alternate-only.txt
+        git -C "$alternate_work" -c user.name=Test -c user.email=test@example.invalid commit -qm 'alternate-only update'
+        git -C "$alternate_work" push -q origin alternate
+        unrelated_tip=$(git -C "$remote" rev-parse refs/heads/alternate)
+        git -C "$clone" fetch -q origin
+        add_commit_to_remote pins/tracking 'requested second update'
+        expected=$(git -C "$remote" rev-parse "refs/heads/$branch")
+
+        run_ru_sync "--parallel=$parallel" --json
+        assert_equals 0 "$RU_EXIT_CODE" "Divergence from an unrelated tracking branch does not block the requested pin"
+        assert_equals "$expected" "$(git -C "$clone" rev-parse HEAD)" "Only the configured origin branch is integrated"
+        assert_false "git -C '$clone' merge-base --is-ancestor '$unrelated_tip' HEAD" "The alternate branch's commit never enters the pinned branch"
+        assert_false "test -e '$clone/alternate-only.txt'" "Unrequested branch content stays outside the worktree"
+        assert_equals origin/alternate "$(git -C "$clone" rev-parse --abbrev-ref '@{u}')" "Pull does not rewrite tracking configuration"
+
+        # An unavailable other remote cannot prevent fetching the explicitly
+        # requested origin. No operation should contact this configured remote.
+        git -C "$clone" remote add unrelated "$E2E_TEMP_DIR/unavailable.git"
+        git -C "$clone" config "branch.$branch.remote" unrelated
+        add_commit_to_remote pins/tracking 'requested third update'
+        expected=$(git -C "$remote" rev-parse "refs/heads/$branch")
+        run_ru_sync "--parallel=$parallel" --json
+        assert_equals 0 "$RU_EXIT_CODE" "Pinned fetch ignores an unavailable unrelated tracking remote"
+        assert_equals "$expected" "$(git -C "$clone" rev-parse HEAD)" "Origin remains the only source for a branch pin"
+        assert_equals unrelated "$(git -C "$clone" config --get "branch.$branch.remote")" "Pinned fetch preserves the user's configured tracking remote"
+
+        git -C "$clone" tag "$branch" "$base"
+        run_ru_sync "--parallel=$parallel" --json
+        assert_equals 0 "$RU_EXIT_CODE" "An already synchronized branch pin succeeds even with a same-name tag"
+        assert_equals 1 "$(jq -r '.data.summary.current' <<< "$RU_STDOUT")" "Current reflects the requested origin branch"
+        status_rc=0
+        status_json=$("$RU_SCRIPT" status --non-interactive --json 2>"$E2E_TEMP_DIR/status.stderr") || status_rc=$?
+        assert_equals 0 "$status_rc" "Status fetches the configured pin's origin rather than the unrelated remote"
+        assert_equals current "$(jq -r '.data.repos[0].status' <<< "$status_json")" "Status and sync agree about the selected origin pin"
+        e2e_preserve_on_failure
+        e2e_cleanup
+    done
+}
+
+test_sync_matching_branch_pin_needs_no_tracking_change() {
+    sync_test_setup
+    create_test_remote pins untracked-branch 1
+    local remote="${REMOTE_REGISTRY[pins/untracked-branch]}" branch clone expected
+    branch=$(git -C "$remote" symbolic-ref --short HEAD)
+    configure_ru_repos "pins/untracked-branch@$branch"
+    sync_test_finalize_mock
+    clone="$RU_PROJECTS_DIR/untracked-branch"
+    run_ru_sync --json
+    assert_equals 0 "$RU_EXIT_CODE" "Initial explicit branch pin succeeds"
+    git -C "$clone" branch --unset-upstream "$branch"
+    add_commit_to_remote pins/untracked-branch 'explicit pin without tracking'
+    expected=$(git -C "$remote" rev-parse "refs/heads/$branch")
+
+    run_ru_sync --json
+    assert_equals 0 "$RU_EXIT_CODE" "An already selected explicit branch can update without upstream configuration"
+    assert_equals "$expected" "$(git -C "$clone" rev-parse HEAD)" "The pin itself selects the intended origin branch"
+    assert_false "git -C '$clone' config --get 'branch.$branch.remote'" "No upstream remote is invented"
+    assert_false "git -C '$clone' config --get 'branch.$branch.merge'" "No upstream merge ref is invented"
+    e2e_preserve_on_failure
+    e2e_cleanup
+}
+
+test_sync_branch_pin_refuses_stale_missing_origin() {
+    local parallel remote branch clone before expected
+    for parallel in 1 2; do
+        sync_test_setup
+        create_test_remote pins missing-source 1
+        remote="${REMOTE_REGISTRY[pins/missing-source]}"
+        branch=$(git -C "$remote" symbolic-ref --short HEAD)
+        configure_ru_repos "pins/missing-source@$branch"
+        sync_test_finalize_mock
+        clone="$RU_PROJECTS_DIR/missing-source"
+        run_ru_sync "--parallel=$parallel" --json
+        assert_equals 0 "$RU_EXIT_CODE" "Initial branch is cloned before testing stale source"
+        before=$(git -C "$clone" rev-parse HEAD)
+
+        # Materialize the state left by a deleted remote branch without
+        # deleting any fixture history: local branch and cached tracking ref
+        # exist, but origin never advertised this branch.
+        git -C "$clone" checkout -q -b retired
+        git -C "$clone" update-ref refs/remotes/origin/retired "$before"
+        git -C "$clone" branch --set-upstream-to=origin/retired retired >/dev/null
+        printf '%s\n' pins/missing-source@retired > "$XDG_CONFIG_HOME/ru/repos.d/public.txt"
+
+        run_ru_sync "--parallel=$parallel" --json
+        assert_equals 1 "$RU_EXIT_CODE" "A missing origin pin cannot pass using a stale tracking ref"
+        assert_equals 1 "$(jq -r '.data.summary.failed' <<< "$RU_STDOUT")" "The missing remote source is reported as a failure"
+        assert_equals "$before" "$(git -C "$clone" rev-parse HEAD)" "Failed origin resolution preserves local HEAD"
+        assert_equals refs/heads/retired "$(git -C "$clone" symbolic-ref HEAD)" "Failed fetch preserves branch selection"
+        assert_file_exists "$XDG_STATE_HOME/ru/sync_state.json" "Missing source retains a resumable checkpoint"
+
+        add_commit_to_remote pins/missing-source 'restored source'
+        expected=$(git -C "$remote" rev-parse "refs/heads/$branch")
+        git -C "$remote" branch retired "$expected"
+        run_ru_sync --resume "--parallel=$parallel" --json
+        assert_equals 0 "$RU_EXIT_CODE" "Restoring the remote branch allows the retained request to resume"
+        assert_equals "$expected" "$(git -C "$clone" rev-parse HEAD)" "Resume integrates the recovered origin branch"
+        assert_equals origin/retired "$(git -C "$clone" rev-parse --abbrev-ref '@{u}')" "Recovery retains the user's original tracking selection"
+        e2e_preserve_on_failure
+        e2e_cleanup
+    done
+}
+
 #==============================================================================
 # Test: Clone failure handling (bd-mlgr)
 #==============================================================================
@@ -1256,6 +1390,9 @@ run_test test_sync_missing_pin_named_like_tracked_file
 run_test test_sync_protects_checkout_before_switching_pins
 run_test test_sync_pinned_tag_is_stable
 run_test test_sync_can_change_a_detached_pin
+run_test test_sync_branch_pin_uses_requested_origin
+run_test test_sync_matching_branch_pin_needs_no_tracking_change
+run_test test_sync_branch_pin_refuses_stale_missing_origin
 run_test test_sync_detached_pin_dirty_autostash
 run_test test_sync_clone_failure
 run_test test_sync_clone_timeout_handling

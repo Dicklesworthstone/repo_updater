@@ -351,7 +351,12 @@ test_status_checks_configured_branch_and_tag() {
     git -C "$repo" checkout release >/dev/null 2>&1
     git -C "$repo" branch --set-upstream-to=origin/main >/dev/null 2>&1
     output=$("$E2E_RU_SCRIPT" status --no-fetch --json --non-interactive)
-    assert_equals current "$(jq -r '.data.repos[0].status' <<< "$output")" "Selected branch tracks its upstream"
+    assert_equals no_upstream "$(jq -r '.data.repos[0].status' <<< "$output")" "An unrelated upstream cannot certify a missing origin pin"
+    git -C "$remote" branch release main
+    git -C "$repo" fetch -q "$remote" refs/heads/release:refs/remotes/origin/release
+    output=$("$E2E_RU_SCRIPT" status --no-fetch --json --non-interactive)
+    assert_equals current "$(jq -r '.data.repos[0].status' <<< "$output")" "Selected branch compares against its configured origin pin"
+    assert_equals origin/main "$(git -C "$repo" rev-parse --abbrev-ref '@{u}')" "Status preserves unrelated tracking configuration"
     git -C "$repo" tag -a v1 -m v1
     git -C "$repo" checkout --detach v1 >/dev/null 2>&1
     printf '%s\n' "testowner/pinned@v1" > "$XDG_CONFIG_HOME/ru/repos.d/public.txt"
