@@ -6387,6 +6387,7 @@ release_prepare_commit() {
     local repo_path="$1" plan_json="$2" tag="$3" version="$4" entry="$5"
     local expected_base="${6:-}" prepared_head
     local path old new result rc changelog="" created=""
+    local candidate_dir candidate_index candidate_tree commit_base commit_ref
     local -a paths=() changed=()
     while IFS= read -r -d '' path; do
         paths+=("${path#./}")
@@ -6398,7 +6399,7 @@ release_prepare_commit() {
     # Only clean paths change, so the commit holds nothing the plan did not
     # name and no edit in progress is overwritten.
     for path in ${paths[@]+"${paths[@]}"}; do
-        if [[ -n "$(git -C "$repo_path" status --porcelain --untracked-files=all -- "$path")" ]]; then
+        if [[ -n "$(git --literal-pathspecs -C "$repo_path" status --porcelain --untracked-files=all -- "$path")" ]]; then
             log_error "Release file has uncommitted changes: $path"
             return 1
         fi
@@ -6419,7 +6420,7 @@ release_prepare_commit() {
         fi
         if [[ "$result" == updated ]]; then
             changed+=("$path")
-            if [[ "$(git -C "$repo_path" -c core.quotePath=false diff --numstat -- "$path")" != $'1\t1\t'"$path" ]]; then
+            if [[ "$(git --literal-pathspecs -C "$repo_path" -c core.quotePath=false diff --numstat -- "$path")" != $'1\t1\t'"$path" ]]; then
                 log_error "Updating $path changed more than its version line"
                 release_restore_paths "$repo_path" "" "${changed[@]}"
                 return 1
@@ -6446,16 +6447,28 @@ release_prepare_commit() {
         printf '%s\n' "$prepared_head"
         return 0
     fi
-    if ! git -C "$repo_path" add -- "${changed[@]}" ||
-       ! git -C "$repo_path" commit --quiet --only -m "chore(release): $tag" -- "${changed[@]}" >/dev/null; then
-        log_error "Cannot commit the release files"
-        release_restore_paths "$repo_path" "$created" "${changed[@]}"
+    # Freeze exactly the prepared release content before Git invokes hooks.
+    # Starting this separate index at HEAD leaves unrelated peer staging out
+    # of the expected tree while preserving Git's normal clean filters.
+    commit_base="$prepared_head"
+    commit_ref=$(git -C "$repo_path" symbolic-ref --quiet HEAD) || return 1
+    candidate_dir=$(mktemp -d "${TMPDIR:-/tmp}/ru-release-candidate.XXXXXX") || return 1
+    candidate_index="$candidate_dir/index"
+    GIT_INDEX_FILE="$candidate_index" git -C "$repo_path" read-tree "$commit_base" || return 1
+    GIT_INDEX_FILE="$candidate_index" git --literal-pathspecs -C "$repo_path" add -- "${changed[@]}" || return 1
+    candidate_tree=$(GIT_INDEX_FILE="$candidate_index" git -C "$repo_path" write-tree) || return 1
+    if ! git --literal-pathspecs -C "$repo_path" add -- "${changed[@]}" ||
+       ! git --literal-pathspecs -C "$repo_path" commit --quiet --only -m "chore(release): $tag" -- "${changed[@]}" >/dev/null; then
+        # Hooks may have changed files or the index even when commit fails.
+        # Keep that evidence instead of restoring over work we do not own.
+        log_error "Cannot commit the release files; preserving the prepared checkout"
         return 1
     fi
     prepared_head=$(git -C "$repo_path" rev-parse --verify HEAD) || return 1
-    if [[ "$(git -C "$repo_path" -c core.quotePath=false diff-tree --no-commit-id --name-only -r "$prepared_head" | LC_ALL=C sort -u)" != \
-          "$(printf '%s\n' "${changed[@]}" | LC_ALL=C sort -u)" ]]; then
-        log_error "The release commit does not contain exactly the planned release files"
+    if [[ "$(git -C "$repo_path" rev-parse --verify "$prepared_head^{tree}")" != "$candidate_tree" ||
+          "$(git -C "$repo_path" show -s --format=%P "$prepared_head")" != "$commit_base" ||
+          "$(git -C "$repo_path" symbolic-ref --quiet HEAD)" != "$commit_ref" ]]; then
+        log_error "The release commit differs from the prepared content, parent or branch; preserving it without publication"
         return 1
     fi
     printf '%s\n' "$prepared_head"

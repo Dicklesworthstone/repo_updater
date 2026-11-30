@@ -502,10 +502,14 @@ test_release_applies_version_files_changelog_and_publishes() {
     git -C "$RELEASE_REPO" config push.followTags true
     printf 'unrelated staged work\n' > "$RELEASE_REPO/notes.txt"
     git -C "$RELEASE_REPO" add notes.txt
+    printf '#!/usr/bin/env bash\ngit diff --cached --check || exit $?\nprintf "checked\\n" >> "%s/checked-hook"\n' \
+        "$TEST_DIR" > "$RELEASE_REPO/.git/hooks/pre-commit"
+    chmod +x "$RELEASE_REPO/.git/hooks/pre-commit"
 
     local rc=0 commit tag_object
     execute_release_plan "$(release_plan_json)" "$RELEASE_REPO" || rc=$?
     assert_equals 0 "$rc" "A valid release plan succeeds"
+    assert_equals checked "$(cat "$TEST_DIR/checked-hook")" "A normal validation hook runs exactly once"
     commit=$(git -C "$RELEASE_REPO" rev-parse --verify --quiet 'v1.2.0^{commit}')
     tag_object=$(git -C "$RELEASE_REPO" rev-parse --verify --quiet refs/tags/v1.2.0)
     assert_equals tag "$(git -C "$RELEASE_REPO" cat-file -t v1.2.0 2>/dev/null)" "The release tag is annotated"
@@ -676,6 +680,67 @@ test_sweep_release_preserves_ambiguous_commit_when_receipt_write_fails() {
     assert_equals "" "$(git -C "$RELEASE_REMOTE" tag -l)" "No tag is pushed"
     teardown_release_test
     log_test_pass "sweep release preserves an ambiguous commit if state persistence fails"
+}
+
+test_sweep_release_rejects_hook_changes_to_prepared_content() {
+    log_test_start "sweep release refuses hook-mutated release content and preserves recovery evidence"
+    local hook context rc state head
+    for hook in pre-commit post-commit; do
+        setup_release_test tag-only
+        context=$(jq -cn --arg head "$RELEASE_BASE" \
+            '{workflow:{ref:"refs/heads/main",run_id:"release-hook"},commit_head:$head,release_strategy:"tag-only"}')
+        printf 'unrelated peer staging\n' > "$RELEASE_REPO/peer.txt"
+        git -C "$RELEASE_REPO" add peer.txt
+        printf '%s\n' '#!/usr/bin/env bash' 'printf "9.9.9\n" > VERSION' 'git add VERSION' \
+            > "$RELEASE_REPO/.git/hooks/$hook"
+        if [[ "$hook" == post-commit ]]; then
+            printf '%s\n' 'git -c core.hooksPath=/dev/null commit --quiet --amend --no-edit --only -- VERSION' \
+                >> "$RELEASE_REPO/.git/hooks/$hook"
+        fi
+        chmod +x "$RELEASE_REPO/.git/hooks/$hook"
+
+        rc=0
+        execute_release_plan "$(release_plan_json '[]')" "$RELEASE_REPO" "$context" || rc=$?
+        assert_equals 1 "$rc" "$hook cannot publish different bytes under the planned release tag"
+        head=$(git -C "$RELEASE_REPO" rev-parse HEAD)
+        assert_equals "$RELEASE_BASE" "$(git -C "$RELEASE_REPO" rev-parse HEAD^)" "The unexpected commit remains available for inspection"
+        assert_equals 9.9.9 "$(git -C "$RELEASE_REPO" show HEAD:VERSION)" "The hook's version is preserved rather than silently rewritten"
+        assert_equals 'unrelated peer staging' "$(git -C "$RELEASE_REPO" show :peer.txt)" "Unrelated peer staging is preserved"
+        assert_failure "Peer staging never enters the release commit" git -C "$RELEASE_REPO" cat-file -e HEAD:peer.txt
+        assert_equals "" "$(git -C "$RELEASE_REPO" tag -l)" "No local release tag names the changed candidate"
+        assert_equals "$RELEASE_BASE" "$(git -C "$RELEASE_REMOTE" rev-parse refs/heads/main)" "The changed candidate never reaches the receiver"
+        assert_equals "" "$(git -C "$RELEASE_REMOTE" tag -l)" "No release tag is published"
+        state=$(release_state_file "$RELEASE_REPO" v1.2.0)
+        assert_success "The interrupted release keeps its claim without accepting the unexpected commit" jq -e \
+            '.complete == false and .commit == null' "$state"
+        assert_contains "$(cat "$TEST_DIR/errors")" "differs from the prepared content" "The refusal identifies the changed candidate"
+        rc=0
+        execute_release_plan "$(release_plan_json '[]')" "$RELEASE_REPO" "$context" || rc=$?
+        assert_equals 1 "$rc" "An ambiguous release cannot automatically replay the hook"
+        assert_equals "$head" "$(git -C "$RELEASE_REPO" rev-parse HEAD)" "Retry preserves the one unexpected commit"
+        teardown_release_test
+    done
+    log_test_pass "sweep release refuses hook-mutated release content and preserves recovery evidence"
+}
+
+test_release_preserves_hook_edits_when_commit_fails() {
+    log_test_start "release commit failure preserves hook edits and peer staging"
+    setup_release_test tag-only
+    printf 'unrelated peer staging\n' > "$RELEASE_REPO/peer.txt"
+    git -C "$RELEASE_REPO" add peer.txt
+    printf '%s\n' '#!/usr/bin/env bash' 'printf "9.9.9\n" > VERSION' 'git add VERSION' 'exit 42' \
+        > "$RELEASE_REPO/.git/hooks/pre-commit"
+    chmod +x "$RELEASE_REPO/.git/hooks/pre-commit"
+    local rc=0
+    execute_release_plan "$(release_plan_json '[]')" "$RELEASE_REPO" || rc=$?
+    assert_equals 1 "$rc" "A failed hook fails the release"
+    assert_equals 9.9.9 "$(cat "$RELEASE_REPO/VERSION")" "A failed commit does not restore over the hook's work"
+    assert_equals "$RELEASE_BASE" "$(git -C "$RELEASE_REPO" rev-parse HEAD)" "A failed hook makes no commit"
+    assert_contains "$(git -C "$RELEASE_REPO" diff --cached --name-only)" peer.txt "Peer staging remains available"
+    assert_equals "$RELEASE_BASE" "$(git -C "$RELEASE_REMOTE" rev-parse refs/heads/main)" "Nothing is published"
+    assert_equals "" "$(git -C "$RELEASE_REPO" tag -l)" "No release tag is created"
+    teardown_release_test
+    log_test_pass "release commit failure preserves hook edits and peer staging"
 }
 
 test_release_null_version_is_no_release() {
@@ -1821,6 +1886,8 @@ run_test test_release_failed_check_publishes_nothing_and_retry_continues
 run_test test_release_resumes_after_github_release_failure
 run_test test_sweep_release_continues_only_its_exact_plan_and_receivers
 run_test test_sweep_release_preserves_ambiguous_commit_when_receipt_write_fails
+run_test test_sweep_release_rejects_hook_changes_to_prepared_content
+run_test test_release_preserves_hook_edits_when_commit_fails
 run_test test_release_null_version_is_no_release
 run_test test_release_refusals_leave_repository_unchanged
 run_test test_release_tag_only_publishes_without_github
