@@ -306,6 +306,64 @@ test_status_multiple_repos() {
 # Tests: Fetch Modes
 #==============================================================================
 
+test_status_uses_only_the_configured_checkout() {
+    setup_status_env
+    init_test_config
+
+    local remote parent worktree output before
+    remote=$(create_remote_repo parent)
+    parent=$(clone_to_projects "$remote" parent)
+    worktree="$TEST_PROJECTS_DIR/linked"
+    git -C "$parent" remote set-url origin "$remote"
+    before=$(git -C "$parent" rev-parse refs/remotes/origin/main)
+    add_remote_commit "$E2E_TEMP_DIR/work/parent" "Update parent remote"
+    mkdir -p "$parent/child"
+    git -C "$parent" worktree add -b 'topic/DIRTY=unexpected' "$worktree" main >/dev/null 2>&1
+    git -C "$worktree" branch --set-upstream-to=origin/main >/dev/null 2>&1
+    add_repo_to_config "child in parent"
+    output=$("$E2E_RU_SCRIPT" status --fetch --json --non-interactive)
+    assert_equals not_git "$(jq -r '.data.repos[0].status' <<< "$output")" "An ordinary subdirectory is not a checkout"
+    assert_equals unavailable "$(jq -r '.data.repos[0].freshness' <<< "$output")" "No fetch was attempted for the child"
+    assert_equals "$before" "$(git -C "$parent" rev-parse refs/remotes/origin/main)" "Child status preserves parent tracking refs"
+    add_repo_to_config linked
+    output=$("$E2E_RU_SCRIPT" status --no-fetch --json --non-interactive)
+    assert_equals '["current","topic/DIRTY=unexpected",false]' \
+        "$(jq -c '.data.repos[] | select(.repo=="testowner/linked") | [.status,.branch,.dirty]' <<< "$output")" \
+        "Linked worktree has its own branch and correctly typed fields"
+    e2e_cleanup
+}
+
+test_status_checks_configured_branch_and_tag() {
+    setup_status_env
+    init_test_config
+
+    local remote repo output
+    remote=$(create_remote_repo pinned)
+    repo=$(clone_to_projects "$remote" pinned)
+    git -C "$repo" branch release main
+    add_repo_to_config "pinned@release"
+    output=$("$E2E_RU_SCRIPT" status --no-fetch --json --non-interactive)
+    assert_equals '["pin_mismatch","main","release"]' \
+        "$(jq -c '.data.repos[0] | [.status,.branch,.requested_ref]' <<< "$output")" \
+        "Current upstream does not mask a different checked-out branch at the same commit"
+    output=$("$E2E_RU_SCRIPT" status --no-fetch --non-interactive 2>&1)
+    assert_contains "$output" "main (expected release)" "Human status identifies actual and requested branch"
+    git -C "$repo" checkout release >/dev/null 2>&1
+    git -C "$repo" branch --set-upstream-to=origin/main >/dev/null 2>&1
+    output=$("$E2E_RU_SCRIPT" status --no-fetch --json --non-interactive)
+    assert_equals current "$(jq -r '.data.repos[0].status' <<< "$output")" "Selected branch tracks its upstream"
+    git -C "$repo" tag -a v1 -m v1
+    git -C "$repo" checkout --detach v1 >/dev/null 2>&1
+    printf '%s\n' "testowner/pinned@v1" > "$XDG_CONFIG_HOME/ru/repos.d/public.txt"
+    output=$("$E2E_RU_SCRIPT" status --no-fetch --json --non-interactive)
+    assert_equals '["current","","v1"]' "$(jq -c '.data.repos[0] | [.status,.branch,.requested_ref]' <<< "$output")" \
+        "Detached checkout at the pinned annotated tag is current"
+    add_local_commit "$repo" "Leave the pinned tag"
+    output=$("$E2E_RU_SCRIPT" status --no-fetch --json --non-interactive)
+    assert_equals pin_mismatch "$(jq -r '.data.repos[0].status' <<< "$output")" "Detached checkout moved off the tag"
+    e2e_cleanup
+}
+
 test_status_no_fetch_uses_cache() {
     setup_status_env
 
@@ -520,6 +578,8 @@ run_test test_status_shows_ahead
 run_test test_status_shows_diverged
 run_test test_status_shows_dirty
 run_test test_status_multiple_repos
+run_test test_status_uses_only_the_configured_checkout
+run_test test_status_checks_configured_branch_and_tag
 run_test test_status_no_fetch_uses_cache
 run_test test_status_requested_fetch_failure_is_visible
 run_test test_status_fetch_updates_refs

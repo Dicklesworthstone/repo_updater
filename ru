@@ -10313,15 +10313,17 @@ repo_is_dirty_excluding_ru() {
 }
 
 # Get repository status using git plumbing
-# Returns: STATUS=<status> AHEAD=<n> BEHIND=<n> DIRTY=<bool> BRANCH=<name>
-# Status values: current, ahead, behind, diverged, no_upstream, not_git
+# Output fields in order: STATUS, AHEAD, BEHIND, DIRTY, FRESHNESS, BRANCH.
+# Optional third argument: report checkout drift from a configured branch/tag.
 get_repo_status() {
     local repo_path="$1"
     local do_fetch="${2:-false}"
 
-    # Check if it's a git repo
-    if ! is_git_repo "$repo_path"; then
-        echo "STATUS=not_git AHEAD=0 BEHIND=0 DIRTY=false BRANCH="
+    local requested_ref="${3:-}" root
+    # Git discovers enclosing repositories. Fetch only for the configured
+    # worktree root itself, including roots of linked worktrees.
+    if ! root=$(git -C "$repo_path" rev-parse --show-toplevel 2>/dev/null) || [[ ! "$repo_path" -ef "$root" ]]; then
+        echo "STATUS=not_git AHEAD=0 BEHIND=0 DIRTY=false FRESHNESS=unavailable BRANCH="
         return 1
     fi
 
@@ -10348,6 +10350,17 @@ get_repo_status() {
     if [[ "$freshness" == failed ]]; then
         echo "STATUS=fetch_failed AHEAD=-1 BEHIND=-1 DIRTY=$dirty FRESHNESS=failed BRANCH=$branch"
         return 1
+    fi
+
+    if [[ -n "$requested_ref" ]]; then
+        if ! repo_matches_requested_ref "$repo_path" "$requested_ref"; then
+            echo "STATUS=pin_mismatch AHEAD=-1 BEHIND=-1 DIRTY=$dirty FRESHNESS=$freshness BRANCH=$branch"
+            return 0
+        elif [[ -z "$branch" ]]; then
+            # A detached checkout matching the requested tag has no upstream.
+            echo "STATUS=current AHEAD=0 BEHIND=0 DIRTY=$dirty FRESHNESS=$freshness BRANCH="
+            return 0
+        fi
     fi
 
     # Check for upstream tracking branch
@@ -11084,8 +11097,10 @@ process_single_repo_worker() {
         # Even a preliminary fetch updates refs and FETCH_HEAD.
         [[ "$DRY_RUN" == true ]] && fetch_remotes=false
         status_info=$(get_repo_status "$local_path" "$fetch_remotes")
-        status=$(echo "$status_info" | sed 's/.*STATUS=\([^ ]*\).*/\1/')
-        dirty=$(echo "$status_info" | sed 's/.*DIRTY=\([^ ]*\).*/\1/')
+        status=${status_info#STATUS=}
+        status=${status%% *}
+        dirty=${status_info#* DIRTY=}
+        dirty=${dirty%% *}
 
         if [[ "$status" == fetch_failed ]]; then
             log_error "Requested fetch failed: $repo_label" >&2
@@ -12391,57 +12406,10 @@ cmd_status() {
         return 0
     fi
 
-    if [[ "$JSON_OUTPUT" == "true" ]]; then
-        local repos_array
-        repos_array="$(
-            echo "["
-            local first="true"
-            for repo_spec in "${repos[@]}"; do
-                local url branch custom_name local_path repo_id
-                if ! resolve_repo_spec "$repo_spec" "$PROJECTS_DIR" "$LAYOUT" url branch custom_name local_path repo_id; then
-                    continue
-                fi
-                local status="missing" ahead=0 behind=0 dirty="false" mismatch="false" branch_name="" freshness="unavailable"
-                if [[ -d "$local_path" ]] && is_git_repo "$local_path"; then
-                    local status_info
-                    status_info=$(get_repo_status "$local_path" "$FETCH_REMOTES")
-                    status=$(echo "$status_info" | sed 's/.*STATUS=\([^ ]*\).*/\1/')
-                    ahead=$(echo "$status_info" | sed 's/.*AHEAD=\([^ ]*\).*/\1/')
-                    behind=$(echo "$status_info" | sed 's/.*BEHIND=\([^ ]*\).*/\1/')
-                    dirty=$(echo "$status_info" | sed 's/.*DIRTY=\([^ ]*\).*/\1/')
-                    branch_name=$(echo "$status_info" | sed 's/.*BRANCH=\([^ ]*\).*/\1/')
-                    freshness=$(echo "$status_info" | sed 's/.*FRESHNESS=\([^ ]*\).*/\1/')
-                    # Check for remote URL mismatch
-                    if check_remote_mismatch "$local_path" "$url"; then
-                        mismatch="true"
-                    fi
-                elif [[ -d "$local_path" ]]; then
-                    status="not_git"
-                fi
-                [[ "$first" == "true" ]] || echo ","
-                first="false"
-                # Escape all string fields for JSON safety
-                local safe_path safe_branch safe_repo_id safe_status
-                safe_path=$(json_escape "$local_path")
-                safe_branch=$(json_escape "$branch_name")
-                safe_repo_id=$(json_escape "$repo_id")
-                safe_status=$(json_escape "$status")
-                printf '{"repo":"%s","path":"%s","status":"%s","branch":"%s","ahead":%d,"behind":%d,"dirty":%s,"mismatch":%s,"freshness":"%s"}' \
-                    "$safe_repo_id" "$safe_path" "$safe_status" "$safe_branch" "$ahead" "$behind" "$dirty" "$mismatch" "$freshness"
-            done
-            echo "]"
-        )"
-
-        local data_json
-        data_json="$(printf '{"total":%d,"repos":%s}' "$total" "$repos_array")"
-        # ru wrote every row above with escaped strings, so this exact field
-        # text marks a failed fetch; jq is optional and must not decide it.
-        if [[ "$data_json" == *'"status":"fetch_failed"'* ]]; then
-            status_exit=1
-        fi
-        emit_structured "$(build_json_envelope "status" "$data_json" "{\"exit_code\":$status_exit}")"
-    else
-        # Human-readable output
+    local repo_spec url branch custom_name local_path repo_id
+    local status ahead behind dirty freshness branch_name mismatch status_info status_display
+    local -a rows=()
+    if [[ "$JSON_OUTPUT" != true ]]; then
         log_info "Repository Status ($total repos)"
         [[ "$FETCH_REMOTES" == "true" ]] && log_info "Fetching remotes for accurate status..."
         echo "" >&2
@@ -12449,7 +12417,6 @@ cmd_status() {
         # First pass: compute max repo_id length for proper column width
         local max_repo_len=10
         for repo_spec in "${repos[@]}"; do
-            local url branch custom_name local_path repo_id
             if resolve_repo_spec "$repo_spec" "$PROJECTS_DIR" "$LAYOUT" url branch custom_name local_path repo_id; then
                 [[ ${#repo_id} -gt $max_repo_len ]] && max_repo_len=${#repo_id}
             fi
@@ -12458,28 +12425,31 @@ cmd_status() {
         # Print header with dynamic width (no truncation)
         printf "%-${max_repo_len}s  %-12s %-15s %s\n" "Repository" "Status" "Branch" "Ahead/Behind" >&2
         printf "%-${max_repo_len}s  %-12s %-15s %s\n" "$(printf '%*s' "$max_repo_len" '' | tr ' ' '-')" "------------" "---------------" "------------" >&2
+    fi
 
-        for repo_spec in "${repos[@]}"; do
-            local url branch custom_name local_path repo_id
-            if ! resolve_repo_spec "$repo_spec" "$PROJECTS_DIR" "$LAYOUT" url branch custom_name local_path repo_id; then
-                continue
+    for repo_spec in "${repos[@]}"; do
+        resolve_repo_spec "$repo_spec" "$PROJECTS_DIR" "$LAYOUT" url branch custom_name local_path repo_id || continue
+        status=missing ahead=0 behind=0 dirty=false freshness=unavailable branch_name="" mismatch=false
+        if [[ -d "$local_path" ]]; then
+            status_info=$(get_repo_status "$local_path" "$FETCH_REMOTES" "$branch") || :
+            # Read by position. Valid Git branch names can contain equals signs
+            # and text that resembles an internal status field.
+            read -r status ahead behind dirty freshness branch_name <<< "$status_info"
+            status=${status#STATUS=} ahead=${ahead#AHEAD=} behind=${behind#BEHIND=}
+            dirty=${dirty#DIRTY=} freshness=${freshness#FRESHNESS=} branch_name=${branch_name#BRANCH=}
+            if [[ "$status" != not_git ]] && check_remote_mismatch "$local_path" "$url"; then
+                mismatch=true
             fi
-            local status="missing" ahead=0 behind=0 dirty="false" mismatch="false" branch_name="" status_display
-            if [[ -d "$local_path" ]] && is_git_repo "$local_path"; then
-                local status_info
-                status_info=$(get_repo_status "$local_path" "$FETCH_REMOTES") || status_exit=1
-                status=$(echo "$status_info" | sed 's/.*STATUS=\([^ ]*\).*/\1/')
-                ahead=$(echo "$status_info" | sed 's/.*AHEAD=\([^ ]*\).*/\1/')
-                behind=$(echo "$status_info" | sed 's/.*BEHIND=\([^ ]*\).*/\1/')
-                dirty=$(echo "$status_info" | sed 's/.*DIRTY=\([^ ]*\).*/\1/')
-                branch_name=$(echo "$status_info" | sed 's/.*BRANCH=\([^ ]*\).*/\1/')
-                # Check for remote URL mismatch
-                if check_remote_mismatch "$local_path" "$url"; then
-                    mismatch="true"
-                fi
-            elif [[ -d "$local_path" ]]; then
-                status="not_git"
-            fi
+            [[ "$status" != fetch_failed ]] || status_exit=1
+        elif [[ -e "$local_path" ]]; then
+            status=not_git
+        fi
+
+        if [[ "$JSON_OUTPUT" == true ]]; then
+            rows+=("$(printf '{"repo":"%s","path":"%s","status":"%s","branch":"%s","requested_ref":"%s","ahead":%d,"behind":%d,"dirty":%s,"mismatch":%s,"freshness":"%s"}' \
+                "$(json_escape "$repo_id")" "$(json_escape "$local_path")" "$status" "$(json_escape "$branch_name")" \
+                "$(json_escape "$branch")" "$ahead" "$behind" "$dirty" "$mismatch" "$freshness")")
+        else
             # If there's a mismatch, override status display
             if [[ "$mismatch" == "true" ]]; then
                 status_display="${RED}mismatch${RESET}"
@@ -12491,13 +12461,21 @@ cmd_status() {
                     diverged)    status_display="${RED}diverged${RESET}" ;;
                     missing)     status_display="${DIM}missing${RESET}" ;;
                     not_git)     status_display="${RED}not_git${RESET}" ;;
+                    pin_mismatch) status_display="${YELLOW}pin_mismatch${RESET}" ;;
                     no_upstream) status_display="${YELLOW}no_upstrm${RESET}" ;;
                     *)           status_display="$status" ;;
                 esac
             fi
             [[ "$dirty" == "true" ]] && status_display="${status_display}${YELLOW}*${RESET}"
+            [[ "$status" != pin_mismatch ]] || branch_name="${branch_name:-detached} (expected $branch)"
             printf "%-${max_repo_len}s  %-12b %-15s %d/%d\n" "$repo_id" "$status_display" "$branch_name" "$ahead" "$behind" >&2
-        done
+        fi
+    done
+    if [[ "$JSON_OUTPUT" == true ]]; then
+        local data_json
+        data_json=$(IFS=,; printf '{"total":%d,"repos":[%s]}' "$total" "${rows[*]}")
+        emit_structured "$(build_json_envelope status "$data_json" "{\"exit_code\":$status_exit}")"
+    else
         echo "" >&2
         log_info "Legend: * = uncommitted changes, mismatch = remote URL differs from config"
     fi
@@ -29752,8 +29730,10 @@ _robot_docs_schemas() {
               "properties": {
                 "repo": {"type": "string", "description": "Repository identifier (owner/name)"},
                 "path": {"type": "string", "description": "Local filesystem path"},
-                "status": {"type": "string", "enum": ["current", "behind", "ahead", "diverged", "missing", "not_git", "no_upstream", "fetch_failed"], "description": "Sync status relative to remote"},
-                "branch": {"type": "string", "description": "Current branch name"},
+                "status": {"type": "string", "enum": ["current", "behind", "ahead", "diverged", "missing", "not_git", "no_upstream", "fetch_failed", "pin_mismatch"], "description": "Checkout status relative to its configured pin and upstream"},
+                "branch": {"type": "string", "description": "Current branch name, empty when detached"},
+                "requested_ref": {"type": "string", "description": "Configured branch or tag, empty when unpinned"},
+                "freshness": {"type": "string", "enum": ["cached", "fetched", "failed", "unavailable"]},
                 "ahead": {"type": "integer", "description": "Commits ahead of remote"},
                 "behind": {"type": "integer", "description": "Commits behind remote"},
                 "dirty": {"type": "boolean", "description": "Has uncommitted local changes"},
