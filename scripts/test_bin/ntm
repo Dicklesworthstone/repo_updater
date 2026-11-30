@@ -95,7 +95,9 @@ handle_wait() {
     else
         delay_controlled_stage readiness
     fi
-    if [[ "$scenario" == "timeout" ]]; then
+    if [[ "$scenario" == "timeout" ]] ||
+       { [[ "$scenario" == release_planning_timeout && -f "$prompt_file" ]] &&
+         grep -q 'RU_RELEASE_PLAN_JSON_BEGIN' "$prompt_file"; }; then
         echo '{"success":false,"error_code":"TIMEOUT","error":"Timeout waiting for condition"}'
         exit 1
     fi

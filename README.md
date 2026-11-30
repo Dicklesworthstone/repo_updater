@@ -2504,10 +2504,19 @@ starts a fresh run with no inherited completion markers.
 
 Interrupts stop new phases and keep the instance lock until in-flight workers
 finish. Checkpoints are saved for ordinary failures as well as interruptions.
-If unfinished work has already left a repository clean, resume preserves its
-checkpoint and reports that commit/release recovery needs inspection of the saved
-artifacts. Automatic continuation from an arbitrary commit or release phase is
-not implemented; a clean worktree is not accepted as proof of completion.
+After the commit executor confirms success, a per-checkout receipt records the
+resulting commit and tree. If release planning times out, `--resume` can start
+release planning again at that commit. Once the release plan is saved, resume
+uses that exact plan and its recorded release steps. A completed workflow can
+also restore a missing journal summary without another commit, hook, or push.
+
+Continuation requires the original checkout, branch, policy, and publication
+destination. Before resuming release work, ru checks that HEAD matches the
+recorded work or release commit and that the index, worktree, and submodules
+are clean. If a commit or hook was interrupted while applying, its effects
+may already have occurred. In that case ru keeps the checkpoint for manual
+inspection. An older run with an existing anchor or snapshot and no workflow
+receipt also requires inspection before restarting.
 
 `--dry-run`, including a leading global flag, previews the selected repositories
 without starting agents and does not require NTM or tmux.

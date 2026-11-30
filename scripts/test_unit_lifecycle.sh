@@ -644,6 +644,40 @@ test_sweep_release_continues_only_its_exact_plan_and_receivers() {
     log_test_pass "sweep release continuation verifies its commit, plan and receivers"
 }
 
+test_sweep_release_preserves_ambiguous_commit_when_receipt_write_fails() {
+    log_test_start "sweep release preserves an ambiguous commit if state persistence fails"
+    setup_release_test tag-only
+    local plan context rc=0 head state
+    head=$(git -C "$RELEASE_REPO" rev-parse HEAD)
+    context=$(jq -cn --arg head "$head" '{workflow:{ref:"refs/heads/main",run_id:"write-failure"},commit_head:$head,release_strategy:"tag-only"}')
+    plan=$(release_plan_json)
+    (
+        get_release_strategy() { echo never; }
+        execute_release_plan "$plan" "$RELEASE_REPO" "$context"
+    ) || rc=$?
+    assert_equals 1 "$rc" "Transient release discovery failure cannot report a planned release complete"
+    assert_equals "$head" "$(git -C "$RELEASE_REPO" rev-parse HEAD)" "A changed strategy leaves the checkout untouched"
+    rc=0
+    (
+        release_state_set() { return 1; }
+        execute_release_plan "$plan" "$RELEASE_REPO" "$context"
+    ) || rc=$?
+    assert_equals 1 "$rc" "A lost release commit receipt stops publication"
+    state=$(release_state_file "$RELEASE_REPO" v1.2.0)
+    assert_success "The original claim remains for inspection" jq -e --argjson ctx "$context" \
+        '.sweep == $ctx and .complete == false and (.commit == null)' "$state"
+    assert_equals "$head" "$(git -C "$RELEASE_REPO" rev-parse HEAD^)" "The interrupted release created one commit"
+    head=$(git -C "$RELEASE_REPO" rev-parse HEAD)
+    rc=0
+    execute_release_plan "$plan" "$RELEASE_REPO" "$context" || rc=$?
+    assert_equals 1 "$rc" "Release preparation cannot replay without its commit receipt"
+    assert_equals "$head" "$(git -C "$RELEASE_REPO" rev-parse HEAD)" "The ambiguous HEAD is preserved"
+    assert_equals "$RELEASE_BASE" "$(git -C "$RELEASE_REMOTE" rev-parse refs/heads/main)" "No release branch is pushed"
+    assert_equals "" "$(git -C "$RELEASE_REMOTE" tag -l)" "No tag is pushed"
+    teardown_release_test
+    log_test_pass "sweep release preserves an ambiguous commit if state persistence fails"
+}
+
 test_release_null_version_is_no_release() {
     log_test_start "execute_release_plan: a plan with no version releases nothing and succeeds"
     setup_release_test auto
@@ -1786,6 +1820,7 @@ run_test test_release_applies_version_files_changelog_and_publishes
 run_test test_release_failed_check_publishes_nothing_and_retry_continues
 run_test test_release_resumes_after_github_release_failure
 run_test test_sweep_release_continues_only_its_exact_plan_and_receivers
+run_test test_sweep_release_preserves_ambiguous_commit_when_receipt_write_fails
 run_test test_release_null_version_is_no_release
 run_test test_release_refusals_leave_repository_unchanged
 run_test test_release_tag_only_publishes_without_github

@@ -69,6 +69,94 @@ test_agent_sweep_dry_run_lists_repo() {
     log_test_pass "$test_name"
 }
 
+test_agent_sweep_failed_commit_receipt_is_never_replayed() {
+    local test_name="agent-sweep: interrupted receipt writes fence clean and dirty commit retries"
+    log_test_start "$test_name"
+    e2e_setup
+    e2e_create_mock_ntm
+    e2e_init_ru
+    local repo_dir state_dir receipt head_before head_after rc
+    repo_dir=$(create_dirty_repo testrepo)
+    head_before=$(git -C "$repo_dir" rev-parse HEAD)
+    e2e_add_repo example/testrepo
+    state_dir="$XDG_STATE_HOME/ru/agent-sweep"
+    # Fail one type of atomic rename, leaving all other storage working.
+    export RECEIPT_REAL_MV RECEIPT_BLOCK_PHASE
+    RECEIPT_REAL_MV=$(command -v mv)
+    printf '%s\n' \
+        '#!/usr/bin/env bash' \
+        'if [[ "${!#}" == */workflow.json && "$#" -ge 2 ]]; then' \
+        '    source_index=$(( $# - 1 ))' \
+        '    if jq -e --arg phase "$RECEIPT_BLOCK_PHASE" '\''.phase == $phase'\'' "${!source_index}" >/dev/null 2>&1; then' \
+        '        exit 1' \
+        '    fi' \
+        'fi' \
+        'exec "$RECEIPT_REAL_MV" "$@"' > "$E2E_MOCK_BIN/mv"
+    chmod +x "$E2E_MOCK_BIN/mv"
+    RECEIPT_BLOCK_PHASE=commit_applying
+    rc=0
+    "$E2E_RU_SCRIPT" agent-sweep >/dev/null 2>"$E2E_TEMP_DIR/before.stderr" || rc=$?
+    assert_equals 1 "$rc" "failed intent persistence stops the workflow"
+    assert_equals "$head_before" "$(git -C "$repo_dir" rev-parse HEAD)" "the executor cannot commit before a durable intent"
+    RECEIPT_BLOCK_PHASE=commit_done
+    rc=0
+    "$E2E_RU_SCRIPT" agent-sweep --resume >/dev/null 2>"$E2E_TEMP_DIR/after.stderr" || rc=$?
+    assert_equals 1 "$rc" "a failed success receipt retains the checkpoint"
+    receipt=$(find "$state_dir/runs" -name workflow.json -type f)
+    assert_equals commit_applying "$(jq -r .phase "$receipt")" "the last durable record is the applying intent"
+    head_after=$(git -C "$repo_dir" rev-parse HEAD)
+    assert_equals "$head_before" "$(git -C "$repo_dir" rev-parse HEAD^)" "exactly one commit executed"
+    assert_equals '' "$(git -C "$repo_dir" status --porcelain)" "the successful but unconfirmed commit left a clean checkout"
+    RECEIPT_BLOCK_PHASE=none
+    local condition
+    for condition in clean dirty; do
+        if [[ "$condition" == dirty ]]; then
+            printf 'independent work\n' > "$repo_dir/modified.txt"
+            git -C "$repo_dir" add modified.txt
+        fi
+        export NTM_MOCK_ARGS_LOG="$E2E_TEMP_DIR/retry-$condition.calls"
+        rc=0
+        "$E2E_RU_SCRIPT" agent-sweep --resume >/dev/null 2>"$E2E_TEMP_DIR/retry-$condition.stderr" || rc=$?
+        assert_equals 1 "$rc" "ambiguous intent blocks a $condition retry"
+        assert_equals "$head_after" "$(git -C "$repo_dir" rev-parse HEAD)" "no commit replayed with a $condition checkout"
+        assert_true "! grep -Eq -- '(--robot-(spawn|send|interrupt)|(^|[[:space:]])kill([[:space:]]|$))' \"$NTM_MOCK_ARGS_LOG\" 2>/dev/null" \
+            "no agent work replayed with a $condition checkout"
+    done
+    assert_equals 'independent work' "$(git -C "$repo_dir" show :modified.txt)" "unrelated staged changes survive refusal"
+    unset NTM_MOCK_ARGS_LOG
+    e2e_cleanup
+    unset RECEIPT_REAL_MV RECEIPT_BLOCK_PHASE
+    log_test_pass "$test_name"
+}
+
+test_agent_sweep_failed_hooks_are_never_replayed() {
+    local test_name="agent-sweep: ambiguous hook side effects run once"
+    log_test_start "$test_name"
+    local hook repo_dir count_file receipt rc
+    for hook in pre_hook post_hook; do
+        e2e_setup
+        e2e_create_mock_ntm
+        e2e_init_ru
+        repo_dir=$(create_dirty_repo testrepo)
+        e2e_add_repo example/testrepo
+        count_file="$E2E_TEMP_DIR/$hook.calls"
+        printf '\n.ru-agent.json\n' >> "$repo_dir/.git/info/exclude"
+        jq -n --arg hook "$hook" --arg cmd "echo called >> '$count_file' && false" \
+            '{agent_sweep:{($hook):$cmd}}' > "$repo_dir/.ru-agent.json"
+        rc=0
+        "$E2E_RU_SCRIPT" agent-sweep >/dev/null 2>"$E2E_TEMP_DIR/$hook.stderr" || rc=$?
+        assert_equals 1 "$rc" "$hook failed after an observable side effect"
+        receipt=$(find "$XDG_STATE_HOME/ru/agent-sweep/runs" -name workflow.json -type f)
+        assert_equals "${hook}_applying" "$(jq -r .phase "$receipt")" "the interrupted $hook has no success receipt"
+        rc=0
+        "$E2E_RU_SCRIPT" agent-sweep --resume >/dev/null 2>"$E2E_TEMP_DIR/$hook-retry.stderr" || rc=$?
+        assert_equals 1 "$rc" "ambiguous $hook requires manual recovery"
+        assert_equals called "$(cat "$count_file")" "the $hook side effect ran exactly once"
+        e2e_cleanup
+    done
+    log_test_pass "$test_name"
+}
+
 test_agent_sweep_json_dry_run() {
     local test_name="agent-sweep: json dry-run output"
     log_test_start "$test_name"
@@ -160,7 +248,7 @@ test_agent_sweep_with_release_publishes_versioned_tag() {
     log_test_start "$test_name"
 
     e2e_setup
-    e2e_create_mock_ntm ok_with_release
+    e2e_create_mock_ntm release_planning_timeout
     e2e_init_ru
     # tag-only never needs GitHub; any gh call fails the run loudly.
     printf '#!/usr/bin/env bash\necho "gh $*" >> "%s/gh_calls.log"\nexit 1\n' "$E2E_TEMP_DIR" > "$E2E_MOCK_BIN/gh"
@@ -179,9 +267,38 @@ test_agent_sweep_with_release_publishes_versioned_tag() {
     git -C "$repo_dir" push --quiet origin HEAD 2>/dev/null
     e2e_add_repo "example/testrepo"
 
-    local out exit_code=0
-    out=$("$E2E_RU_SCRIPT" agent-sweep --with-release --json 2>"$E2E_TEMP_DIR/release.stderr") || exit_code=$?
-    assert_equals "0" "$exit_code" "agent-sweep --with-release exits 0"
+    local out exit_code=0 base committed updates
+    local state_dir="$XDG_STATE_HOME/ru/agent-sweep"
+    base=$(git -C "$repo_dir" rev-parse HEAD)
+    printf '#!/bin/sh\ncat >> "%s/received"\n' "$E2E_TEMP_DIR" > "$remote_dir/hooks/post-receive"
+    chmod +x "$remote_dir/hooks/post-receive"
+    "$E2E_RU_SCRIPT" agent-sweep --with-release --json >/dev/null 2>"$E2E_TEMP_DIR/timeout.stderr" || exit_code=$?
+    assert_equals 1 "$exit_code" "release planning timeout leaves an unfinished run"
+    assert_true "grep -q 'Phase 3 timed out' \"$E2E_TEMP_DIR/timeout.stderr\"" "timeout occurred during release planning"
+    committed=$(git -C "$repo_dir" rev-parse HEAD)
+    assert_equals "$base" "$(git -C "$repo_dir" rev-parse HEAD^)" "exactly one work commit precedes timeout"
+    assert_equals dirty "$(git -C "$repo_dir" show HEAD:modified.txt)" "commit contains the requested file"
+    cp "$state_dir/state.json" "$E2E_TEMP_DIR/interrupted.json"
+    export NTM_MOCK_SCENARIO=ok_with_release
+
+    printf 'keep this staged\n' > "$repo_dir/unrelated"
+    git -C "$repo_dir" add unrelated
+    exit_code=0
+    "$E2E_RU_SCRIPT" agent-sweep --resume >/dev/null 2>"$E2E_TEMP_DIR/staged.stderr" || exit_code=$?
+    assert_equals 1 "$exit_code" "unrelated staging blocks release recovery"
+    assert_equals 'keep this staged' "$(git -C "$repo_dir" show :unrelated)" "staged content survives"
+    git -C "$repo_dir" restore --staged -- unrelated
+    mv "$repo_dir/unrelated" "$E2E_TEMP_DIR/preserved"
+    git -C "$repo_dir" remote set-url --push origin "$E2E_TEMP_DIR/other.git"
+    exit_code=0
+    "$E2E_RU_SCRIPT" agent-sweep --resume >/dev/null 2>"$E2E_TEMP_DIR/receiver.stderr" || exit_code=$?
+    assert_equals 1 "$exit_code" "a changed receiver blocks continuation"
+    assert_equals "$committed" "$(git -C "$repo_dir" rev-parse HEAD)" "refusal preserves the confirmed commit"
+    git -C "$repo_dir" config --unset remote.origin.pushurl
+    exit_code=0
+    out=$("$E2E_RU_SCRIPT" agent-sweep --resume --json 2>"$E2E_TEMP_DIR/release.stderr") || exit_code=$?
+    assert_equals "0" "$exit_code" "agent-sweep --resume completes the release"
+    assert_equals "$committed" "$(git -C "$repo_dir" rev-parse 'v1.1.0^')" "release directly follows the original work commit"
     assert_equals "1.1.0" "$(git -C "$repo_dir" show v1.1.0:VERSION 2>/dev/null)" "The tag's VERSION is the planned release"
     assert_equals "## v1.1.0" "$(git -C "$repo_dir" show v1.1.0:CHANGELOG.md 2>/dev/null | grep -m1 '^## ')" "The tag's changelog leads with the planned entry"
     assert_equals "dirty" "$(git -C "$repo_dir" show v1.1.0:modified.txt 2>/dev/null)" "The swept commit is part of the release"
@@ -189,6 +306,21 @@ test_agent_sweep_with_release_publishes_versioned_tag() {
     assert_equals "$(git -C "$repo_dir" rev-parse 'v1.1.0^{commit}' 2>/dev/null)" "$(git -C "$remote_dir" rev-parse --verify --quiet HEAD)" "The receiver's branch is the release commit"
     assert_true "[[ ! -s \"$E2E_TEMP_DIR/gh_calls.log\" ]]" "tag-only never calls gh"
     assert_equals "1" "$(printf '%s\n' "$out" | jq -r '.data.summary.succeeded // empty' 2>/dev/null)" "The summary reports the released repo"
+
+    # Restore the interrupted checkpoint and suppress the terminal success,
+    # simulating interruption between workflow completion and journal append.
+    updates=$(cat "$E2E_TEMP_DIR/received")
+    cp "$E2E_TEMP_DIR/interrupted.json" "$state_dir/state.json"
+    jq -c 'select(.type != "summary" or .status != "success")' "$state_dir/results.ndjson" > "$E2E_TEMP_DIR/lost-summary"
+    cp "$E2E_TEMP_DIR/lost-summary" "$state_dir/results.ndjson"
+    export NTM_MOCK_ARGS_LOG="$E2E_TEMP_DIR/repair-ntm.log"
+    exit_code=0
+    out=$("$E2E_RU_SCRIPT" agent-sweep --resume --json 2>"$E2E_TEMP_DIR/repaired.stderr") || exit_code=$?
+    assert_equals 0 "$exit_code" "durable completion restores a missing summary"
+    assert_equals 1 "$(printf '%s' "$out" | jq -r '.data.summary.succeeded')" "repair reports the completed target"
+    assert_true "! grep -Eq 'spawn|send' \"$NTM_MOCK_ARGS_LOG\" 2>/dev/null" "repair never starts or prompts an agent"
+    assert_equals "$updates" "$(cat "$E2E_TEMP_DIR/received")" "journal repair leaves receiver updates unchanged"
+    unset NTM_MOCK_ARGS_LOG
 
     e2e_cleanup
     log_test_pass "$test_name"
@@ -408,12 +540,12 @@ test_agent_sweep_resume_retries_only_failed_targets() {
     retry_repo=$(create_dirty_repo retry)
     e2e_add_repo example/done
     e2e_add_repo example/retry
-    printf '\n.ru-agent.json\n' >> "$retry_repo/.git/info/exclude"
-    jq -cn --arg hook "test -f $E2E_TEMP_DIR/allow-retry" '{agent_sweep:{pre_hook:$hook}}' > "$retry_repo/.ru-agent.json"
+    # A preflight failure is retryable before any hook has been attempted.
+    git -C "$retry_repo" config user.name ""
 
     local output exit_code=0 state_dir="$XDG_STATE_HOME/ru/agent-sweep"
     output=$("$E2E_RU_SCRIPT" agent-sweep --execution-mode=apply --secret-scan=warn --json 2>"$E2E_TEMP_DIR/first.stderr") || exit_code=$?
-    assert_equals 1 "$exit_code" "the failed first attempt returns a failure"
+    assert_equals 2 "$exit_code" "the failed preflight returns a partial failure"
     assert_equals interrupted "$(jq -r .status "$state_dir/state.json")" "normal failure leaves a resumable checkpoint"
     assert_equals '["example/done"]' "$(jq -c .repos_completed "$state_dir/state.json")" "only the successful target is complete"
     local run_id done_head journal_before journal_lines
@@ -446,7 +578,7 @@ test_agent_sweep_resume_retries_only_failed_targets() {
     # original saved targets and restore apply/warn without requiring flags.
     unexpected_repo=$(create_dirty_repo unexpected)
     printf 'example/unexpected\n' > "$RU_CONFIG_DIR/repos.d/public.txt"
-    touch "$E2E_TEMP_DIR/allow-retry"
+    git -C "$retry_repo" config user.name "Test User"
     exit_code=0
     output=$("$E2E_RU_SCRIPT" agent-sweep --resume --json 2>"$E2E_TEMP_DIR/resume.stderr") || exit_code=$?
     assert_equals 0 "$exit_code" "the failed target succeeds on resume"
@@ -512,7 +644,7 @@ test_agent_sweep_clean_pending_requires_recovery() {
     assert_equals 1 "$exit_code" "resume refuses ambiguous clean work instead of dropping it"
     assert_equals "$committed_head" "$(git -C "$repo_dir" rev-parse HEAD)" "resume does not duplicate the existing commit"
     assert_equals "$run_id" "$(jq -r .run_id "$state_dir/state.json")" "the pending checkpoint remains available"
-    assert_true "grep -q 'already clean' \"$E2E_TEMP_DIR/clean-resume.stderr\"" "the diagnostic explains why recovery is required"
+    assert_true "grep -q 'post_hook_applying' \"$E2E_TEMP_DIR/clean-resume.stderr\"" "the diagnostic identifies the ambiguous hook"
     exit_code=0
     "$E2E_RU_SCRIPT" agent-sweep --restart >/dev/null 2>"$E2E_TEMP_DIR/restart.stderr" || exit_code=$?
     assert_equals 0 "$exit_code" "explicit restart retires an old run even when no dirty work remains"
@@ -751,10 +883,12 @@ test_agent_sweep_retry_preserves_initial_anchor() {
     export NTM_MOCK_SCENARIO=ok
     exit_code=0
     "$E2E_RU_SCRIPT" agent-sweep --resume >/dev/null 2>"$E2E_TEMP_DIR/retry.stderr" || exit_code=$?
-    assert_equals 0 "$exit_code" "dirty pending work resumes successfully"
+    assert_equals 1 "$exit_code" "resume refuses intervening manual commits"
     assert_equals "$initial_head" "$(git -C "$repo_dir" rev-parse "$anchor")" "retry does not advance the backup anchor"
     assert_equals "$before_bytes" "$(cat "$before_file")" "retry does not overwrite original Git evidence"
-    assert_equals dirty "$(git -C "$repo_dir" show HEAD:modified.txt)" "the pending change is committed"
+    assert_equals 'Intervening fixture work' "$(git -C "$repo_dir" log -1 --format=%s)" "manual commit stays at HEAD"
+    assert_equals dirty "$(cat "$repo_dir/modified.txt")" "the pending change survives refusal"
+    assert_true "[[ -f \"$state_dir/state.json\" ]]" "refusal preserves the checkpoint"
     e2e_cleanup
     log_test_pass "$test_name"
 }
@@ -762,6 +896,8 @@ test_agent_sweep_retry_preserves_initial_anchor() {
 # Run tests
 setup_cleanup_trap
 run_test test_agent_sweep_dry_run_lists_repo
+run_test test_agent_sweep_failed_commit_receipt_is_never_replayed
+run_test test_agent_sweep_failed_hooks_are_never_replayed
 run_test test_agent_sweep_json_dry_run
 run_test test_agent_sweep_single_repo_success
 run_test test_preflight_rebase_in_progress

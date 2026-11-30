@@ -5632,7 +5632,7 @@ execute_commit_plan() {
         return 1
     fi
 
-    local commit_index=0
+    local commit_index=0 next_head
     local commit_json
     while IFS= read -r commit_json; do
         ((commit_index++))
@@ -5659,7 +5659,12 @@ execute_commit_plan() {
         if ! commit_plan_stage_and_commit "$repo_path" "$commit_index" "$message" "$expected_head" "$approved_tree" "$plan_json" "$commit_source" "${commit_files[@]}"; then
             return 1
         fi
-        expected_head=$(git -C "$repo_path" rev-parse HEAD) || return 1
+        next_head=$(git -C "$repo_path" rev-parse --verify HEAD) || return 1
+        if [[ "$(git -C "$repo_path" rev-parse --verify "$next_head^")" != "$expected_head" ]]; then
+            log_error "HEAD moved beyond the newly created commit"
+            return 1
+        fi
+        expected_head="$next_head"
     done < <(echo "$plan_json" | jq -c '.commits[]' 2>/dev/null)
 
     if [[ $commit_index -eq 0 ]]; then
@@ -5735,6 +5740,9 @@ execute_commit_plan() {
         log_info "Pushed to remote"
     fi
 
+    # Expose the exact candidate to the caller even if a peer moves HEAD
+    # immediately after the executor returns.
+    COMMIT_PLAN_EXECUTED_HEAD="$expected_head"
     return 0
 }
 
@@ -6377,6 +6385,7 @@ release_restore_paths() {
 # is already present (a retry after an earlier run made the commit).
 release_prepare_commit() {
     local repo_path="$1" plan_json="$2" tag="$3" version="$4" entry="$5"
+    local expected_base="${6:-}" prepared_head
     local path old new result rc changelog="" created=""
     local -a paths=() changed=()
     while IFS= read -r -d '' path; do
@@ -6428,9 +6437,14 @@ release_prepare_commit() {
         [[ "$result" == updated ]] && changed+=("$changelog")
     fi
 
+    prepared_head=$(git -C "$repo_path" rev-parse --verify HEAD) || return 1
+    if [[ -n "$expected_base" && "$prepared_head" != "$expected_base" ]]; then
+        log_error "HEAD changed while preparing release files; preserving the checkout"
+        return 1
+    fi
     if [[ ${#changed[@]} -eq 0 ]]; then
-        git -C "$repo_path" rev-parse --verify HEAD
-        return
+        printf '%s\n' "$prepared_head"
+        return 0
     fi
     if ! git -C "$repo_path" add -- "${changed[@]}" ||
        ! git -C "$repo_path" commit --quiet --only -m "chore(release): $tag" -- "${changed[@]}" >/dev/null; then
@@ -6438,12 +6452,13 @@ release_prepare_commit() {
         release_restore_paths "$repo_path" "$created" "${changed[@]}"
         return 1
     fi
-    if [[ "$(git -C "$repo_path" -c core.quotePath=false diff-tree --no-commit-id --name-only -r HEAD | LC_ALL=C sort -u)" != \
+    prepared_head=$(git -C "$repo_path" rev-parse --verify HEAD) || return 1
+    if [[ "$(git -C "$repo_path" -c core.quotePath=false diff-tree --no-commit-id --name-only -r "$prepared_head" | LC_ALL=C sort -u)" != \
           "$(printf '%s\n' "${changed[@]}" | LC_ALL=C sort -u)" ]]; then
         log_error "The release commit does not contain exactly the planned release files"
         return 1
     fi
-    git -C "$repo_path" rev-parse --verify HEAD
+    printf '%s\n' "$prepared_head"
 }
 
 # Run the plan's checks on a clean checkout of the release commit, so what
@@ -6769,8 +6784,15 @@ execute_release_plan() {
         return 1
     fi
 
-    local strategy
-    strategy=$(get_release_strategy "$repo_path")
+    local strategy expected_strategy
+    strategy=$(get_release_strategy "$repo_path") || return 1
+    if [[ -n "$sweep_context" ]]; then
+        expected_strategy=$(run_with_input "$sweep_context" jq -er --arg current "$strategy" '.release_strategy // $current') || return 1
+        if [[ "$strategy" == never || "$strategy" != "$expected_strategy" ]]; then
+            log_error "Effective release strategy changed after planning; preserving the pending release"
+            return 1
+        fi
+    fi
     case "$strategy" in
         never)
             log_info "Release strategy is 'never', skipping release for $repo_path"
@@ -6838,7 +6860,7 @@ execute_release_plan() {
         return 1
     fi
 
-    local state_file tag_object="" commit="" output
+    local state_file tag_object="" commit="" output base=""
     state_file=$(release_state_file "$repo_path" "$tag_name") || return 1
     if [[ -f "$state_file" ]]; then
         if [[ -n "$sweep_context" ]]; then
@@ -6865,7 +6887,7 @@ execute_release_plan() {
 
     if [[ -z "$commit" ]]; then
         if [[ -n "$sweep_context" ]]; then
-            local plan_hash base claim
+            local plan_hash claim
             plan_hash=$(printf '%s' "$plan_json" | git -C "$repo_path" hash-object --stdin) || return 1
             base=$(run_with_input "$sweep_context" jq -er '.commit_head') || return 1
             release_check_sweep_checkout "$repo_path" "$base" "$sweep_identity" || return 1
@@ -6881,7 +6903,14 @@ execute_release_plan() {
             fi
             rm -f -- "$claim"
         fi
-        commit=$(release_prepare_commit "$repo_path" "$plan_json" "$tag_name" "$plain_version" "$entry") || return 1
+        commit=$(release_prepare_commit "$repo_path" "$plan_json" "$tag_name" "$plain_version" "$entry" "$base") || return 1
+        if [[ -n "$sweep_context" ]]; then
+            if [[ "$commit" != "$base" && "$(git -C "$repo_path" show -s --format=%P "$commit")" != "$base" ]]; then
+                log_error "Prepared release commit does not follow the confirmed sweep HEAD"
+                return 1
+            fi
+            release_check_sweep_checkout "$repo_path" "$commit" "$sweep_identity" || return 1
+        fi
         local release_tree
         release_tree=$(git -C "$repo_path" rev-parse --verify "$commit^{tree}") || return 1
         release_state_set "$state_file" '.tag = $tag | .version = $version | .commit = $commit | .tree = $tree | .complete = false' \
@@ -28816,6 +28845,17 @@ run_parallel_preflight() {
 #   4 - Invalid arguments
 #   5 - Interrupted (use --resume to continue)
 #------------------------------------------------------------------------------
+agent_sweep_check_planning_tools() {
+    if ! ntm_check_available; then
+        log_error "ntm (Named Tmux Manager) is not available"
+        return 3
+    fi
+    if ! command -v tmux &>/dev/null; then
+        log_error "tmux is required for agent-sweep planning"
+        return 3
+    fi
+}
+
 cmd_agent_sweep() {
     # Default configuration
     local with_release=false
@@ -29068,14 +29108,13 @@ cmd_agent_sweep() {
         return 0
     fi
 
-    # Preview and empty runs do not execute agents and need no NTM/tmux.
-    if ! ntm_check_available; then
-        log_error "ntm (Named Tmux Manager) is not available"
+    # Recovery from a saved release plan or completion receipt needs no agent.
+    if [[ "$resume" != true ]] && ! agent_sweep_check_planning_tools; then
         release_lock
         return 3
     fi
-    if ! command -v tmux &>/dev/null || ! command -v jq &>/dev/null; then
-        log_error "tmux and jq are required for agent-sweep execution"
+    if ! command -v jq &>/dev/null; then
+        log_error "jq is required for agent-sweep execution"
         release_lock
         return 3
     fi
@@ -29378,11 +29417,7 @@ run_single_agent_workflow() {
     fi
     rp=$(agent_sweep_repo_root "$rp") || return 1
     repo_key=$(agent_sweep_repo_key "$rp") || return 1
-    if [[ "$SWEEP_RESUMING" == true ]] && ! has_uncommitted_changes "$rp"; then
-        log_error "Unfinished work for $rn is already clean; inspect its retained commit/release artifacts before restarting"
-        write_result "$rn" resume failed 0 "unfinished clean repository requires phase recovery" "$rp"
-        return 1
-    fi
+    sweep_receipt_check_target "$repo_spec" "$repo_key" || return 1
 
     if ! load_repo_agent_config "$rp"; then
         log_error "Failed to load agent-sweep config for $rn"
@@ -29412,14 +29447,23 @@ run_single_agent_workflow() {
         log_error "Could not initialize checkout artifacts for $rn"
         return 1
     }
-    if [[ -n "$artifact_dir" && ! -f "${artifact_dir}/git_before.txt" ]]; then
-        capture_git_state "$rp" "${artifact_dir}/git_before.txt" || true
-    fi
-
-    # Linked worktrees share refs. Keep each checkout's original anchor before
-    # hooks or agents can change it, and never move it forward on a retry.
+    local workflow_receipt="$artifact_dir/workflow.json" workflow_state entry_phase
     local backup_ref="refs/agent-sweep/pre-run-${RUN_ID:-unknown}-${repo_key}"
+    if [[ "$SWEEP_RESUMING" == true && ! -f "$workflow_receipt" ]]; then
+        # Legacy anchors and snapshots prove an attempt, never completion.
+        if [[ -f "$artifact_dir/git_before.txt" ]] ||
+           git -C "$rp" show-ref --verify --quiet "$backup_ref" ||
+           ! has_uncommitted_changes "$rp"; then
+            log_error "Unfinished work for $rn has no workflow receipt; inspect its retained artifacts before restarting"
+            return 1
+        fi
+    fi
+    if [[ ! -f "$artifact_dir/git_before.txt" ]]; then
+        [[ ! -e "$workflow_receipt" ]] || { log_error "Original snapshot missing for $rn"; return 1; }
+        capture_git_state "$rp" "$artifact_dir/git_before.txt" || return 1
+    fi
     if ! git -C "$rp" show-ref --verify --quiet "$backup_ref"; then
+        [[ ! -e "$workflow_receipt" ]] || { log_error "Original anchor missing for $rn"; return 1; }
         if ! git -C "$rp" update-ref -m "agent-sweep backup before run ${RUN_ID:-unknown}" \
             "$backup_ref" HEAD ""; then
             log_error "Could not preserve the pre-run anchor for $rn"
@@ -29427,10 +29471,51 @@ run_single_agent_workflow() {
         fi
     fi
 
+    sweep_receipt_open "$workflow_receipt" "$repo_spec" "$rp" "$repo_key" || return 1
+    entry_phase=$(run_with_input "$workflow_state" jq -er '.phase') || return 1
+    local expected_head=""
+    local recorded_head recorded_tree
+    recorded_head=$(run_with_input "$workflow_state" jq -r '.commit_head // empty') || return 1
+    if [[ -n "$recorded_head" ]]; then
+        recorded_tree=$(run_with_input "$workflow_state" jq -er .commit_tree) || return 1
+        if [[ "$(git -C "$rp" rev-parse --verify "$recorded_head^{tree}")" != "$recorded_tree" ]]; then
+            log_error "Recorded commit tree is unavailable or mismatched for $rn"
+            return 1
+        fi
+    fi
+    case "$entry_phase" in
+        pending|pre_hook_done)
+            if [[ "$SWEEP_RESUMING" == true ]]; then
+                expected_head=$(run_with_input "$workflow_state" jq -er '.pre_hook_head // .binding.anchor') || return 1
+                if [[ "$(git -C "$rp" rev-parse HEAD)" != "$expected_head" ]] || ! has_uncommitted_changes "$rp"; then
+                    log_error "Unconfirmed commit for $rn; original dirty checkout required for retry"
+                    return 1
+                fi
+            fi ;;
+        commit_done)
+            sweep_receipt_require_clean "$rp" "$recorded_head" || return 1 ;;
+        release_applying)
+            # The bound per-tag state supplies the only other admissible HEAD.
+            ;;
+        release_done)
+            expected_head=$(run_with_input "$workflow_state" jq -er .final_head) || return 1
+            sweep_receipt_require_clean "$rp" "$expected_head" || return 1 ;;
+        complete)
+            # Repair the terminal summary only. A successful post-hook may
+            # legitimately have created working files; no Git mutation follows.
+            expected_head=$(run_with_input "$workflow_state" jq -er .final_head) || return 1
+            [[ "$(git -C "$rp" rev-parse HEAD)" == "$expected_head" ]] || return 1
+            return 0 ;;
+        *)
+            log_error "Unfinished $entry_phase for $rn requires manual recovery; inspect $workflow_receipt"
+            return 1 ;;
+    esac
+
     # Optional pre-hook
     agent_sweep_check_cancelled "$rp" || return 1
-    if [[ -n "$AGENT_SWEEP_PRE_HOOK" ]]; then
+    if [[ "$entry_phase" == pending && -n "$AGENT_SWEEP_PRE_HOOK" ]]; then
         local pre_output pre_exit
+        sweep_receipt_update '.phase="pre_hook_applying"' || return 1
         if pre_output=$( (cd "$rp" && eval "$AGENT_SWEEP_PRE_HOOK") 2>&1); then
             pre_exit=0
         else
@@ -29443,6 +29528,8 @@ run_single_agent_workflow() {
             capture_final_artifacts "$rp" ""
             return 1
         fi
+        expected_head=$(git -C "$rp" rev-parse --verify HEAD) || return 1
+        sweep_receipt_update '.phase="pre_hook_done" | .pre_hook_head=$head' --arg head "$expected_head" || return 1
     fi
 
     # Session cleanup helper (honor keep-sessions flags)
@@ -29459,10 +29546,50 @@ run_single_agent_workflow() {
         ntm_kill_session "$session_name"
     }
 
-    # Spawn session
+    local needs_release=false release_strategy=never saved_strategy
+    if [[ "$with_release" == true ]]; then
+        release_strategy=$(get_release_strategy "$rp") || return 1
+    fi
+    saved_strategy=$(run_with_input "$workflow_state" jq -r '.release_strategy // empty') || return 1
+    if [[ -n "$saved_strategy" ]]; then
+        if [[ "$release_strategy" != "$saved_strategy" ]]; then
+            log_error "Release strategy for $rn changed from $saved_strategy to $release_strategy; retaining the saved workflow"
+            return 1
+        fi
+    else
+        sweep_receipt_update '.release_strategy=$strategy' --arg strategy "$release_strategy" || return 1
+    fi
+    if [[ "$with_release" == true && "$release_strategy" != never ]] &&
+       ! should_skip_phase phase3 && ! should_skip_phase release; then
+        needs_release=true
+    fi
+    local session_name=""
+    if [[ "$entry_phase" == pending || "$entry_phase" == pre_hook_done ||
+          ( "$entry_phase" == commit_done && "$needs_release" == true ) ]]; then
+        if [[ "$SWEEP_RESUMING" == true ]]; then
+            agent_sweep_check_planning_tools || return 3
+        fi
+        start_sweep_workflow_session || return 1
+    fi
+
+    local result=0
+    run_sweep_workflow_phases || result=$?
+    capture_final_artifacts "$rp" "$session_name"
+    if [[ "$result" -ne 0 ]]; then
+        _maybe_kill_session "$session_name" true
+        return "$result"
+    fi
+    _maybe_kill_session "$session_name"
+    local duration=$(( $(date +%s) - start_time ))
+    write_result "$rn" "agent-sweep" "success" "$duration" "" "$rp"
+    return 0
+}
+
+# These variables belong to the enclosing per-checkout worker.
+start_sweep_workflow_session() {
     agent_sweep_check_cancelled "$rp" || return 1
     progress_update_phase "spawn"
-    local session_name session_label
+    local session_label
     session_label=$(sanitize_session_name "$rn")
     session_name="ru_sweep_${session_label:0:24}_${repo_key}_$$"
     local spawn_result spawn_exit
@@ -29482,12 +29609,17 @@ run_single_agent_workflow() {
     SWEEP_LAST_SESSION_NAME="$session_name"
     write_result "$rn" "spawn" "ok" 0 "" "$rp"
 
+    return 0
+}
+
+run_sweep_workflow_phases() {
     local pane_output=""
     local phase_start phase_duration
 
     # Phase 1: Understanding
     agent_sweep_check_cancelled "$rp" "$session_name" || return 1
-    if ! should_skip_phase "phase1" && ! should_skip_phase "understanding"; then
+    if [[ "$entry_phase" == pending || "$entry_phase" == pre_hook_done ]] &&
+       ! should_skip_phase "phase1" && ! should_skip_phase "understanding"; then
         progress_update_phase 1
         local phase1_prompt
         phase1_prompt=$(get_effective_phase_prompt 1 "$rp")
@@ -29500,8 +29632,6 @@ run_single_agent_workflow() {
         if ! ntm_send_prompt "$session_name" "$phase1_prompt" >/dev/null 2>&1; then
             log_error "Failed to send Phase 1 prompt for $rn"
             write_result "$rn" "phase1" "failed" 0 "send prompt failed" "$rp"
-            capture_final_artifacts "$rp" "$session_name"
-            _maybe_kill_session "$session_name" "true"
             return 1
         fi
 
@@ -29511,8 +29641,6 @@ run_single_agent_workflow() {
             log_error "Phase 1 timed out for $rn"
             write_result "$rn" "phase1" "timeout" "$phase_duration" "" "$rp"
             log_activity_snapshot "$rp" "phase1" "timeout"
-            capture_final_artifacts "$rp" "$session_name"
-            _maybe_kill_session "$session_name" "true"
             return 1
         fi
 
@@ -29534,7 +29662,8 @@ run_single_agent_workflow() {
 
     # Phase 2: Commit plan
     agent_sweep_check_cancelled "$rp" "$session_name" || return 1
-    if should_skip_phase "phase2" || should_skip_phase "commit"; then
+    if [[ "$entry_phase" != pending && "$entry_phase" != pre_hook_done ]] ||
+       should_skip_phase "phase2" || should_skip_phase "commit"; then
         log_verbose "Skipping Phase 2 for $rn"
         write_result "$rn" "phase2" "skipped" 0 "" "$rp"
     else
@@ -29550,8 +29679,6 @@ run_single_agent_workflow() {
         if ! ntm_send_prompt "$session_name" "$phase2_prompt" >/dev/null 2>&1; then
             log_error "Failed to send Phase 2 prompt for $rn"
             write_result "$rn" "phase2" "failed" 0 "send prompt failed" "$rp"
-            capture_final_artifacts "$rp" "$session_name"
-            _maybe_kill_session "$session_name" "true"
             return 1
         fi
 
@@ -29561,8 +29688,6 @@ run_single_agent_workflow() {
             log_error "Phase 2 timed out for $rn"
             write_result "$rn" "phase2" "timeout" "$phase_duration" "" "$rp"
             log_activity_snapshot "$rp" "phase2" "timeout"
-            capture_final_artifacts "$rp" "$session_name"
-            _maybe_kill_session "$session_name" "true"
             return 1
         fi
 
@@ -29573,8 +29698,6 @@ run_single_agent_workflow() {
             log_error "Commit plan JSON not found for $rn"
             write_result "$rn" "phase2" "failed" "$phase_duration" "missing commit plan json" "$rp"
             log_activity_snapshot "$rp" "phase2" "failed"
-            capture_final_artifacts "$rp" "$session_name"
-            _maybe_kill_session "$session_name" "true"
             return 1
         fi
 
@@ -29587,8 +29710,6 @@ run_single_agent_workflow() {
                 log_error "Commit plan validation failed for $rn: ${VALIDATION_ERROR:-unknown}"
                 write_result "$rn" "validation" "failed" 0 "${VALIDATION_ERROR:-validation failed}" "$rp"
                 log_activity_snapshot "$rp" "phase2" "validation_failed"
-                capture_final_artifacts "$rp" "$session_name"
-                _maybe_kill_session "$session_name" "true"
                 return 1
             fi
             write_result "$rn" "validation" "ok" 0 "" "$rp"
@@ -29596,14 +29717,31 @@ run_single_agent_workflow() {
         else
             agent_sweep_check_cancelled "$rp" "$session_name" || return 1
             progress_update_phase "apply"
+            # Recheck the checkout and receiver after the agent's planning
+            # interval, before authorizing any commit or publication.
+            sweep_receipt_open "$workflow_receipt" "$repo_spec" "$rp" "$repo_key" || return 1
+            expected_head=$(run_with_input "$workflow_state" jq -er '.pre_hook_head // .binding.anchor') || return 1
+            if [[ "$(git -C "$rp" rev-parse --verify HEAD)" != "$expected_head" ]]; then
+                log_error "HEAD changed during commit planning for $rn"
+                return 1
+            fi
+            local COMMIT_PLAN_EXECUTED_HEAD=""
+            sweep_receipt_update '.phase="commit_applying" | .commit_plan=$plan' --arg plan "$commit_plan" || return 1
             if ! execute_commit_plan "$commit_plan" "$rp"; then
                 log_error "Commit execution failed for $rn"
                 write_result "$rn" "execution" "failed" 0 "commit execution failed" "$rp"
                 log_activity_snapshot "$rp" "phase2" "execution_failed"
-                capture_final_artifacts "$rp" "$session_name"
-                _maybe_kill_session "$session_name" "true"
                 return 1
             fi
+            local head tree
+            head="$COMMIT_PLAN_EXECUTED_HEAD"
+            tree=$(git -C "$rp" rev-parse --verify "$head^{tree}") || return 1
+            if [[ "$(git -C "$rp" rev-parse --verify HEAD)" != "$head" || "$tree" != "$COMMIT_PLAN_VALIDATED_TREE" ]]; then
+                log_error "The checkout differs from the confirmed commit candidate for $rn"
+                return 1
+            fi
+            sweep_receipt_update '.phase="commit_done" | .commit_head=$head | .commit_tree=$tree' \
+                --arg head "$head" --arg tree "$tree" || return 1
             write_result "$rn" "execution" "ok" 0 "" "$rp"
         fi
         log_activity_snapshot "$rp" "phase2" "complete"
@@ -29611,19 +29749,10 @@ run_single_agent_workflow() {
 
     # Phase 3: Release (optional)
     agent_sweep_check_cancelled "$rp" "$session_name" || return 1
-    local release_strategy
-    release_strategy=$(get_release_strategy "$rp")
-    if [[ "$with_release" == true && "$release_strategy" != "never" ]] && \
-       ! should_skip_phase "phase3" && ! should_skip_phase "release"; then
+    local release_plan=""
+    if [[ "$needs_release" == true && "$entry_phase" != release_done && "$entry_phase" != release_applying ]]; then
         progress_update_phase 3
-        local phase3_prompt release_context="" release_base release_ref
-        if [[ "$exec_mode" != plan ]]; then
-            release_base=$(git -C "$rp" rev-parse --verify HEAD) || return 1
-            release_ref=$(git -C "$rp" symbolic-ref --quiet HEAD) || return 1
-            release_context=$(jq -cn --arg run "$RUN_ID" --arg spec "$repo_spec" --arg key "$repo_key" \
-                --arg base "$release_base" --arg ref "$release_ref" \
-                '{workflow:{run_id:$run,repo_spec:$spec,repo_key:$key,ref:$ref},commit_head:$base}') || return 1
-        fi
+        local phase3_prompt
         phase3_prompt=$(get_effective_phase_prompt 3 "$rp")
         if [[ -n "$AGENT_SWEEP_EXTRA_CONTEXT" ]]; then
             phase3_prompt+=$'\n\nAdditional context:\n'"$AGENT_SWEEP_EXTRA_CONTEXT"
@@ -29634,8 +29763,6 @@ run_single_agent_workflow() {
         if ! ntm_send_prompt "$session_name" "$phase3_prompt" >/dev/null 2>&1; then
             log_error "Failed to send Phase 3 prompt for $rn"
             write_result "$rn" "phase3" "failed" 0 "send prompt failed" "$rp"
-            capture_final_artifacts "$rp" "$session_name"
-            _maybe_kill_session "$session_name" "true"
             return 1
         fi
 
@@ -29645,46 +29772,56 @@ run_single_agent_workflow() {
             log_error "Phase 3 timed out for $rn"
             write_result "$rn" "phase3" "timeout" "$phase_duration" "" "$rp"
             log_activity_snapshot "$rp" "phase3" "timeout"
-            capture_final_artifacts "$rp" "$session_name"
-            _maybe_kill_session "$session_name" "true"
             return 1
         fi
 
         phase_duration=$(( $(date +%s) - phase_start ))
         pane_output=$(capture_pane_output "$session_name" 10000 2>/dev/null || true)
-        local release_plan=""
         if ! release_plan=$(extract_plan_json "$pane_output" "RELEASE_PLAN"); then
             log_error "Release plan JSON not found for $rn"
             write_result "$rn" "phase3" "failed" "$phase_duration" "missing release plan json" "$rp"
             log_activity_snapshot "$rp" "phase3" "failed"
-            capture_final_artifacts "$rp" "$session_name"
-            _maybe_kill_session "$session_name" "true"
             return 1
         fi
 
         [[ -n "$artifact_dir" ]] && capture_plan_json "$rp" "release" "$release_plan" || true
         write_result "$rn" "phase3" "ok" "$phase_duration" "" "$rp"
+    elif [[ "$entry_phase" == release_applying ]]; then
+        release_plan=$(run_with_input "$workflow_state" jq -er .release_plan) || return 1
+    fi
 
+    if [[ -n "$release_plan" ]]; then
         if [[ "$exec_mode" == "plan" ]]; then
             if ! validate_release_plan "$release_plan" "$rp"; then
                 log_error "Release plan validation failed for $rn: ${VALIDATION_ERROR:-unknown}"
                 write_result "$rn" "release" "failed" 0 "${VALIDATION_ERROR:-validation failed}" "$rp"
                 log_activity_snapshot "$rp" "phase3" "validation_failed"
-                capture_final_artifacts "$rp" "$session_name"
-                _maybe_kill_session "$session_name" "true"
                 return 1
             fi
             write_result "$rn" "release" "skipped" 0 "plan mode" "$rp"
         else
             agent_sweep_check_cancelled "$rp" "$session_name" || return 1
-            if ! execute_release_plan "$release_plan" "$rp" "$release_context"; then
+            local base release_binding progress
+            if [[ "$entry_phase" != release_applying ]]; then
+                base=$(run_with_input "$workflow_state" jq -r '.commit_head // empty') || return 1
+                [[ -n "$base" ]] || base=$(git -C "$rp" rev-parse --verify HEAD) || return 1
+                if [[ "$entry_phase" == commit_done ]]; then
+                    sweep_receipt_require_clean "$rp" "$base" || return 1
+                fi
+                sweep_receipt_update '.phase="release_applying" | .release_plan=$plan | .release_base=$base' \
+                    --arg plan "$release_plan" --arg base "$base" || return 1
+            fi
+            release_binding=$(run_with_input "$workflow_state" jq -ce '{workflow:.binding,commit_head:.release_base,release_strategy:.release_strategy}') || return 1
+            progress=$(sweep_release_progress "$release_plan" "$rp" "$release_binding") || return 1
+            [[ "$progress" == pending || "$progress" == complete ]] || return 1
+            if [[ "$progress" == pending ]] && ! execute_release_plan "$release_plan" "$rp" "$release_binding"; then
                 log_error "Release execution failed for $rn"
                 write_result "$rn" "release" "failed" 0 "release execution failed" "$rp"
                 log_activity_snapshot "$rp" "phase3" "execution_failed"
-                capture_final_artifacts "$rp" "$session_name"
-                _maybe_kill_session "$session_name" "true"
                 return 1
             fi
+            expected_head=$(git -C "$rp" rev-parse --verify HEAD) || return 1
+            sweep_receipt_update '.phase="release_done" | .final_head=$head' --arg head "$expected_head" || return 1
             write_result "$rn" "release" "ok" 0 "" "$rp"
         fi
         log_activity_snapshot "$rp" "phase3" "complete"
@@ -29697,6 +29834,11 @@ run_single_agent_workflow() {
     agent_sweep_check_cancelled "$rp" "$session_name" || return 1
     if [[ -n "$AGENT_SWEEP_POST_HOOK" ]]; then
         local post_output post_exit
+        if [[ "$entry_phase" == commit_done || "$entry_phase" == release_applying || "$entry_phase" == release_done ]]; then
+            expected_head=$(run_with_input "$workflow_state" jq -er '.final_head // .commit_head') || return 1
+            sweep_receipt_require_clean "$rp" "$expected_head" || return 1
+        fi
+        sweep_receipt_update '.phase="post_hook_applying"' || return 1
         if post_output=$( (cd "$rp" && eval "$AGENT_SWEEP_POST_HOOK") 2>&1); then
             post_exit=0
         else
@@ -29706,18 +29848,12 @@ run_single_agent_workflow() {
         if [[ $post_exit -ne 0 ]]; then
             log_error "Post-hook failed for $rn (exit $post_exit): $post_output"
             write_result "$rn" "post_hook" "failed" 0 "post-hook failed" "$rp"
-            capture_final_artifacts "$rp" "$session_name"
-            _maybe_kill_session "$session_name" "true"
             return 1
         fi
     fi
 
-    capture_final_artifacts "$rp" "$session_name"
-    _maybe_kill_session "$session_name"
-
-    local duration=$(( $(date +%s) - start_time ))
-    write_result "$rn" "agent-sweep" "success" "$duration" "" "$rp"
-    return 0
+    expected_head=$(git -C "$rp" rev-parse --verify HEAD) || return 1
+    sweep_receipt_update '.phase="complete" | .final_head=$head' --arg head "$expected_head"
 }
 
 get_first_failed_session() {
