@@ -169,7 +169,7 @@ test_preflight_git_email_not_configured() {
     # Set push strategy to none since we're testing identity, not upstream
     AGENT_SWEEP_PUSH_STRATEGY="none"
 
-    if HOME="$temp_dir" repo_preflight_check "$repo_dir"; then
+    if HOME="$temp_dir" GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null repo_preflight_check "$repo_dir"; then
         fail "Should reject repo without user.email"
     else
         assert_equals "git_email_not_configured" "$PREFLIGHT_SKIP_REASON" "Correct skip reason"
@@ -197,7 +197,7 @@ test_preflight_git_name_not_configured() {
     # Set push strategy to none since we're testing identity, not upstream
     AGENT_SWEEP_PUSH_STRATEGY="none"
 
-    if HOME="$temp_dir" repo_preflight_check "$repo_dir"; then
+    if HOME="$temp_dir" GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null repo_preflight_check "$repo_dir"; then
         fail "Should reject repo without user.name"
     else
         assert_equals "git_name_not_configured" "$PREFLIGHT_SKIP_REASON" "Correct skip reason"
@@ -286,39 +286,99 @@ test_preflight_dirty_submodules() {
     git -C "$parent" add parent.txt
     git -C "$parent" commit -m "Parent init" >/dev/null 2>&1
 
-    # Add submodule
-    if ! git -C "$parent" submodule add "file://$submod" sub >/dev/null 2>&1; then
+    # This fixture uses only local repositories; file transport must be explicit.
+    if ! git -c protocol.file.allow=always -C "$parent" submodule add "file://$submod" sub >/dev/null 2>&1; then
         AGENT_SWEEP_PUSH_STRATEGY=""
-        skip_test "Could not create submodule (git submodule add failed)"
-        return 0
-    fi
-    git -C "$parent" commit -m "Add submodule" >/dev/null 2>&1
-
-    # Verify submodule directory exists
-    if [[ ! -d "$parent/sub" ]]; then
-        AGENT_SWEEP_PUSH_STRATEGY=""
-        skip_test "Submodule directory not created"
-        return 0
-    fi
-
-    # Verify clean submodule passes
-    if ! repo_preflight_check "$parent"; then
-        AGENT_SWEEP_PUSH_STRATEGY=""
-        fail "Clean submodule should pass (got: $PREFLIGHT_SKIP_REASON)"
+        fail "Could not create the local submodule fixture"
         return 1
     fi
+    git -C "$parent" commit -m "Add submodule" >/dev/null 2>&1 || return 1
+    git -C "$parent/sub" config user.email "test@test.com"
+    git -C "$parent/sub" config user.name "Test"
+    git -C "$parent" config submodule.sub.ignore all
 
-    # Make submodule dirty by creating a new commit
-    # (git submodule status shows + when submodule HEAD differs from recorded commit)
+    # Verify clean submodule passes
+    assert_success "Clean submodule passes" repo_preflight_check "$parent"
+    assert_empty "$PREFLIGHT_SKIP_REASON" "Clean submodule has no skip reason"
+
+    # A matching gitlink does not make untracked or staged work safe to automate.
+    local result=0 original_parent original_submodule submodule_git_dir index_before
+    original_parent=$(git -C "$parent" rev-parse HEAD)
+    original_submodule=$(git -C "$parent/sub" rev-parse HEAD)
+    submodule_git_dir=$(git -C "$parent/sub" rev-parse --absolute-git-dir)
     echo "dirty content" > "$parent/sub/dirty.txt"
-    git -C "$parent/sub" add dirty.txt
-    git -C "$parent/sub" commit -m "Dirty commit" >/dev/null 2>&1
+    repo_preflight_check "$parent" || result=$?
+    assert_equals "1" "$result" "Untracked submodule content blocks automation even when ignored by parent status"
+    assert_equals "dirty_submodules" "$PREFLIGHT_SKIP_REASON" "Untracked content has the submodule skip reason"
+    assert_file_contains "$parent/sub/dirty.txt" "dirty content" "Refusal preserves untracked content"
 
-    if repo_preflight_check "$parent"; then
-        fail "Should reject dirty submodule"
-    else
-        assert_equals "dirty_submodules" "$PREFLIGHT_SKIP_REASON" "Correct skip reason"
-    fi
+    git -C "$parent/sub" add dirty.txt
+    index_before=$(git -C "$parent/sub" hash-object "$submodule_git_dir/index")
+    result=0
+    repo_preflight_check "$parent" || result=$?
+    assert_equals "1" "$result" "Staged submodule content blocks automation"
+    assert_equals "dirty_submodules" "$PREFLIGHT_SKIP_REASON" "Staged content has the submodule skip reason"
+    assert_equals "$index_before" "$(git -C "$parent/sub" hash-object "$submodule_git_dir/index")" "Refusal preserves exact submodule index bytes"
+    assert_equals "$original_parent" "$(git -C "$parent" rev-parse HEAD)" "Preflight does not commit the parent"
+    assert_equals "$original_submodule" "$(git -C "$parent/sub" rev-parse HEAD)" "Preflight does not commit the submodule"
+
+    git -C "$parent/sub" commit -m "Dirty commit" >/dev/null 2>&1 || return 1
+    result=0
+    repo_preflight_check "$parent" || result=$?
+    assert_equals "1" "$result" "A moved submodule HEAD remains blocked"
+    assert_equals "dirty_submodules" "$PREFLIGHT_SKIP_REASON" "A moved HEAD has the submodule skip reason"
+    git -C "$parent" add sub
+    assert_success "A deliberately staged clean submodule commit passes" repo_preflight_check "$parent"
+    git -C "$parent" commit -m "Record submodule commit" >/dev/null 2>&1 || return 1
+    assert_success "A deliberately recorded clean submodule commit passes" repo_preflight_check "$parent"
+
+    echo "tracked modification" >> "$parent/sub/sub.txt"
+    result=0
+    repo_preflight_check "$parent" || result=$?
+    assert_equals "1" "$result" "Unstaged tracked submodule content blocks automation"
+    assert_equals "dirty_submodules" "$PREFLIGHT_SKIP_REASON" "Tracked modifications have the submodule skip reason"
+    assert_file_contains "$parent/sub/sub.txt" "tracked modification" "Refusal preserves tracked modifications"
+    git -C "$parent/sub" add sub.txt
+    git -C "$parent/sub" commit -m "Preserve tracked modification" >/dev/null 2>&1 || return 1
+    git -C "$parent" add sub
+    git -C "$parent" commit -m "Record tracked modification" >/dev/null 2>&1 || return 1
+    assert_success "Clean control passes after recording tracked changes" repo_preflight_check "$parent"
+
+    # Nested modules and paths containing spaces obey the same contract.
+    local nested="$parent/sub/nested module"
+    git -c protocol.file.allow=always -C "$parent/sub" submodule add "file://$submod" "nested module" >/dev/null 2>&1 || return 1
+    git -C "$parent/sub" commit -m "Add nested submodule" >/dev/null 2>&1 || return 1
+    git -C "$parent" add sub
+    git -C "$parent" commit -m "Record nested submodule" >/dev/null 2>&1 || return 1
+    git -C "$nested" config user.email "test@test.com"
+    git -C "$nested" config user.name "Test"
+    git -C "$parent/sub" config "submodule.nested module.ignore" all
+    assert_success "Clean nested submodules pass" repo_preflight_check "$parent"
+    echo "nested work" > "$nested/untracked.txt"
+    result=0
+    repo_preflight_check "$parent" || result=$?
+    assert_equals "1" "$result" "Nested untracked work blocks automation"
+    assert_equals "dirty_submodules" "$PREFLIGHT_SKIP_REASON" "Nested work has the submodule skip reason"
+    assert_file_contains "$nested/untracked.txt" "nested work" "Refusal preserves nested untracked work"
+    git -C "$nested" add untracked.txt
+    git -C "$nested" commit -m "Preserve nested work" >/dev/null 2>&1 || return 1
+    git -C "$parent/sub" add "nested module"
+    git -C "$parent/sub" commit -m "Record nested work" >/dev/null 2>&1 || return 1
+    git -C "$parent" add sub
+    git -C "$parent" commit -m "Record clean nested modules" >/dev/null 2>&1 || return 1
+    assert_success "Clean nested control passes after recording work" repo_preflight_check "$parent"
+
+    local inspection_result
+    inspection_result=$(
+        git() {
+            [[ "$*" != *"submodule foreach"* ]] || return 42
+            command git "$@"
+        }
+        result=0
+        repo_preflight_check "$parent" || result=$?
+        printf '%s|%s' "$result" "$PREFLIGHT_SKIP_REASON"
+    )
+    assert_equals "1|dirty_submodules" "$inspection_result" "Failed submodule inspection cannot be treated as clean"
 
     AGENT_SWEEP_PUSH_STRATEGY=""
     log_test_pass "Preflight rejects dirty submodules"

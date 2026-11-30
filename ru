@@ -846,7 +846,7 @@ detect_package_managers() {
     local node_result node_manager node_file node_rc=0
     node_result=$(_resolve_node_manager "$repo_path") || node_rc=$?
     if [[ "$node_rc" -eq 0 ]]; then
-        IFS=$'\t' read -r node_manager node_file <<< "$node_result"
+        IFS=$'\t' run_with_input "$node_result" read -r node_manager node_file
         managers+=("$node_manager")
         files["$node_manager"]="$node_file"
     elif [[ "$node_rc" -ne 1 ]]; then
@@ -1670,7 +1670,7 @@ _dep_scan_pip_pins() {
         _dep_scan_error pip missing_tool "Python dependency discovery requires python3 and pip"
         return 3
     fi
-    message=$(cd "$repo" && python3 -I - "${timeout_seconds:-900}" <<'PY'
+    message=$(cd "$repo" && python3 -I -c '
 import json
 from pathlib import Path
 import re
@@ -1694,7 +1694,7 @@ def fail(message, code):
 
 project_env = Path(".venv")
 if (project_env / "pyvenv.cfg").is_file() and project_env.resolve() != Path(sys.prefix).resolve():
-    fail("Activate this project's .venv before scanning its dependency pins", 4)
+    fail("Activate this project'\''s .venv before scanning its dependency pins", 4)
 
 pins = {}
 try:
@@ -1767,8 +1767,7 @@ for name, current in pins.items():
     elif current not in versions:
         fail("The pinned version for " + name + " is absent from the available releases", 5)
 print(json.dumps({"manager": "pip", "status": "ok", "outdated": rows}))
-PY
-    ) || rc=$?
+' "${timeout_seconds:-900}") || rc=$?
     case "$rc" in
         0) printf '%s\n' "$message" ;;
         2) _dep_scan_error pip missing_tool "$message" ;;
@@ -20621,7 +20620,7 @@ dashboard_refresh_state() {
     DASHBOARD_SESSIONS="$sessions_json"
 
     # Build summary stats from review-state and worktree plans
-    local completed=0 issues=0 prs=0 commits=0 current=0 total=0
+    local completed_count=0 issues=0 prs=0 commits=0 current=0 total=0
     local state_file=""
     if declare -f get_review_state_file &>/dev/null; then
         state_file=$(get_review_state_file 2>/dev/null || echo "")
@@ -20631,19 +20630,19 @@ dashboard_refresh_state() {
         local jq_tot="[.repos // {} | to_entries[]] | length"
         local jq_iss="[.repos // {} | to_entries[] | (.value.issues_reviewed // 0)] | add // 0"
         local jq_pr="[.repos // {} | to_entries[] | (.value.prs_reviewed // 0)] | add // 0"
-        completed=$(jq -r "$jq_comp" "$state_file" 2>/dev/null || echo "0")
+        completed_count=$(jq -r "$jq_comp" "$state_file" 2>/dev/null || echo "0")
         total=$(jq -r "$jq_tot" "$state_file" 2>/dev/null || echo "0")
         issues=$(jq -r "$jq_iss" "$state_file" 2>/dev/null || echo "0")
         prs=$(jq -r "$jq_pr" "$state_file" 2>/dev/null || echo "0")
     fi
 
     if [[ "${ORCH_INITIALIZED:-false}" == "true" ]]; then
-        completed=${#ORCH_COMPLETED_REPOS[@]}
+        completed_count=${#ORCH_COMPLETED_REPOS[@]}
         local n_fail=${#ORCH_FAILED_REPOS[@]}
-        current=$((completed + n_fail))
+        current=$((completed_count + n_fail))
         total="${ORCH_TOTAL_REPOS:-$total}"
     else
-        current="$completed"
+        current="$completed_count"
     fi
 
     local resolved_run_id=""
@@ -20663,7 +20662,7 @@ dashboard_refresh_state() {
         fi
     fi
 
-    [[ "$completed" =~ ^[0-9]+$ ]] || completed=0
+    [[ "$completed_count" =~ ^[0-9]+$ ]] || completed_count=0
     [[ "$issues" =~ ^[0-9]+$ ]] || issues=0
     [[ "$prs" =~ ^[0-9]+$ ]] || prs=0
     [[ "$commits" =~ ^[0-9]+$ ]] || commits=0
@@ -20671,7 +20670,7 @@ dashboard_refresh_state() {
     [[ "$total" =~ ^[0-9]+$ ]] || total=0
 
     DASHBOARD_STATS=$(jq -nc \
-        --argjson completed "$completed" \
+        --argjson completed "$completed_count" \
         --argjson issues "$issues" \
         --argjson prs "$prs" \
         --argjson commits "$commits" \
@@ -28062,8 +28061,19 @@ repo_preflight_check() {
         return 1
     fi
 
-    # Check 5: Dirty submodules?
-    if git -C "$repo_path" submodule status 2>/dev/null | grep -q '^+'; then
+    # Check 5: Submodule commits, indexes and worktrees must all be clean.
+    # A matching gitlink alone says nothing about uncommitted module content.
+    # Git supplies sha1 from each immediate superproject; do not interpolate
+    # repository paths into the child shell. Inspection failures also block.
+    # shellcheck disable=SC2016  # Expanded by the submodule shell, not ru.
+    if ! GIT_OPTIONAL_LOCKS=0 git -C "$repo_path" submodule foreach --quiet --recursive '
+        submodule_head=$(git rev-parse --verify HEAD) || exit 1
+        test "$submodule_head" = "$sha1" || exit 1
+        git diff --no-ext-diff --quiet --ignore-submodules=none -- || exit 1
+        git diff --no-ext-diff --cached --quiet --ignore-submodules=none -- || exit 1
+        untracked=$(git ls-files --others --exclude-standard) || exit 1
+        test -z "$untracked"
+    ' >/dev/null 2>&1; then
         PREFLIGHT_SKIP_REASON="dirty_submodules"
         return 1
     fi
@@ -28147,7 +28157,7 @@ preflight_skip_reason_message() {
         git_email_not_configured)   echo "Git user.email is not configured" ;;
         git_name_not_configured)    echo "Git user.name is not configured" ;;
         shallow_clone)              echo "Repository is a shallow clone" ;;
-        dirty_submodules)           echo "Submodules have uncommitted changes" ;;
+        dirty_submodules)           echo "Submodules have changes or could not be inspected" ;;
         rebase_in_progress)         echo "A rebase is in progress" ;;
         merge_in_progress)          echo "A merge is in progress" ;;
         cherry_pick_in_progress)    echo "A cherry-pick is in progress" ;;
