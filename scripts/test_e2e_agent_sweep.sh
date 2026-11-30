@@ -396,6 +396,188 @@ test_agent_sweep_show_denylist_json_and_space_repos() {
     log_test_pass "$test_name"
 }
 
+test_agent_sweep_resume_retries_only_failed_targets() {
+    local test_name="agent-sweep: resume retries failures from the original work set"
+    log_test_start "$test_name"
+    e2e_setup
+    e2e_create_mock_ntm
+    e2e_init_ru
+
+    local done_repo retry_repo unexpected_repo
+    done_repo=$(create_dirty_repo done)
+    retry_repo=$(create_dirty_repo retry)
+    e2e_add_repo example/done
+    e2e_add_repo example/retry
+    printf '\n.ru-agent.json\n' >> "$retry_repo/.git/info/exclude"
+    jq -cn --arg hook "test -f $E2E_TEMP_DIR/allow-retry" '{agent_sweep:{pre_hook:$hook}}' > "$retry_repo/.ru-agent.json"
+
+    local output exit_code=0 state_dir="$XDG_STATE_HOME/ru/agent-sweep"
+    output=$("$E2E_RU_SCRIPT" agent-sweep --execution-mode=apply --secret-scan=warn --json 2>"$E2E_TEMP_DIR/first.stderr") || exit_code=$?
+    assert_equals 1 "$exit_code" "the failed first attempt returns a failure"
+    assert_equals interrupted "$(jq -r .status "$state_dir/state.json")" "normal failure leaves a resumable checkpoint"
+    assert_equals '["example/done"]' "$(jq -c .repos_completed "$state_dir/state.json")" "only the successful target is complete"
+    local run_id done_head journal_before journal_lines
+    run_id=$(jq -r .run_id "$state_dir/state.json")
+    done_head=$(git -C "$done_repo" rev-parse HEAD)
+    journal_before=$(cat "$state_dir/results.ndjson")
+    journal_lines=$(wc -l < "$state_dir/results.ndjson")
+
+    exit_code=0
+    "$E2E_RU_SCRIPT" agent-sweep --resume --execution-mode=plan >/dev/null 2>"$E2E_TEMP_DIR/mismatch.stderr" || exit_code=$?
+    assert_equals 4 "$exit_code" "resume rejects a changed execution policy"
+    assert_equals "$journal_before" "$(cat "$state_dir/results.ndjson")" "a rejected resume leaves the journal unchanged"
+
+    # The live config now names a different dirty repo. Resume must use the
+    # original saved targets and restore apply/warn without requiring flags.
+    unexpected_repo=$(create_dirty_repo unexpected)
+    printf 'example/unexpected\n' > "$RU_CONFIG_DIR/repos.d/public.txt"
+    touch "$E2E_TEMP_DIR/allow-retry"
+    exit_code=0
+    output=$("$E2E_RU_SCRIPT" agent-sweep --resume --json 2>"$E2E_TEMP_DIR/resume.stderr") || exit_code=$?
+    assert_equals 0 "$exit_code" "the failed target succeeds on resume"
+    assert_equals "$run_id" "$(printf '%s\n' "$output" | jq -r .data.run_id)" "resume keeps the run identity"
+    assert_equals "$done_head" "$(git -C "$done_repo" rev-parse HEAD)" "the successful repository is not committed again"
+    assert_equals dirty "$(git -C "$retry_repo" show HEAD:modified.txt 2>/dev/null)" "the original failed target is committed"
+    assert_equals 1 "$(git -C "$unexpected_repo" rev-list --count HEAD)" "newly configured work is outside the resumed scope"
+    assert_equals "$journal_before" "$(head -n "$journal_lines" "$state_dir/results.ndjson")" "all prior journal bytes survive the retry"
+    assert_equals 1 "$(jq -s '[.[] | select(.type == "header")] | length' "$state_dir/results.ndjson")" "resume does not create a second header"
+    assert_equals 3 "$(jq -s '[.[] | select(.type == "summary")] | length' "$state_dir/results.ndjson")" "both attempts remain in history"
+    assert_equals '2 2 0' "$(printf '%s\n' "$output" | jq -r '.data.summary | "\(.total) \(.succeeded) \(.failed)"')" "summary uses each target's latest result"
+    assert_true "[[ ! -f \"$state_dir/state.json\" ]]" "checkpoint is removed only after all targets succeed"
+
+    e2e_cleanup
+    log_test_pass "$test_name"
+}
+
+test_agent_sweep_skipped_target_remains_pending() {
+    local test_name="agent-sweep: skipped work retains its checkpoint until successful retry"
+    log_test_start "$test_name"
+    e2e_setup
+    e2e_create_mock_ntm
+    e2e_init_ru
+    local repo_dir
+    repo_dir=$(create_dirty_repo testrepo)
+    e2e_add_repo example/testrepo
+    printf '\n.ru-agent.json\n' >> "$repo_dir/.git/info/exclude"
+    printf '{"agent_sweep":{"enabled":false}}\n' > "$repo_dir/.ru-agent.json"
+    local state_dir="$XDG_STATE_HOME/ru/agent-sweep" exit_code=0
+    "$E2E_RU_SCRIPT" agent-sweep >/dev/null 2>"$E2E_TEMP_DIR/skipped.stderr" || exit_code=$?
+    assert_equals 1 "$exit_code" "a skipped-only run cannot report complete success"
+    assert_equals '[]' "$(jq -c .repos_completed "$state_dir/state.json")" "skips never become durable successes"
+    assert_equals interrupted "$(jq -r .status "$state_dir/state.json")" "the skipped target retains its checkpoint"
+    printf '{"agent_sweep":{"enabled":true}}\n' > "$repo_dir/.ru-agent.json"
+    exit_code=0
+    "$E2E_RU_SCRIPT" agent-sweep --resume >/dev/null 2>"$E2E_TEMP_DIR/retry.stderr" || exit_code=$?
+    assert_equals 0 "$exit_code" "enabling the pending target permits retry"
+    assert_true "[[ ! -f \"$state_dir/state.json\" ]]" "successful retry finishes the run"
+    e2e_cleanup
+    log_test_pass "$test_name"
+}
+
+test_agent_sweep_clean_pending_requires_recovery() {
+    local test_name="agent-sweep: clean pending work is preserved without replaying commits"
+    log_test_start "$test_name"
+    e2e_setup
+    e2e_create_mock_ntm
+    e2e_init_ru
+    local repo_dir
+    repo_dir=$(create_dirty_repo testrepo)
+    e2e_add_repo example/testrepo
+    printf '\n.ru-agent.json\n' >> "$repo_dir/.git/info/exclude"
+    printf '{"agent_sweep":{"post_hook":"false"}}\n' > "$repo_dir/.ru-agent.json"
+    local state_dir="$XDG_STATE_HOME/ru/agent-sweep" exit_code=0
+    "$E2E_RU_SCRIPT" agent-sweep >/dev/null 2>"$E2E_TEMP_DIR/posthook.stderr" || exit_code=$?
+    assert_equals 1 "$exit_code" "failure after commit keeps the run unfinished"
+    local run_id committed_head
+    run_id=$(jq -r .run_id "$state_dir/state.json")
+    committed_head=$(git -C "$repo_dir" rev-parse HEAD)
+    assert_equals '' "$(git -C "$repo_dir" status --porcelain)" "the pending repository is clean after its commit"
+    exit_code=0
+    "$E2E_RU_SCRIPT" agent-sweep --resume >/dev/null 2>"$E2E_TEMP_DIR/clean-resume.stderr" || exit_code=$?
+    assert_equals 1 "$exit_code" "resume refuses ambiguous clean work instead of dropping it"
+    assert_equals "$committed_head" "$(git -C "$repo_dir" rev-parse HEAD)" "resume does not duplicate the existing commit"
+    assert_equals "$run_id" "$(jq -r .run_id "$state_dir/state.json")" "the pending checkpoint remains available"
+    assert_true "grep -q 'already clean' \"$E2E_TEMP_DIR/clean-resume.stderr\"" "the diagnostic explains why recovery is required"
+    exit_code=0
+    "$E2E_RU_SCRIPT" agent-sweep --restart >/dev/null 2>"$E2E_TEMP_DIR/restart.stderr" || exit_code=$?
+    assert_equals 0 "$exit_code" "explicit restart retires an old run even when no dirty work remains"
+    assert_true "[[ ! -f \"$state_dir/state.json\" ]]" "restart clears the old active checkpoint"
+    assert_equals "$run_id" "$(jq -r .run_id "$state_dir/runs/$run_id/state.json")" "restart archives the old checkpoint for inspection"
+    assert_true "[[ -s \"$state_dir/runs/$run_id/results.ndjson\" ]]" "restart preserves the old journal"
+    e2e_cleanup
+    log_test_pass "$test_name"
+}
+
+test_agent_sweep_preview_needs_no_agent_tools() {
+    local test_name="agent-sweep: leading dry-run never calls agent tools"
+    log_test_start "$test_name"
+    e2e_setup
+    e2e_init_ru
+    stub_agent_tools
+    local repo_dir head_before output exit_code=0
+    repo_dir=$(create_dirty_repo testrepo)
+    e2e_add_repo example/testrepo
+    head_before=$(git -C "$repo_dir" rev-parse HEAD)
+    output=$("$E2E_RU_SCRIPT" --dry-run agent-sweep --json 2>"$E2E_TEMP_DIR/preview.stderr") || exit_code=$?
+    assert_equals 0 "$exit_code" "leading dry-run works without usable NTM or tmux"
+    assert_equals dry-run "$(printf '%s\n' "$output" | jq -r .data.mode)" "the full CLI reports preview mode"
+    assert_true "[[ ! -s \"$E2E_TEMP_DIR/agent_calls.log\" ]]" "preview never invokes agent tools"
+    assert_equals "$head_before" "$(git -C "$repo_dir" rev-parse HEAD)" "preview preserves HEAD"
+    assert_true "[[ ! -f \"$XDG_STATE_HOME/ru/agent-sweep/state.json\" ]]" "preview creates no run checkpoint"
+    exit_code=0
+    "$E2E_RU_SCRIPT" agent-sweep >/dev/null 2>"$E2E_TEMP_DIR/execution.stderr" || exit_code=$?
+    assert_equals 3 "$exit_code" "actual execution still refuses unavailable NTM"
+    e2e_cleanup
+    log_test_pass "$test_name"
+}
+
+test_agent_sweep_interrupt_drains_parallel_hooks() {
+    local test_name="agent-sweep: interrupt drains active workers before releasing the lock"
+    log_test_start "$test_name"
+    e2e_setup
+    e2e_create_mock_ntm
+    e2e_init_ru
+    local name repo_dir
+    for name in active-a active-b pending; do
+        repo_dir=$(create_dirty_repo "$name")
+        e2e_add_repo "example/$name"
+        printf '\n.ru-agent.json\n' >> "$repo_dir/.git/info/exclude"
+        jq -cn --arg hook "bash $E2E_TEMP_DIR/hold-hook.sh" '{agent_sweep:{pre_hook:$hook}}' > "$repo_dir/.ru-agent.json"
+    done
+    printf '#!/usr/bin/env bash\nprintf "%%s\\n" "$PWD" >> "%s/started"\nlimit=$((SECONDS + 15))\nwhile [[ ! -f "%s/release-hooks" && $SECONDS -lt $limit ]]; do sleep 0.05; done\nprintf "%%s\\n" "$PWD" >> "%s/finished"\n' \
+        "$E2E_TEMP_DIR" "$E2E_TEMP_DIR" "$E2E_TEMP_DIR" > "$E2E_TEMP_DIR/hold-hook.sh"
+    export NTM_MOCK_ARGS_LOG="$E2E_TEMP_DIR/ntm-calls.log"
+    "$E2E_RU_SCRIPT" agent-sweep -j2 --keep-sessions >"$E2E_TEMP_DIR/interrupt.stdout" 2>"$E2E_TEMP_DIR/interrupt.stderr" &
+    local sweep_pid=$! ready=false i
+    for ((i=0; i<200; i++)); do
+        if [[ -f "$E2E_TEMP_DIR/started" ]] && [[ $(wc -l < "$E2E_TEMP_DIR/started") -ge 2 ]]; then
+            ready=true
+            break
+        fi
+        kill -0 "$sweep_pid" 2>/dev/null || break
+        sleep 0.05
+    done
+    assert_equals true "$ready" "two real worker hooks reached the controlled barrier"
+    kill -TERM "$sweep_pid" 2>/dev/null || true
+    sleep 0.1
+    local state_dir="$XDG_STATE_HOME/ru/agent-sweep"
+    assert_true "kill -0 $sweep_pid 2>/dev/null" "the interrupted parent waits for in-flight hooks"
+    assert_true "[[ -d \"$state_dir/instance.lock\" ]]" "the instance lock remains held during worker drain"
+    touch "$E2E_TEMP_DIR/release-hooks"
+    local exit_code=0
+    wait "$sweep_pid" || exit_code=$?
+    assert_equals 5 "$exit_code" "the drained interrupt returns exit 5"
+    assert_equals 2 "$(wc -l < "$E2E_TEMP_DIR/finished")" "both external hook processes finish before exit"
+    assert_equals 2 "$(wc -l < "$E2E_TEMP_DIR/started")" "cancellation does not dequeue the third repository"
+    assert_equals interrupted "$(jq -r .status "$state_dir/state.json")" "interrupt retains the checkpoint"
+    assert_equals 3 "$(jq '.repos | length' "$state_dir/state.json")" "checkpoint retains the original complete work set"
+    assert_true "[[ ! -d \"$state_dir/instance.lock\" ]]" "the lock is released after workers finish"
+    assert_true "! grep -qE '(^spawn|--robot-spawn|--robot-send)' \"$NTM_MOCK_ARGS_LOG\"" "cancelled hooks never proceed into new agent phases"
+    unset NTM_MOCK_ARGS_LOG
+    e2e_cleanup
+    log_test_pass "$test_name"
+}
+
 # Run tests
 setup_cleanup_trap
 run_test test_agent_sweep_dry_run_lists_repo
@@ -411,5 +593,10 @@ run_test test_agent_sweep_debug_flag
 run_test test_ai_sync_leading_dry_run_is_a_dry_run
 run_test test_ai_sync_include_exclude_globs
 run_test test_agent_sweep_show_denylist_json_and_space_repos
+run_test test_agent_sweep_resume_retries_only_failed_targets
+run_test test_agent_sweep_skipped_target_remains_pending
+run_test test_agent_sweep_clean_pending_requires_recovery
+run_test test_agent_sweep_preview_needs_no_agent_tools
+run_test test_agent_sweep_interrupt_drains_parallel_hooks
 print_results
 exit "$(get_exit_code)"

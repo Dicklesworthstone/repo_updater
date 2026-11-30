@@ -2271,13 +2271,13 @@ Each repository goes through a structured three-phase workflow that separates pl
 
 | Mode | Behavior |
 |------|----------|
-| `--execution-mode=agent` | Full AI-driven workflow (default) |
-| `--execution-mode=plan` | Phase 1 only: generate plan, stop |
-| `--execution-mode=apply` | Phase 2+3: execute existing plan |
+| `--execution-mode=agent` | Generate, validate, and execute commit and optional release plans (default) |
+| `--execution-mode=plan` | Generate and validate plans without executing commits or releases |
+| `--execution-mode=apply` | Generate, validate, and execute plans, using the same workflow as `agent` |
 
 **Why separate phases?**
 - **Auditability**: Each phase produces inspectable output
-- **Recovery**: Can resume from any phase after interruption
+- **Recovery**: Resume unfinished repositories while preserving successful results and the original run's artifacts
 - **Control**: Can run planning across all repos, then review before applying
 - **Safety**: Validation happens between phases, catching issues early
 
@@ -2489,6 +2489,24 @@ AGENT_SWEEP_RELEASE_STRATEGY=never
 ### State Management
 
 Agent-sweep tracks progress for resume capability:
+
+`--resume` preserves the original repository set, location/layout, execution mode,
+release choice, and secret/file-size options. Only the latest successful journal
+outcome completes a repository; failed, skipped, or missing outcomes remain pending.
+The summary shows the latest outcome while the journal retains earlier attempts.
+An unfinished run requires an explicit `--resume` or `--restart` before a new
+execution can begin. Restart archives the previous journal and checkpoint, then
+starts a fresh run with no inherited completion markers.
+
+Interrupts stop new phases and keep the instance lock until in-flight workers
+finish. Checkpoints are saved for ordinary failures as well as interruptions.
+If unfinished work has already left a repository clean, resume preserves its
+checkpoint and reports that commit/release recovery needs inspection of the saved
+artifacts. Automatic continuation from an arbitrary commit or release phase is
+not implemented; a clean worktree is not accepted as proof of completion.
+
+`--dry-run`, including a leading global flag, previews the selected repositories
+without starting agents and does not require NTM or tmux.
 
 ```
 ~/.local/state/ru/

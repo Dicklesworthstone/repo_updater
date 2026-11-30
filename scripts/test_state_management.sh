@@ -36,12 +36,14 @@ log_warn() { :; }
 log_error() { :; }
 log_info() { :; }
 log_verbose() { :; }
+log_debug() { :; }
 
 # Stub for ensure_dir
 ensure_dir() { mkdir -p "$1" 2>/dev/null; }
 
 # Stub for dir_lock_acquire (for backoff tests)
 dir_lock_acquire() { mkdir "$1" 2>/dev/null; }
+dir_lock_release() { rmdir "$1" 2>/dev/null; }
 
 # Stub for format_duration
 format_duration() { echo "${1}s"; }
@@ -91,6 +93,12 @@ awk '/^get_results_summary\(\) \{/,/^}/' "$RU_SCRIPT" >> "$EXTRACT_FILE"
 awk '/^mark_repo_completed\(\) \{/,/^}/' "$RU_SCRIPT" >> "$EXTRACT_FILE"
 awk '/^is_sweep_repo_completed\(\) \{/,/^}/' "$RU_SCRIPT" >> "$EXTRACT_FILE"
 awk '/^filter_sweep_completed_repos\(\) \{/,/^}/' "$RU_SCRIPT" >> "$EXTRACT_FILE"
+awk '/^record_repo_result\(\) \{/,/^}/' "$RU_SCRIPT" >> "$EXTRACT_FILE"
+awk '/^refresh_agent_sweep_progress\(\) \{/,/^}/' "$RU_SCRIPT" >> "$EXTRACT_FILE"
+awk '/^agent_sweep_all_repos_completed\(\) \{/,/^}/' "$RU_SCRIPT" >> "$EXTRACT_FILE"
+awk '/^write_result\(\) \{/,/^}/' "$RU_SCRIPT" >> "$EXTRACT_FILE"
+awk '/^stop_agent_sweep_workers\(\) \{/,/^}/' "$RU_SCRIPT" >> "$EXTRACT_FILE"
+awk '/^agent_sweep_handle_exit\(\) \{/,/^}/' "$RU_SCRIPT" >> "$EXTRACT_FILE"
 
 # Extract artifact capture section
 sed -n '/^# AGENT-SWEEP ARTIFACT CAPTURE/,/^# AGENT-SWEEP STATE PERSISTENCE/p' "$RU_SCRIPT" | drop_last_lines 3 >> "$EXTRACT_FILE"
@@ -141,6 +149,12 @@ setup_test_env() {
     RUN_ARTIFACTS_DIR=""
     AGENT_SWEEP_STATE_DIR=""
     COMPLETED_REPOS=()
+    SWEEP_REPOS=()
+    SWEEP_OPTIONS='{}'
+    SWEEP_STATE_ACTIVE=false
+    SWEEP_WORKER_PIDS=()
+    SWEEP_SPAWNING_WORKERS=false
+    SWEEP_CANCEL_FILE=""
     SWEEP_SUCCESS_COUNT=0
     SWEEP_FAIL_COUNT=0
     SWEEP_SKIP_COUNT=0
@@ -365,7 +379,8 @@ test_save_state_contains_started_at() {
 
 test_save_state_contains_completed_repos() {
     setup_agent_sweep_results 2>/dev/null
-    COMPLETED_REPOS=("org/repo1" "org/repo2")
+    record_repo_result "org/repo1" success
+    record_repo_result "org/repo2" success
 
     save_agent_sweep_state "in_progress"
 
@@ -374,9 +389,12 @@ test_save_state_contains_completed_repos() {
 
 test_save_state_contains_counts() {
     setup_agent_sweep_results 2>/dev/null
-    SWEEP_SUCCESS_COUNT=3
-    SWEEP_FAIL_COUNT=1
-    SWEEP_SKIP_COUNT=2
+    record_repo_result "org/success1" success
+    record_repo_result "org/success2" success
+    record_repo_result "org/success3" success
+    record_repo_result "org/failed" failed
+    record_repo_result "org/skipped1" skipped
+    record_repo_result "org/skipped2" skipped
 
     save_agent_sweep_state "in_progress"
 
@@ -433,7 +451,8 @@ test_load_state_restores_run_id() {
 
 test_load_state_restores_completed_repos() {
     setup_agent_sweep_results 2>/dev/null
-    COMPLETED_REPOS=("org/repo1" "org/repo2")
+    record_repo_result "org/repo1" success
+    record_repo_result "org/repo2" success
 
     save_agent_sweep_state "in_progress"
 
@@ -446,9 +465,11 @@ test_load_state_restores_completed_repos() {
 
 test_load_state_restores_counts() {
     setup_agent_sweep_results 2>/dev/null
-    SWEEP_SUCCESS_COUNT=5
-    SWEEP_FAIL_COUNT=2
-    SWEEP_SKIP_COUNT=1
+    local i
+    for i in 1 2 3 4 5; do record_repo_result "org/success$i" success; done
+    record_repo_result "org/failed1" failed
+    record_repo_result "org/failed2" failed
+    record_repo_result "org/skipped" skipped
 
     save_agent_sweep_state "in_progress"
 
@@ -552,7 +573,8 @@ test_mark_completed_increments_failed() {
 
     mark_repo_completed "org/repo1" "failed"
 
-    assert_equals "1" "$SWEEP_FAIL_COUNT"
+    assert_equals "1" "$SWEEP_FAIL_COUNT" &&
+    assert_equals "0" "${#COMPLETED_REPOS[@]}" "Failed work remains eligible for retry"
 }
 
 test_mark_completed_increments_skipped() {
@@ -561,7 +583,8 @@ test_mark_completed_increments_skipped() {
 
     mark_repo_completed "org/repo1" "skipped"
 
-    assert_equals "1" "$SWEEP_SKIP_COUNT"
+    assert_equals "1" "$SWEEP_SKIP_COUNT" &&
+    assert_equals "0" "${#COMPLETED_REPOS[@]}" "Skipped work is not a successful completion"
 }
 
 test_mark_completed_defaults_success() {
@@ -713,9 +736,9 @@ test_resume_workflow_full_cycle() {
     local original_run_id="$RUN_ID"
 
     # Process some repos
-    mark_repo_completed "org/repo1" "success"
-    mark_repo_completed "org/repo2" "success"
-    mark_repo_completed "org/repo3" "failed"
+    record_repo_result "org/repo1" "success"
+    record_repo_result "org/repo2" "success"
+    record_repo_result "org/repo3" "failed"
 
     # Simulate interruption - save state
     save_agent_sweep_state "interrupted"
@@ -735,7 +758,8 @@ test_resume_workflow_full_cycle() {
 
     # Verify state restored
     assert_equals "$original_run_id" "$RUN_ID" "RUN_ID should be restored" && \
-    assert_equals "3" "${#COMPLETED_REPOS[@]}" "Should have 3 completed repos" && \
+    assert_equals "2" "${#COMPLETED_REPOS[@]}" "Only the 2 successful repos are complete" && \
+    ! is_sweep_repo_completed "org/repo3" && \
     assert_equals "2" "$SWEEP_SUCCESS_COUNT" "Should have 2 successes" && \
     assert_equals "1" "$SWEEP_FAIL_COUNT" "Should have 1 failure"
 }
@@ -744,7 +768,8 @@ test_resume_filters_pending_repos() {
     setup_agent_sweep_results 2>/dev/null
 
     # Mark some as completed
-    COMPLETED_REPOS=("org/repo1" "org/repo3")
+    record_repo_result "org/repo1" success
+    record_repo_result "org/repo3" success
     save_agent_sweep_state "in_progress"
 
     # Simulate starting fresh with pending repos
@@ -770,6 +795,180 @@ test_restart_clears_state() {
     # Load should fail now
     ! load_agent_sweep_state 2>/dev/null
 }
+
+test_resume_setup_preserves_journal_and_artifacts() {
+    setup_agent_sweep_results
+    SWEEP_REPOS=("org/done" "org/retry")
+    record_repo_result "org/done" success
+    record_repo_result "org/retry" failed
+    save_agent_sweep_state interrupted
+    local original_id="$RUN_ID" original_dir="$RUN_ARTIFACTS_DIR" original_journal
+    original_journal=$(cat "$RESULTS_FILE")
+    RUN_ID=""
+    RUN_ARTIFACTS_DIR=""
+    setup_agent_sweep_results true || return 1
+    assert_equals "$original_id" "$RUN_ID" "Resume retains the run identity" &&
+    assert_equals "$original_dir" "$RUN_ARTIFACTS_DIR" "Resume reuses its original artifact directory" &&
+    assert_equals "$original_journal" "$(cat "$RESULTS_FILE")" "Resume retains every result record" &&
+    assert_equals "org/done" "${COMPLETED_REPOS[*]}" "Only successful work is skipped" &&
+    assert_equals "1" "$SWEEP_FAIL_COUNT" "The failed attempt remains reported"
+}
+
+test_fresh_setup_archives_and_clears_completion_markers() {
+    setup_agent_sweep_results
+    record_repo_result "org/previous" success
+    save_agent_sweep_state interrupted
+    local previous_dir="$RUN_ARTIFACTS_DIR" original_journal
+    original_journal=$(cat "$RESULTS_FILE")
+    setup_agent_sweep_results || return 1
+    save_agent_sweep_state interrupted || return 1
+    assert_equals "$original_journal" "$(cat "$previous_dir/results.ndjson")" "Fresh run preserves the previous journal" &&
+    assert_equals "" "$(cat "$AGENT_SWEEP_STATE_DIR/completed_repos.txt")" "Fresh run clears old markers" &&
+    assert_equals "[]" "$(jq -c .repos_completed "$AGENT_SWEEP_STATE_DIR/state.json")" "Old successes cannot suppress new work"
+}
+
+test_resume_rejects_mismatched_journal() {
+    setup_agent_sweep_results
+    save_agent_sweep_state interrupted
+    printf '{"type":"header","run_id":"different-run"}\n' > "$RESULTS_FILE"
+    local before
+    before=$(cat "$RESULTS_FILE")
+    if setup_agent_sweep_results true; then
+        echo "  Resume accepted a journal from another run"
+        return 1
+    fi
+    assert_equals "$before" "$(cat "$RESULTS_FILE")" "Rejected resume does not truncate evidence"
+}
+
+test_resume_ignores_unverified_completion_markers() {
+    setup_agent_sweep_results
+    SWEEP_REPOS=("org/retry")
+    record_repo_result "org/retry" failed
+    save_agent_sweep_state interrupted
+    printf 'org/retry\n' >> "$AGENT_SWEEP_STATE_DIR/completed_repos.txt"
+    jq '.repos_completed = ["org/retry"]' "$AGENT_SWEEP_STATE_DIR/state.json" > "$TEST_TMP/stale-state.json"
+    cp "$TEST_TMP/stale-state.json" "$AGENT_SWEEP_STATE_DIR/state.json"
+    load_agent_sweep_state || return 1
+    assert_equals "0" "${#COMPLETED_REPOS[@]}" "State arrays and stale marker files cannot override a failed journal outcome"
+}
+
+test_resume_recovers_outcomes_after_last_snapshot() {
+    setup_agent_sweep_results
+    SWEEP_REPOS=("org/done" "org/pending")
+    save_agent_sweep_state in_progress
+    record_repo_result "org/done" success
+    COMPLETED_REPOS=()
+    load_agent_sweep_state || return 1
+    assert_equals "org/done" "${COMPLETED_REPOS[*]}" "A worker success after the last snapshot is durable" &&
+    assert_equals "org/done org/pending" "${SWEEP_REPOS[*]}" "The original work set is retained"
+}
+
+test_named_phase_checkpoint_is_valid_json() {
+    setup_agent_sweep_results
+    SWEEP_CURRENT_PHASE=preflight
+    save_agent_sweep_state interrupted || return 1
+    assert_equals preflight "$(jq -r .current_phase "$AGENT_SWEEP_STATE_DIR/state.json")" "Named progress phases must remain valid JSON"
+}
+
+test_completion_requires_every_latest_outcome_successful() {
+    setup_agent_sweep_results
+    SWEEP_REPOS=("org/first" "org/second")
+    record_repo_result "org/first" success
+    if agent_sweep_all_repos_completed; then
+        echo "  A missing worker receipt incorrectly completed the run"
+        return 1
+    fi
+    record_repo_result "org/second" skipped
+    if agent_sweep_all_repos_completed; then
+        echo "  A skipped target incorrectly completed the run"
+        return 1
+    fi
+    record_repo_result "org/second" success
+    agent_sweep_all_repos_completed || return 1
+    record_repo_result "org/first" failed
+    if agent_sweep_all_repos_completed; then
+        echo "  A later failure incorrectly inherited an earlier success"
+        return 1
+    fi
+    assert_equals "org/second" "${COMPLETED_REPOS[*]}" "Latest outcomes alone determine completion"
+}
+
+test_result_lock_failure_preserves_journal() {
+    setup_agent_sweep_results
+    local before
+    before=$(cat "$RESULTS_FILE")
+    mkdir "$RESULTS_LOCK_DIR"
+    if record_repo_result "org/retry" success; then
+        echo "  Summary persistence reported success without the results lock"
+        return 1
+    fi
+    SWEEP_STATE_ACTIVE=true
+    if write_result retry phase2 ok 0; then
+        echo "  Phase persistence fell back to an unlocked append"
+        return 1
+    fi
+    assert_equals "$before" "$(cat "$RESULTS_FILE")" "Lock failure cannot append to the run journal" &&
+    assert_equals true "$SWEEP_JOURNAL_FAILED" "Lost phase evidence latches the run failure" &&
+    assert_equals "0" "${#COMPLETED_REPOS[@]}" "Unrecorded work cannot be marked complete"
+}
+
+test_phase_append_failure_is_reported() {
+    setup_agent_sweep_results
+    SWEEP_STATE_ACTIVE=true
+    RESULTS_FILE="$RUN_ARTIFACTS_DIR"
+    if write_result retry phase2 ok 0 2>/dev/null; then
+        echo "  Releasing the results lock masked an append failure"
+        return 1
+    fi
+    [[ ! -d "$RESULTS_LOCK_DIR" ]] &&
+    assert_equals true "$SWEEP_JOURNAL_FAILED" "Append failure latches the run failure"
+}
+
+test_journal_failure_cannot_record_success() {
+    setup_agent_sweep_results
+    SWEEP_REPOS=("org/retry")
+    SWEEP_JOURNAL_FAILED=true
+    if record_repo_result org/retry success; then
+        echo "  Lost phase evidence allowed terminal success"
+        return 1
+    fi
+    save_agent_sweep_state interrupted || return 1
+    assert_equals failed "$(jq -r 'select(.type == "summary") | .status' "$RESULTS_FILE")" &&
+    assert_equals "run journal append failed" "$(jq -r 'select(.type == "summary") | .detail' "$RESULTS_FILE")" &&
+    assert_equals "[]" "$(jq -c .repos_completed "$AGENT_SWEEP_STATE_DIR/state.json")"
+}
+
+test_unexpected_successful_exit_keeps_checkpoint() (
+    setup_agent_sweep_results
+    SWEEP_REPOS=("org/pending")
+    save_agent_sweep_state in_progress
+    stop_agent_sweep_workers() { :; }
+    cleanup_agent_sweep_sessions() { :; }
+    release_agent_sweep_instance_lock() { :; }
+    local exit_code=0
+    (
+        SWEEP_STATE_ACTIVE=true
+        trap agent_sweep_handle_exit EXIT
+        true
+    ) || exit_code=$?
+    assert_equals 3 "$exit_code" "Unfinished work cannot report a successful process exit" &&
+    assert_equals interrupted "$(jq -r .status "$AGENT_SWEEP_STATE_DIR/state.json")" "Unexpected exit zero is not proof that all work completed"
+)
+
+test_stop_drains_worker_before_pid_registration() (
+    setup_agent_sweep_results
+    SWEEP_CANCEL_FILE="$RUN_ARTIFACTS_DIR/cancelled"
+    cleanup_agent_sweep_sessions() { :; }
+    SWEEP_SPAWNING_WORKERS=true
+    bash -c 'sleep 0.2; printf done > "$1"' _ "$TEST_TMP/worker.done" &
+    local worker_pid=$! observed=false
+    # Reproduce a signal between background launch and array registration.
+    stop_agent_sweep_workers
+    [[ ! -f "$TEST_TMP/worker.done" ]] || observed=true
+    wait "$worker_pid" 2>/dev/null || true
+    assert_equals true "$observed" "Even an unregistered worker is drained before returning" &&
+    assert_file_exists "$SWEEP_CANCEL_FILE"
+)
 
 #------------------------------------------------------------------------------
 # Main
@@ -855,6 +1054,18 @@ echo "Resume workflow:"
 run_test "full resume cycle" test_resume_workflow_full_cycle
 run_test "filters pending repos after resume" test_resume_filters_pending_repos
 run_test "restart clears all state" test_restart_clears_state
+run_test "resume preserves journal and artifacts" test_resume_setup_preserves_journal_and_artifacts
+run_test "fresh setup archives history and clears markers" test_fresh_setup_archives_and_clears_completion_markers
+run_test "resume rejects a mismatched journal" test_resume_rejects_mismatched_journal
+run_test "resume ignores unverified completion markers" test_resume_ignores_unverified_completion_markers
+run_test "resume recovers worker outcomes after the last snapshot" test_resume_recovers_outcomes_after_last_snapshot
+run_test "named progress phases produce valid checkpoints" test_named_phase_checkpoint_is_valid_json
+run_test "completion requires every latest outcome to succeed" test_completion_requires_every_latest_outcome_successful
+run_test "results lock failures preserve the journal" test_result_lock_failure_preserves_journal
+run_test "phase append failures propagate after lock release" test_phase_append_failure_is_reported
+run_test "lost phase evidence cannot produce terminal success" test_journal_failure_cannot_record_success
+run_test "unexpected successful EXIT retains pending checkpoint" test_unexpected_successful_exit_keeps_checkpoint
+run_test "stop drains a worker before PID registration" test_stop_drains_worker_before_pid_registration
 
 echo ""
 echo "=== Results ==="

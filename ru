@@ -6977,7 +6977,8 @@ load_repo_agent_config() {
     if $is_yaml && command -v yq &>/dev/null; then
         # yq for YAML (preferred)
         local raw_enabled
-        raw_enabled=$(yq -r '.agent_sweep.enabled // "true"' "$config_file" 2>/dev/null || echo "true")
+        raw_enabled=$(yq -r '.agent_sweep.enabled' "$config_file" 2>/dev/null || echo "true")
+        [[ "$raw_enabled" != null ]] || raw_enabled=true
         AGENT_SWEEP_ENABLED=$(_normalize_bool "$raw_enabled")
         local raw_max_mb raw_max_bytes
         raw_max_mb=$(yq -r '.agent_sweep.max_file_mb // ""' "$config_file" 2>/dev/null || echo "")
@@ -7032,7 +7033,8 @@ except Exception as e:
     elif ! $is_yaml && command -v jq &>/dev/null; then
         # jq for JSON
         local raw_enabled
-        raw_enabled=$(jq -r '.agent_sweep.enabled // true' "$config_file" 2>/dev/null || echo "true")
+        raw_enabled=$(jq -r '.agent_sweep.enabled' "$config_file" 2>/dev/null || echo "true")
+        [[ "$raw_enabled" != null ]] || raw_enabled=true
         AGENT_SWEEP_ENABLED=$(_normalize_bool "$raw_enabled")
         local raw_max_mb raw_max_bytes
         raw_max_mb=$(jq -r '.agent_sweep.max_file_mb // empty' "$config_file" 2>/dev/null || echo "")
@@ -7136,22 +7138,58 @@ declare -g SWEEP_FAIL_COUNT=0
 declare -g SWEEP_SKIP_COUNT=0
 declare -ga COMPLETED_REPOS=()
 declare -g SWEEP_LAST_SESSION_NAME=""
+declare -g SWEEP_STATE_ACTIVE="false"
+declare -ga SWEEP_REPOS=()
+declare -g SWEEP_OPTIONS='{}'
+declare -g SWEEP_RESUMING="false"
+declare -ga SWEEP_WORKER_PIDS=()
+declare -g SWEEP_CANCEL_FILE=""
+declare -g SWEEP_SPAWNING_WORKERS="false"
+declare -g SWEEP_JOURNAL_FAILED="false"
 
 # Initialize agent-sweep results tracking
 # Sets up state directory, run ID, and results file
 setup_agent_sweep_results() {
+    local resume="${1:-false}"
+    SWEEP_JOURNAL_FAILED=false
     local state_base="${RU_STATE_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/ru}"
     AGENT_SWEEP_STATE_DIR="${state_base}/agent-sweep"
-    ensure_dir "$AGENT_SWEEP_STATE_DIR"
-    ensure_dir "${AGENT_SWEEP_STATE_DIR}/locks"
+    ensure_dir "$AGENT_SWEEP_STATE_DIR" || return 1
+    ensure_dir "${AGENT_SWEEP_STATE_DIR}/locks" || return 1
 
-    RUN_ID="$(date +%Y%m%d-%H%M%S)-$$"
+    if [[ "$resume" == true ]]; then
+        # Loading must precede any truncation or creation of a new run ID.
+        load_agent_sweep_state || return 1
+    else
+        # Preserve the prior journal with its artifacts, but never inherit its
+        # completion markers into a fresh or explicitly restarted run.
+        local previous_id="" previous_dir="" file
+        if [[ -s "$AGENT_SWEEP_STATE_DIR/results.ndjson" ]]; then
+            previous_id=$(json_get_field "$(head -n 1 "$AGENT_SWEEP_STATE_DIR/results.ndjson")" run_id)
+        fi
+        if [[ "$previous_id" =~ ^[a-zA-Z0-9][a-zA-Z0-9._-]*$ ]]; then
+            previous_dir="$AGENT_SWEEP_STATE_DIR/runs/$previous_id"
+            ensure_dir "$previous_dir" || return 1
+            for file in results.ndjson completed_repos.txt state.json; do
+                if [[ -f "$AGENT_SWEEP_STATE_DIR/$file" ]]; then
+                    cp -p "$AGENT_SWEEP_STATE_DIR/$file" "$previous_dir/$file" || return 1
+                fi
+            done
+        fi
+        local run_prefix run_suffix=0
+        run_prefix="$(date +%Y%m%d-%H%M%S)-${BASHPID:-$$}"
+        RUN_ID="$run_prefix"
+        while [[ -e "$AGENT_SWEEP_STATE_DIR/runs/$RUN_ID" ]]; do
+            run_suffix=$((run_suffix + 1))
+            RUN_ID="$run_prefix-$run_suffix"
+        done
+        RUN_START_TIME=$(date +%s)
+    fi
     export RUN_START_TIME
-    RUN_START_TIME=$(date +%s)
 
     # Create run directory for artifacts
     RUN_ARTIFACTS_DIR="${AGENT_SWEEP_STATE_DIR}/runs/${RUN_ID}"
-    ensure_dir "$RUN_ARTIFACTS_DIR"
+    ensure_dir "$RUN_ARTIFACTS_DIR" || return 1
 
     # Set up log files (if verbose/debug mode)
     local log_date_dir
@@ -7171,16 +7209,17 @@ setup_agent_sweep_results() {
     export RESULTS_FILE="${AGENT_SWEEP_STATE_DIR}/results.ndjson"
     export RESULTS_LOCK_DIR="${AGENT_SWEEP_STATE_DIR}/locks/results.lock"
 
-    # Write header record
-    local header_ts
-    header_ts=$(date -Iseconds 2>/dev/null || date -u +%Y-%m-%dT%H:%M:%SZ)
-    echo "{\"run_id\":\"$RUN_ID\",\"started_at\":\"$header_ts\",\"type\":\"header\"}" > "$RESULTS_FILE"
-
-    # Reset counts
-    SWEEP_SUCCESS_COUNT=0
-    SWEEP_FAIL_COUNT=0
-    SWEEP_SKIP_COUNT=0
-    COMPLETED_REPOS=()
+    if [[ "$resume" != true ]]; then
+        local header_ts
+        header_ts=$(date -Iseconds 2>/dev/null || date -u +%Y-%m-%dT%H:%M:%SZ)
+        printf '{"run_id":"%s","started_at":"%s","type":"header"}\n' "$RUN_ID" "$header_ts" > "$RESULTS_FILE" || return 1
+        : > "$AGENT_SWEEP_STATE_DIR/completed_repos.txt" || return 1
+        SWEEP_SUCCESS_COUNT=0
+        SWEEP_FAIL_COUNT=0
+        SWEEP_SKIP_COUNT=0
+        COMPLETED_REPOS=()
+    fi
+    return 0
 }
 
 # Aggregate results from NDJSON file for summary reporting
@@ -7235,7 +7274,9 @@ get_results_summary() {
 mark_repo_completed() {
     local repo_spec="${1:-}"
     [[ -z "$repo_spec" ]] && return 1
-    COMPLETED_REPOS+=("$repo_spec")
+    if [[ "${2:-success}" == success ]] && ! array_contains COMPLETED_REPOS "$repo_spec"; then
+        COMPLETED_REPOS+=("$repo_spec")
+    fi
 
     # Update status based on most recent operation
     case "${2:-success}" in
@@ -7243,6 +7284,7 @@ mark_repo_completed() {
         failed|error) ((SWEEP_FAIL_COUNT++)) ;;
         skipped|preflight) ((SWEEP_SKIP_COUNT++)) ;;
     esac
+    return 0
 }
 
 # Check if a repo was already completed in agent-sweep (for resume)
@@ -7441,6 +7483,67 @@ declare -g SWEEP_WITH_RELEASE="false"
 declare -g SWEEP_CURRENT_REPO=""
 declare -g SWEEP_CURRENT_PHASE=0
 
+# The run-bound journal is the authority for completed work. Checkpoint arrays
+# and convenience marker files can lag it (or survive a previous version).
+refresh_agent_sweep_progress() {
+    local journal="$AGENT_SWEEP_STATE_DIR/results.ndjson" latest selected="[" first=true repo status
+    for repo in "${SWEEP_REPOS[@]}"; do
+        $first || selected+=","
+        selected+="\"$(json_escape "$repo")\""
+        first=false
+    done
+    selected+="]"
+    latest=$(jq -sc --arg run "$RUN_ID" --argjson selected "$selected" '
+        if length == 0 or .[0].type != "header" or .[0].run_id != $run
+        then error("journal belongs to another run") else . end |
+        [.[] | select(.type == "summary") |
+            select(($selected | length) == 0 or (.repo as $repo | $selected | index($repo)) != null)] |
+        group_by(.repo) | map(.[-1]) |
+        if all(.[]; (.repo | type == "string" and length > 0) and
+            (.status == "success" or .status == "failed" or .status == "skipped" or .status == "error"))
+        then . else error("invalid repository outcome") end' "$journal") || return 1
+    COMPLETED_REPOS=()
+    SWEEP_SUCCESS_COUNT=0
+    SWEEP_FAIL_COUNT=0
+    SWEEP_SKIP_COUNT=0
+    while IFS=$'\t' read -r repo status; do
+        [[ -n "$repo" ]] || continue
+        case "$status" in
+            success) COMPLETED_REPOS+=("$repo"); ((SWEEP_SUCCESS_COUNT++)) ;;
+            failed|error) ((SWEEP_FAIL_COUNT++)) ;;
+            skipped) ((SWEEP_SKIP_COUNT++)) ;;
+        esac
+    done < <(run_with_input "$latest" jq -r '.[] | [.repo,.status] | @tsv')
+    return 0
+}
+
+# A run is complete only when every original target has a durable success.
+# Skips, missing worker receipts, and later failures must remain resumable.
+agent_sweep_all_repos_completed() {
+    refresh_agent_sweep_progress || return 2
+    local repo
+    for repo in "${SWEEP_REPOS[@]}"; do
+        is_sweep_repo_completed "$repo" || return 1
+    done
+    return 0
+}
+
+agent_sweep_cancel_requested() {
+    [[ -n "${SWEEP_CANCEL_FILE:-}" && -f "$SWEEP_CANCEL_FILE" ]]
+}
+
+# Refuse new phases after cancellation or a lost journal entry, including
+# before any commit, release, or hook starts.
+agent_sweep_check_cancelled() {
+    if ! agent_sweep_cancel_requested && [[ "${SWEEP_JOURNAL_FAILED:-false}" != true ]]; then
+        return 0
+    fi
+    local repo_path="${1:-}" session="${2:-}"
+    [[ -z "$repo_path" ]] || capture_final_artifacts "$repo_path" "$session"
+    [[ -z "$session" ]] || ntm_kill_session "$session"
+    return 1
+}
+
 # Save agent-sweep state for resume capability.
 # Args: $1 = status (in_progress|completed|interrupted)
 # Uses atomic write (temp + mv) for safety.
@@ -7454,29 +7557,21 @@ save_agent_sweep_state() {
     fi
 
     local state_file="${AGENT_SWEEP_STATE_DIR}/state.json"
-    local tmp_file="${state_file}.tmp.$$"
-    local completed_json
-    local completed_file="${AGENT_SWEEP_STATE_DIR}/completed_repos.txt"
+    local tmp_file="${state_file}.tmp.${BASHPID:-$$}"
+    local completed_json repos_json="[" first=true item
+    refresh_agent_sweep_progress || return 1
 
-    # Merge completed repos from file (parallel workers) into memory
-    if [[ -s "$completed_file" ]]; then
-        if [[ ${#COMPLETED_REPOS[@]} -eq 0 ]]; then
-            mapfile -t COMPLETED_REPOS < "$completed_file"
-        else
-            local repo
-            while IFS= read -r repo; do
-                [[ -z "$repo" ]] && continue
-                if ! array_contains COMPLETED_REPOS "$repo"; then
-                    COMPLETED_REPOS+=("$repo")
-                fi
-            done < "$completed_file"
-        fi
-    fi
+    for item in "${SWEEP_REPOS[@]}"; do
+        $first || repos_json+=","
+        repos_json+="\"$(json_escape "$item")\""
+        first=false
+    done
+    repos_json+="]"
 
     # Build JSON arrays for repos
     if command -v jq &>/dev/null; then
         # Use ${arr[@]+"${arr[@]}"} pattern for Bash 4.0-4.3 empty array safety
-        completed_json=$(printf '%s\n' ${COMPLETED_REPOS[@]+"${COMPLETED_REPOS[@]}"} 2>/dev/null | jq -R . | jq -s . 2>/dev/null || echo '[]')
+        completed_json=$(printf '%s\n' ${COMPLETED_REPOS[@]+"${COMPLETED_REPOS[@]}"} 2>/dev/null | jq -R 'select(length > 0)' | jq -s .) || return 1
     elif command -v python3 &>/dev/null; then
         completed_json=$(run_with_input "$(printf '%s\n' ${COMPLETED_REPOS[@]+"${COMPLETED_REPOS[@]}"} 2>/dev/null)" python3 -c "
 import json, sys
@@ -7499,7 +7594,8 @@ print(json.dumps(repos))
     # Ensure valid JSON booleans/numbers (prevent empty values)
     local with_release_json="${SWEEP_WITH_RELEASE:-false}"
     [[ "$with_release_json" != "true" ]] && with_release_json="false"
-    local current_phase="${SWEEP_CURRENT_PHASE:-0}"
+    local current_phase
+    current_phase=$(json_escape "${SWEEP_CURRENT_PHASE:-0}")
     local success_count="${SWEEP_SUCCESS_COUNT:-0}"
     local fail_count="${SWEEP_FAIL_COUNT:-0}"
     local skip_count="${SWEEP_SKIP_COUNT:-0}"
@@ -7514,18 +7610,22 @@ print(json.dumps(repos))
   "run_id": "%s",
   "status": "%s",
   "started_at": "%s",
+  "start_time": %s,
   "with_release": %s,
+  "repos": %s,
+  "options": %s,
   "repos_completed": %s,
   "current_repo": "%s",
-  "current_phase": %s,
+  "current_phase": "%s",
   "success_count": %s,
   "fail_count": %s,
   "skip_count": %s
 }
-' "$run_id_escaped" "$status" "$(date -Iseconds 2>/dev/null || date -u +%Y-%m-%dT%H:%M:%SZ)" "$with_release_json" "$completed_json" "$current_repo_escaped" "$current_phase" "$success_count" "$fail_count" "$skip_count" > "$tmp_file"
+' "$run_id_escaped" "$status" "$(date -Iseconds 2>/dev/null || date -u +%Y-%m-%dT%H:%M:%SZ)" "${RUN_START_TIME:-0}" "$with_release_json" "$repos_json" "$SWEEP_OPTIONS" "$completed_json" "$current_repo_escaped" "$current_phase" "$success_count" "$fail_count" "$skip_count" > "$tmp_file" || return 1
 
-    mv "$tmp_file" "$state_file"
+    mv "$tmp_file" "$state_file" || return 1
     log_verbose "Saved agent-sweep state: $status"
+    return 0
 }
 
 # Load agent-sweep state from previous run.
@@ -7541,6 +7641,14 @@ load_agent_sweep_state() {
     local state_json
     state_json=$(cat "$state_file" 2>/dev/null) || return 1
     [[ -z "$state_json" ]] && return 1
+    if ! command -v jq &>/dev/null || ! run_with_input "$state_json" jq -e '
+        (.repos | type == "array" and all(.[]; type == "string" and length > 0)) and
+        (.repos_completed | type == "array" and all(.[]; type == "string" and length > 0)) and
+        (.options | type == "object") and (.with_release | type == "boolean")
+    ' >/dev/null 2>&1; then
+        log_error "Agent-sweep checkpoint is invalid or lacks a saved work set; use --restart"
+        return 1
+    fi
 
     # Extract fields
     local saved_run_id saved_status
@@ -7548,8 +7656,8 @@ load_agent_sweep_state() {
     saved_status=$(json_get_field "$state_json" "status")
 
     # Validate required fields
-    if [[ -z "$saved_run_id" ]]; then
-        log_verbose "State file missing run_id, cannot resume"
+    if [[ ! "$saved_run_id" =~ ^[a-zA-Z0-9][a-zA-Z0-9._-]*$ ]]; then
+        log_error "State file has no valid run_id, cannot resume"
         return 1
     fi
 
@@ -7559,8 +7667,20 @@ load_agent_sweep_state() {
         return 1
     fi
 
+    local journal="$AGENT_SWEEP_STATE_DIR/results.ndjson"
+    if ! command -v jq &>/dev/null || [[ ! -s "$journal" ]] ||
+       ! jq -se --arg run "$saved_run_id" 'length > 0 and .[0].type == "header" and .[0].run_id == $run' "$journal" >/dev/null 2>&1; then
+        log_error "Agent-sweep journal is missing, corrupt, or belongs to another run; refusing to resume"
+        return 1
+    fi
+
     # Restore state with defaults for empty/missing values
     RUN_ID="$saved_run_id"
+    RUN_START_TIME=$(json_get_field "$state_json" start_time)
+    [[ "$RUN_START_TIME" =~ ^[0-9]+$ ]] || RUN_START_TIME=$(date +%s)
+    SWEEP_REPOS=()
+    mapfile -t SWEEP_REPOS < <(run_with_input "$state_json" jq -r '.repos[]')
+    SWEEP_OPTIONS=$(run_with_input "$state_json" jq -c '.options') || return 1
     local val
     val=$(json_get_field "$state_json" "with_release")
     SWEEP_WITH_RELEASE="${val:-false}"
@@ -7574,36 +7694,7 @@ load_agent_sweep_state() {
     val=$(json_get_field "$state_json" "skip_count")
     SWEEP_SKIP_COUNT="${val:-0}"
 
-    # Load completed repos array
-    COMPLETED_REPOS=()
-    local completed_json
-    completed_json=$(json_get_field "$state_json" "repos_completed")
-    if [[ -n "$completed_json" ]]; then
-        if command -v jq &>/dev/null; then
-            while IFS= read -r repo; do
-                [[ -n "$repo" ]] && COMPLETED_REPOS+=("$repo")
-            done < <(echo "$completed_json" | jq -r '.[]' 2>/dev/null)
-        elif command -v python3 &>/dev/null; then
-            while IFS= read -r repo; do
-                [[ -n "$repo" ]] && COMPLETED_REPOS+=("$repo")
-            done < <(run_with_input "$completed_json" python3 -c "import json,sys; [print(r) for r in json.loads(sys.stdin.read())]" 2>/dev/null)
-        else
-            log_warn "Cannot parse completed repos: neither jq nor python3 available"
-            log_warn "Resume may re-process already completed repositories"
-        fi
-    fi
-
-    # Merge any completed repos recorded by parallel workers
-    local completed_file="${AGENT_SWEEP_STATE_DIR}/completed_repos.txt"
-    if [[ -s "$completed_file" ]]; then
-        local repo
-        while IFS= read -r repo; do
-            [[ -z "$repo" ]] && continue
-            if ! array_contains COMPLETED_REPOS "$repo"; then
-                COMPLETED_REPOS+=("$repo")
-            fi
-        done < "$completed_file"
-    fi
+    refresh_agent_sweep_progress || return 1
 
     log_info "Resuming run $RUN_ID: ${#COMPLETED_REPOS[@]} repos already completed"
     return 0
@@ -7615,7 +7706,7 @@ cleanup_agent_sweep_state() {
     [[ -z "$AGENT_SWEEP_STATE_DIR" ]] && return 0
 
     local state_file="${AGENT_SWEEP_STATE_DIR}/state.json"
-    rm -f "$state_file"
+    rm -f "$state_file" || return 1
     log_verbose "Cleaned up agent-sweep state"
 }
 
@@ -8091,16 +8182,29 @@ write_result() {
         # Multiple processes may append concurrently (parallel sync); guard writes.
         if [[ -n "${RESULTS_LOCK_DIR:-}" ]]; then
             if dir_lock_acquire "$RESULTS_LOCK_DIR" 30; then
-                printf '%s' "$line" >> "$RESULTS_FILE"
+                local write_exit=0
+                printf '%s' "$line" >> "$RESULTS_FILE" || write_exit=$?
                 dir_lock_release "$RESULTS_LOCK_DIR"
+                if [[ "$write_exit" -ne 0 && "${SWEEP_STATE_ACTIVE:-false}" == true ]]; then
+                    SWEEP_JOURNAL_FAILED=true
+                fi
+                return "$write_exit"
             else
+                if [[ "${SWEEP_STATE_ACTIVE:-false}" == true ]]; then
+                    SWEEP_JOURNAL_FAILED=true
+                    log_error "Cannot append agent-sweep journal: results lock unavailable"
+                    return 1
+                fi
                 # Best-effort fallback: write without lock if the lock can't be acquired.
                 # Log warning to stderr (visible to user) so they know there may be data issues.
                 log_warn "Could not acquire results lock after 30s, writing without lock (may cause data issues)"
                 printf '%s' "$line" >> "$RESULTS_FILE"
             fi
         else
-            printf '%s' "$line" >> "$RESULTS_FILE"
+            if ! printf '%s' "$line" >> "$RESULTS_FILE"; then
+                [[ "${SWEEP_STATE_ACTIVE:-false}" != true ]] || SWEEP_JOURNAL_FAILED=true
+                return 1
+            fi
         fi
     fi
 }
@@ -18234,7 +18338,8 @@ ntm_interrupt_session() {
 # Respects AGENT_SWEEP_KEEP_SESSIONS for debugging.
 # Usage: cleanup_agent_sweep_sessions
 cleanup_agent_sweep_sessions() {
-    [[ "${AGENT_SWEEP_KEEP_SESSIONS:-false}" == "true" ]] && return 0
+    local force="${1:-false}"
+    [[ "$force" != true && "${AGENT_SWEEP_KEEP_SESSIONS:-false}" == "true" ]] && return 0
 
     local sessions session
     # Find sessions matching our naming pattern with our PID
@@ -18245,7 +18350,7 @@ cleanup_agent_sweep_sessions() {
     set -f
     for session in $sessions; do
         # Only kill sessions from this PID (pattern: ru_sweep_*_$$)
-        if [[ "$session" == *"_$$"* ]] || [[ "$session" == *"_$$_"* ]]; then
+        if [[ "$session" == *"_$$" ]]; then
             ntm_kill_session "$session"
         fi
     done
@@ -18275,13 +18380,42 @@ setup_agent_sweep_traps() {
     trap 'agent_sweep_handle_exit' EXIT
 }
 
+# Do not kill worker shells: their foreground Git/hooks could outlive them.
+# Stop new phases, unblock agent waits, and drain owned workers while the
+# instance lock is still held. Cancellation overrides session retention.
+stop_agent_sweep_workers() {
+    local pending_worker="${!:-}"
+    if [[ "$SWEEP_SPAWNING_WORKERS" == true && "$pending_worker" =~ ^[1-9][0-9]*$ ]] &&
+       ! array_contains SWEEP_WORKER_PIDS "$pending_worker"; then
+        # A signal can arrive after the background launch but before $! was
+        # appended to the registered worker array.
+        SWEEP_WORKER_PIDS+=("$pending_worker")
+    fi
+    if [[ -n "${SWEEP_CANCEL_FILE:-}" ]]; then
+        : > "$SWEEP_CANCEL_FILE" || log_error "Could not write cancellation marker; waiting for all workers"
+    fi
+    cleanup_agent_sweep_sessions true
+    local pid
+    for pid in "${SWEEP_WORKER_PIDS[@]}"; do
+        wait "$pid" 2>/dev/null || true
+    done
+    SWEEP_WORKER_PIDS=()
+    SWEEP_SPAWNING_WORKERS=false
+    # A worker might have been in spawn when the first cleanup ran.
+    cleanup_agent_sweep_sessions true
+}
+
 # Handle interrupt (Ctrl+C or TERM signal) during agent-sweep.
 # Saves state for resume and cleans up sessions.
 agent_sweep_handle_interrupt() {
     echo "" >&2  # Newline after ^C
-    log_warn "Agent-sweep interrupted! Saving state for resume..."
-    save_agent_sweep_state "interrupted"
-    cleanup_agent_sweep_sessions
+    log_warn "Agent-sweep interrupted! Stopping agents and waiting for in-flight work..."
+    trap '' INT TERM
+    stop_agent_sweep_workers
+    if [[ "$SWEEP_STATE_ACTIVE" == true ]]; then
+        save_agent_sweep_state "interrupted" || log_error "Could not update the checkpoint; the run journal is retained"
+        SWEEP_STATE_ACTIVE=false
+    fi
     exit 5  # Exit code 5 = signal/interrupt
 }
 
@@ -18289,22 +18423,29 @@ agent_sweep_handle_interrupt() {
 # Cleans up sessions unless --keep-sessions or --keep-sessions-on-fail.
 agent_sweep_handle_exit() {
     local exit_code=$?
+    local incomplete_success=false
+
+    if [[ "$SWEEP_STATE_ACTIVE" == true ]]; then
+        # Normal completion finalizes and deactivates state before returning.
+        # An unexpected exit (even zero) cannot prove the work set completed.
+        stop_agent_sweep_workers
+        save_agent_sweep_state interrupted || log_error "Could not save checkpoint; the run journal is retained"
+        SWEEP_STATE_ACTIVE=false
+        if [[ "$exit_code" -eq 0 ]]; then
+            incomplete_success=true
+            exit_code=3
+        fi
+    fi
 
     # On failure, optionally keep sessions for debugging
     if [[ $exit_code -ne 0 ]] && [[ "${AGENT_SWEEP_KEEP_SESSIONS_ON_FAIL:-false}" == "true" ]]; then
         log_info "Keeping sessions for debugging (--keep-sessions-on-fail)"
-        release_agent_sweep_instance_lock
-        return
+    else
+        cleanup_agent_sweep_sessions
     fi
 
-    # On success, mark state as completed
-    if [[ $exit_code -eq 0 ]]; then
-        save_agent_sweep_state "completed"
-        cleanup_agent_sweep_state  # Clean up state file on success
-    fi
-
-    cleanup_agent_sweep_sessions
     release_agent_sweep_instance_lock
+    [[ "$incomplete_success" != true ]] || exit 3
 }
 
 # Map ntm error codes to ru exit codes.
@@ -28311,7 +28452,7 @@ cmd_agent_sweep() {
     local with_release=false
     local parallel=1
     local repos_filter=""
-    local dry_run=false
+    local dry_run="${DRY_RUN:-false}"
     local resume=false
     local restart=false
     local keep_sessions=false
@@ -28319,6 +28460,7 @@ cmd_agent_sweep() {
     local attach_on_fail=false
     local execution_mode="agent"
     local secret_scan_mode="warn"
+    local execution_mode_set=false secret_scan_set=false
     local json_output="${JSON_OUTPUT:-false}"
     local max_file_mb_override=""
     local phase1_timeout="${AGENT_SWEEP_PHASE1_TIMEOUT:-300}"
@@ -28341,8 +28483,8 @@ cmd_agent_sweep() {
             --keep-sessions) keep_sessions=true ;;
             --keep-sessions-on-fail) keep_sessions_on_fail=true ;;
             --attach-on-fail) attach_on_fail=true ;;
-            --execution-mode=*) execution_mode="${arg#--execution-mode=}" ;;
-            --secret-scan=*) secret_scan_mode="${arg#--secret-scan=}" ;;
+            --execution-mode=*) execution_mode="${arg#--execution-mode=}"; execution_mode_set=true ;;
+            --secret-scan=*) secret_scan_mode="${arg#--secret-scan=}"; secret_scan_set=true ;;
             --max-file-mb=*) max_file_mb_override="${arg#--max-file-mb=}" ;;
             --phase1-timeout=*) phase1_timeout="${arg#--phase1-timeout=}" ;;
             --phase2-timeout=*) phase2_timeout="${arg#--phase2-timeout=}" ;;
@@ -28410,7 +28552,13 @@ cmd_agent_sweep() {
 
     # Ensure state directory exists
     local state_dir="${AGENT_SWEEP_STATE_DIR:-$RU_STATE_DIR/agent-sweep}"
-    ensure_dir "$state_dir"
+    ensure_dir "$state_dir" || return 3
+    AGENT_SWEEP_STATE_DIR="$state_dir"
+    SWEEP_STATE_ACTIVE=false
+    SWEEP_RESUMING="$resume"
+    SWEEP_WORKER_PIDS=()
+    SWEEP_SPAWNING_WORKERS=false
+    SWEEP_CANCEL_FILE=""
 
     # Concurrent instance lock
     local lock_dir="$state_dir/instance.lock"
@@ -28435,27 +28583,49 @@ cmd_agent_sweep() {
     trap 'release_agent_sweep_instance_lock' EXIT
     log_debug "Acquired instance lock: $lock_dir (PID: $$)"
 
-    # Check ntm availability
-    log_verbose "Checking ntm availability..."
-    if ! ntm_check_available; then
-        log_error "ntm (Named Tmux Manager) is not available"
-        release_lock
-        return 3
-    fi
-
-    # Check tmux availability
-    if ! command -v tmux &>/dev/null; then
-        log_error "tmux is required for agent-sweep"
-        release_lock
-        return 3
-    fi
-    log_debug "ntm and tmux availability confirmed"
-
-    # Load all configured repos
-    log_verbose "Loading configured repositories..."
     local -a repos=()
-    load_all_repos repos
-    log_debug "Loaded ${#repos[@]} configured repositories"
+    if [[ "$resume" == true ]]; then
+        if ! load_agent_sweep_state; then
+            log_error "No valid agent-sweep checkpoint is available for --resume"
+            release_lock
+            return 4
+        fi
+        if ! run_with_input "$SWEEP_OPTIONS" jq -e \
+            --arg dir "${PROJECTS_DIR:-${RU_PROJECTS_DIR:-/data/projects}}" --arg layout "${LAYOUT:-flat}" \
+            '.projects_dir == $dir and .layout == $layout and
+             (.execution_mode == "agent" or .execution_mode == "plan" or .execution_mode == "apply") and
+             (.secret_scan == "none" or .secret_scan == "warn" or .secret_scan == "block") and
+             (.max_file_mb | type == "string" and test("^([1-9][0-9]*)?$")) and
+             (.repos_filter | type == "string")' >/dev/null; then
+            log_error "Resume checkpoint does not match the repository location or has invalid options; use --restart"
+            release_lock
+            return 4
+        fi
+        if [[ ( "$execution_mode_set" == true && "$execution_mode" != "$(json_get_field "$SWEEP_OPTIONS" execution_mode)" ) ||
+              ( "$secret_scan_set" == true && "$secret_scan_mode" != "$(json_get_field "$SWEEP_OPTIONS" secret_scan)" ) ||
+              ( -n "$max_file_mb_override" && "$max_file_mb_override" != "$(json_get_field "$SWEEP_OPTIONS" max_file_mb)" ) ||
+              ( -n "$repos_filter" && "$repos_filter" != "$(json_get_field "$SWEEP_OPTIONS" repos_filter)" ) ||
+              ( "$with_release" == true && "$SWEEP_WITH_RELEASE" != true ) ]]; then
+            log_error "Resume cannot change the saved scope or execution policy; use --restart"
+            release_lock
+            return 4
+        fi
+        execution_mode=$(json_get_field "$SWEEP_OPTIONS" execution_mode)
+        secret_scan_mode=$(json_get_field "$SWEEP_OPTIONS" secret_scan)
+        max_file_mb_override=$(json_get_field "$SWEEP_OPTIONS" max_file_mb)
+        repos_filter=$(json_get_field "$SWEEP_OPTIONS" repos_filter)
+        with_release="$SWEEP_WITH_RELEASE"
+        repos=("${SWEEP_REPOS[@]}")
+    else
+        if [[ "$restart" != true && "$dry_run" != true && -f "$state_dir/state.json" ]]; then
+            log_error "An unfinished agent-sweep has a checkpoint; use --resume or --restart"
+            release_lock
+            return 5
+        fi
+        log_verbose "Loading configured repositories..."
+        load_all_repos repos
+        log_debug "Loaded ${#repos[@]} configured repositories"
+    fi
 
     if [[ ${#repos[@]} -eq 0 ]]; then
         log_error "No repositories configured. Run 'ru add' to add repositories."
@@ -28469,7 +28639,9 @@ cmd_agent_sweep() {
     local repo_spec repo_path
     for repo_spec in "${repos[@]}"; do
         repo_path=$(repo_spec_to_path "$repo_spec")
-        if [[ -d "$repo_path" ]] && has_uncommitted_changes "$repo_path"; then
+        if [[ "$resume" == true ]]; then
+            is_sweep_repo_completed "$repo_spec" || dirty_repos+=("$repo_spec")
+        elif [[ -d "$repo_path" ]] && has_uncommitted_changes "$repo_path"; then
             # A glob matches the repo name, owner/repo, spec or local path;
             # plain text matches anywhere in the spec.
             if repo_matches_filter "$repos_filter" "$repo_spec" "$(get_repo_name "$repo_spec")" \
@@ -28483,7 +28655,18 @@ cmd_agent_sweep() {
 
     # Handle empty case
     if [[ ${#dirty_repos[@]} -eq 0 ]]; then
-        if [[ "$json_output" == true ]]; then
+        if [[ "$restart" == true && "$dry_run" != true && -f "$state_dir/state.json" ]]; then
+            # Explicit restart also retires a pending clean run. Archive its
+            # evidence before clearing the checkpoint, even with no new work.
+            setup_agent_sweep_results || { release_lock; return 3; }
+            cleanup_agent_sweep_state || { release_lock; return 3; }
+        fi
+        if [[ "$resume" == true && "$dry_run" != true ]]; then
+            setup_agent_sweep_results true || { release_lock; return 3; }
+            AGENT_SWEEP_JSON_OUTPUT="$json_output"
+            print_agent_sweep_summary || { release_lock; return 3; }
+            cleanup_agent_sweep_state || { release_lock; return 3; }
+        elif [[ "$json_output" == true ]]; then
             jq -n '{status:"success",message:"No repositories with uncommitted changes",repos_processed:0}'
         else
             log_success "No repositories with uncommitted changes found."
@@ -28507,54 +28690,47 @@ cmd_agent_sweep() {
         return 0
     fi
 
-    # Setup results tracking
-    setup_agent_sweep_results
-
-    # Handle resume/restart
-    if [[ "$resume" == true ]] && load_agent_sweep_state; then
-        log_info "Resuming previous agent-sweep run..."
-        local -a remaining=()
-        for repo_spec in "${dirty_repos[@]}"; do
-            local is_done=false
-            # Check if repo is in completed list (handle empty array safely)
-            if [[ ${#COMPLETED_REPOS[@]} -gt 0 ]]; then
-                for c in "${COMPLETED_REPOS[@]}"; do
-                    [[ "$c" == "$repo_spec" ]] && is_done=true && break
-                done
-            fi
-            [[ "$is_done" != true ]] && remaining+=("$repo_spec")
-        done
-        dirty_repos=("${remaining[@]}")
-        log_info "Resuming with ${#dirty_repos[@]} remaining repositories"
-    elif [[ "$restart" == true ]]; then
-        log_info "Restarting agent-sweep (clearing previous state)..."
-        cleanup_agent_sweep_state
-    fi
-
-    # If resuming, honor prior --with-release unless explicitly overridden
-    if [[ "$resume" == true && "${SWEEP_WITH_RELEASE:-false}" == "true" ]]; then
-        with_release="true"
-    fi
-    SWEEP_WITH_RELEASE="$with_release"
-
-    if [[ ${#dirty_repos[@]} -eq 0 ]]; then
-        log_success "All repositories already processed."
+    # Preview and empty runs do not execute agents and need no NTM/tmux.
+    if ! ntm_check_available; then
+        log_error "ntm (Named Tmux Manager) is not available"
         release_lock
-        return 0
+        return 3
     fi
+    if ! command -v tmux &>/dev/null || ! command -v jq &>/dev/null; then
+        log_error "tmux and jq are required for agent-sweep execution"
+        release_lock
+        return 3
+    fi
+    if ! setup_agent_sweep_results "$resume"; then
+        log_error "Could not initialize agent-sweep results"
+        release_lock
+        return 3
+    fi
+    [[ "$resume" == true ]] || SWEEP_REPOS=("${dirty_repos[@]}")
+    SWEEP_WITH_RELEASE="$with_release"
+    SWEEP_OPTIONS=$(jq -cn --arg dir "${PROJECTS_DIR:-${RU_PROJECTS_DIR:-/data/projects}}" \
+        --arg layout "${LAYOUT:-flat}" --arg mode "$execution_mode" --arg scan "$secret_scan_mode" \
+        --arg max_file_mb "$max_file_mb_override" --arg filter "$repos_filter" \
+        '{projects_dir:$dir,layout:$layout,execution_mode:$mode,secret_scan:$scan,max_file_mb:$max_file_mb,repos_filter:$filter}') || { release_lock; return 3; }
+    save_agent_sweep_state in_progress || { release_lock; return 3; }
+    local invocation_dir
+    invocation_dir=$(mktemp -d "$RUN_ARTIFACTS_DIR/invocation.XXXXXX") || { release_lock; return 3; }
+    SWEEP_CANCEL_FILE="$invocation_dir/cancelled"
+    SWEEP_STATE_ACTIVE=true
+    setup_agent_sweep_traps
 
     # Run preflight checks
     log_step "Running preflight checks..."
-    if ! run_parallel_preflight dirty_repos; then
-        if [[ ${#dirty_repos[@]} -eq 0 ]]; then
-            log_error "All repositories failed preflight checks"
-            release_lock
-            return 2
+    local -a before_preflight=("${dirty_repos[@]}")
+    local preflight_failed=false
+    run_parallel_preflight dirty_repos || true
+    for repo_spec in "${before_preflight[@]}"; do
+        if ! array_contains dirty_repos "$repo_spec"; then
+            preflight_failed=true
+            repo_preflight_check "$(repo_spec_to_path "$repo_spec")" || true
+            record_repo_result "$repo_spec" failed "preflight: ${PREFLIGHT_SKIP_REASON:-unknown}" || return 3
         fi
-    fi
-
-    # Setup trap handlers
-    setup_agent_sweep_traps
+    done
 
     # Export configuration
     export AGENT_SWEEP_WITH_RELEASE="$with_release"
@@ -28564,7 +28740,7 @@ cmd_agent_sweep() {
     export AGENT_SWEEP_PHASE2_TIMEOUT="$phase2_timeout"
     export AGENT_SWEEP_PHASE3_TIMEOUT="$phase3_timeout"
     export AGENT_SWEEP_JSON_OUTPUT="$json_output"
-    export AGENT_SWEEP_MAX_FILE_MB_OVERRIDE="${AGENT_SWEEP_MAX_FILE_MB_OVERRIDE:-}"
+    export AGENT_SWEEP_MAX_FILE_MB_OVERRIDE="$max_file_mb_override"
     export AGENT_SWEEP_KEEP_SESSIONS="$keep_sessions"
     export AGENT_SWEEP_KEEP_SESSIONS_ON_FAIL="$keep_sessions_on_fail"
 
@@ -28572,15 +28748,32 @@ cmd_agent_sweep() {
     local sweep_exit=0
     log_step "Processing ${#dirty_repos[@]} repositories..."
 
-    if [[ $parallel -gt 1 ]]; then
+    if [[ ${#dirty_repos[@]} -eq 0 ]]; then
+        log_error "All repositories failed preflight checks"
+        sweep_exit=2
+    elif [[ $parallel -gt 1 ]]; then
         log_info "Running $parallel agents in parallel"
         run_parallel_agent_sweep dirty_repos "$parallel" || sweep_exit=$?
     else
         run_sequential_agent_sweep dirty_repos || sweep_exit=$?
     fi
+    if [[ "$preflight_failed" == true && "$sweep_exit" -eq 0 ]]; then
+        sweep_exit=2
+    fi
+    if agent_sweep_all_repos_completed; then
+        :
+    else
+        local completion_exit=$?
+        if [[ "$completion_exit" -eq 2 ]]; then
+            sweep_exit=3
+        elif [[ "$sweep_exit" -eq 0 ]]; then
+            log_warn "Some repositories have no successful outcome; retaining the checkpoint for --resume"
+            sweep_exit=1
+        fi
+    fi
 
     # Print summary
-    print_agent_sweep_summary
+    print_agent_sweep_summary || sweep_exit=3
 
     # Handle attach-on-fail
     if [[ "$attach_on_fail" == true && $sweep_exit -ne 0 ]]; then
@@ -28596,8 +28789,20 @@ cmd_agent_sweep() {
         fi
     fi
 
+    # Finalize state while still holding the instance lock. EXIT is only the
+    # fallback for early failures/signals, not a write after releasing the lock.
+    if [[ "$sweep_exit" -eq 0 ]]; then
+        if save_agent_sweep_state completed; then
+            cleanup_agent_sweep_state || sweep_exit=3
+        else
+            sweep_exit=3
+        fi
+    else
+        save_agent_sweep_state interrupted || sweep_exit=3
+    fi
+    SWEEP_STATE_ACTIVE=false
     release_lock
-    return $sweep_exit
+    return "$sweep_exit"
 }
 
 # Helper functions for agent-sweep (stubs for dependent beads)
@@ -28612,6 +28817,10 @@ run_sequential_agent_sweep() {
     log_debug "Starting sequential sweep of $total repositories"
 
     for repo_spec in "${repos_ref[@]}"; do
+        if agent_sweep_cancel_requested; then
+            any_failed=true
+            break
+        fi
         rn=$(get_repo_name "$repo_spec")
 
         # Start repo in progress display
@@ -28622,18 +28831,18 @@ run_sequential_agent_sweep() {
         repo_start=$(date +%s)
         if run_single_agent_workflow "$repo_spec"; then
             repo_duration=$(( $(date +%s) - repo_start ))
-            record_repo_result "$repo_spec" "success" "" "$repo_duration"
+            record_repo_result "$repo_spec" "success" "" "$repo_duration" || any_failed=true
             progress_complete_repo "success"
             log_debug "Workflow succeeded for $rn"
         else
             local exit_code=$?
             repo_duration=$(( $(date +%s) - repo_start ))
             if [[ $exit_code -eq 2 ]]; then
-                record_repo_result "$repo_spec" "skipped" "skipped" "$repo_duration"
+                record_repo_result "$repo_spec" "skipped" "skipped" "$repo_duration" || any_failed=true
                 progress_complete_repo "skipped" "skipped"
                 log_debug "Workflow skipped for $rn"
             else
-                record_repo_result "$repo_spec" "failed" "exit code $exit_code" "$repo_duration"
+                record_repo_result "$repo_spec" "failed" "exit code $exit_code" "$repo_duration" || any_failed=true
                 progress_complete_repo "failed" "exit code $exit_code"
                 log_debug "Workflow failed for $rn (exit code: $exit_code)"
                 any_failed=true
@@ -28678,10 +28887,12 @@ run_parallel_agent_sweep() {
 
     # Track worker PIDs and results
     local -a worker_pids=()
+    SWEEP_WORKER_PIDS=()
     local any_failed=false
 
     # Spawn workers
     local i
+    SWEEP_SPAWNING_WORKERS=true
     for ((i=0; i<max_parallel && i<total; i++)); do
         (
             local worker_id=$i
@@ -28689,8 +28900,16 @@ run_parallel_agent_sweep() {
             log_debug "Worker $worker_id starting"
 
             while true; do
+                if agent_sweep_cancel_requested; then
+                    worker_failed=true
+                    break
+                fi
                 # Check global backoff before claiming work
                 agent_sweep_backoff_wait_if_needed || true
+                if agent_sweep_cancel_requested; then
+                    worker_failed=true
+                    break
+                fi
 
                 # Atomic dequeue: acquire lock, read first line, remove it
                 local repo_spec=""
@@ -28718,16 +28937,16 @@ run_parallel_agent_sweep() {
                 repo_start=$(date +%s)
                 if run_single_agent_workflow "$repo_spec"; then
                     repo_duration=$(( $(date +%s) - repo_start ))
-                    record_repo_result "$repo_spec" "success" "" "$repo_duration"
+                    record_repo_result "$repo_spec" "success" "" "$repo_duration" || worker_failed=true
                     progress_complete_repo "success"
                 else
                     local exit_code=$?
                     repo_duration=$(( $(date +%s) - repo_start ))
                     if [[ $exit_code -eq 2 ]]; then
-                        record_repo_result "$repo_spec" "skipped" "skipped" "$repo_duration"
+                        record_repo_result "$repo_spec" "skipped" "skipped" "$repo_duration" || worker_failed=true
                         progress_complete_repo "skipped" "skipped"
                     else
-                        record_repo_result "$repo_spec" "failed" "exit code $exit_code" "$repo_duration"
+                        record_repo_result "$repo_spec" "failed" "exit code $exit_code" "$repo_duration" || worker_failed=true
                         progress_complete_repo "failed" "exit code $exit_code"
                         worker_failed=true
                     fi
@@ -28738,7 +28957,9 @@ run_parallel_agent_sweep() {
             [[ "$worker_failed" != true ]]
         ) &
         worker_pids+=($!)
+        SWEEP_WORKER_PIDS+=("$!")
     done
+    SWEEP_SPAWNING_WORKERS=false
 
     # Wait for all workers
     local pid
@@ -28747,6 +28968,7 @@ run_parallel_agent_sweep() {
             any_failed=true
         fi
     done
+    SWEEP_WORKER_PIDS=()
 
     # Cleanup
     rm -f "$work_queue" "${work_queue}.tmp"
@@ -28769,10 +28991,16 @@ run_single_agent_workflow() {
     SWEEP_LAST_SESSION_NAME=""
 
     log_debug "run_single_agent_workflow: repo=$rn path=$rp"
+    agent_sweep_check_cancelled || return 1
 
     if [[ -z "$rp" || ! -d "$rp" ]]; then
         log_error "Repo path not found: $rp"
         write_result "$rn" "preflight" "failed" 0 "repo path not found" "$rp"
+        return 1
+    fi
+    if [[ "$SWEEP_RESUMING" == true ]] && ! has_uncommitted_changes "$rp"; then
+        log_error "Unfinished work for $rn is already clean; inspect its retained commit/release artifacts before restarting"
+        write_result "$rn" resume failed 0 "unfinished clean repository requires phase recovery" "$rp"
         return 1
     fi
 
@@ -28806,6 +29034,7 @@ run_single_agent_workflow() {
     fi
 
     # Optional pre-hook
+    agent_sweep_check_cancelled "$rp" || return 1
     if [[ -n "$AGENT_SWEEP_PRE_HOOK" ]]; then
         local pre_output pre_exit
         if pre_output=$( (cd "$rp" && eval "$AGENT_SWEEP_PRE_HOOK") 2>&1); then
@@ -28841,6 +29070,7 @@ run_single_agent_workflow() {
     }
 
     # Spawn session
+    agent_sweep_check_cancelled "$rp" || return 1
     progress_update_phase "spawn"
     local session_name
     session_name="ru_sweep_$(sanitize_session_name "$rn")_$$"
@@ -28865,6 +29095,7 @@ run_single_agent_workflow() {
     local phase_start phase_duration
 
     # Phase 1: Understanding
+    agent_sweep_check_cancelled "$rp" "$session_name" || return 1
     if ! should_skip_phase "phase1" && ! should_skip_phase "understanding"; then
         progress_update_phase 1
         local phase1_prompt
@@ -28911,6 +29142,7 @@ run_single_agent_workflow() {
     fi
 
     # Phase 2: Commit plan
+    agent_sweep_check_cancelled "$rp" "$session_name" || return 1
     if should_skip_phase "phase2" || should_skip_phase "commit"; then
         log_verbose "Skipping Phase 2 for $rn"
         write_result "$rn" "phase2" "skipped" 0 "" "$rp"
@@ -28971,6 +29203,7 @@ run_single_agent_workflow() {
             write_result "$rn" "validation" "ok" 0 "" "$rp"
             log_info "Plan mode enabled; skipping commit execution for $rn"
         else
+            agent_sweep_check_cancelled "$rp" "$session_name" || return 1
             progress_update_phase "apply"
             if ! execute_commit_plan "$commit_plan" "$rp"; then
                 log_error "Commit execution failed for $rn"
@@ -28986,6 +29219,7 @@ run_single_agent_workflow() {
     fi
 
     # Phase 3: Release (optional)
+    agent_sweep_check_cancelled "$rp" "$session_name" || return 1
     local release_strategy
     release_strategy=$(get_release_strategy "$rp")
     if [[ "$with_release" == true && "$release_strategy" != "never" ]] && \
@@ -29044,6 +29278,7 @@ run_single_agent_workflow() {
             fi
             write_result "$rn" "release" "skipped" 0 "plan mode" "$rp"
         else
+            agent_sweep_check_cancelled "$rp" "$session_name" || return 1
             if ! execute_release_plan "$release_plan" "$rp"; then
                 log_error "Release execution failed for $rn"
                 write_result "$rn" "release" "failed" 0 "release execution failed" "$rp"
@@ -29061,6 +29296,7 @@ run_single_agent_workflow() {
     fi
 
     # Optional post-hook
+    agent_sweep_check_cancelled "$rp" "$session_name" || return 1
     if [[ -n "$AGENT_SWEEP_POST_HOOK" ]]; then
         local post_output post_exit
         if post_output=$( (cd "$rp" && eval "$AGENT_SWEEP_POST_HOOK") 2>&1); then
@@ -29108,6 +29344,12 @@ record_repo_result() {
     local ts line
 
     [[ -z "$repo_spec" ]] && return 1
+    local journal_failed=false
+    if [[ "$st" == success && "${SWEEP_JOURNAL_FAILED:-false}" == true ]]; then
+        st=failed
+        detail="run journal append failed"
+        journal_failed=true
+    fi
 
     # Ensure duration is numeric
     local duration_num="${duration:-0}"
@@ -29123,23 +29365,20 @@ record_repo_result() {
     printf -v line '{"type":"summary","repo":"%s","status":"%s","detail":"%s","duration":%s,"session":"%s","timestamp":"%s"}\n' \
         "$safe_repo" "$st" "$safe_detail" "$duration_num" "$safe_session" "$ts"
 
-    # Use results lock if available (parallel safety)
-    if [[ -n "${RESULTS_LOCK_DIR:-}" ]] && dir_lock_acquire "$RESULTS_LOCK_DIR" 10 2>/dev/null; then
-        printf '%s' "$line" >> "$sf"
-        case "$st" in
-            success|failed|skipped)
-                echo "$repo_spec" >> "$completed_file"
-                ;;
-        esac
-        dir_lock_release "$RESULTS_LOCK_DIR" 2>/dev/null || true
-    else
-        printf '%s' "$line" >> "$sf"
-        case "$st" in
-            success|failed|skipped)
-                echo "$repo_spec" >> "$completed_file"
-                ;;
-        esac
+    local lock_held=false write_failed=false
+    if [[ -n "${RESULTS_LOCK_DIR:-}" ]]; then
+        if ! dir_lock_acquire "$RESULTS_LOCK_DIR" 10 2>/dev/null; then
+            log_error "Cannot record agent-sweep outcome for $repo_spec: results lock unavailable"
+            return 1
+        fi
+        lock_held=true
     fi
+    printf '%s' "$line" >> "$sf" || write_failed=true
+    if [[ "$st" == success && "$write_failed" == false ]]; then
+        printf '%s\n' "$repo_spec" >> "$completed_file" || write_failed=true
+    fi
+    [[ "$lock_held" != true ]] || dir_lock_release "$RESULTS_LOCK_DIR" 2>/dev/null || true
+    [[ "$write_failed" == false ]] || return 1
 
     case "$st" in
         success|failed|skipped)
@@ -29148,6 +29387,7 @@ record_repo_result() {
     esac
 
     SWEEP_LAST_SESSION_NAME=""
+    [[ "$journal_failed" != true ]]
 }
 
 print_agent_sweep_summary() {
@@ -29161,17 +29401,18 @@ print_agent_sweep_summary() {
     duration_str=$(format_duration "$duration_seconds")
 
     # Count results
-    local s=0 f=0 k=0
+    local s=0 f=0 k=0 latest_results=""
     if command -v jq &>/dev/null; then
+        latest_results=$(jq -sc '[.[] | select(.type == "summary")] | group_by(.repo) | map(.[-1])' "$sf") || return 1
         while IFS= read -r l; do
             local entry_type status
             entry_type=$(echo "$l" | jq -r '.type // empty' 2>/dev/null)
             [[ "$entry_type" != "summary" ]] && continue
             status=$(echo "$l" | jq -r '.status // empty' 2>/dev/null)
             case "$status" in
-                success) ((s++)) ;; failed) ((f++)) ;; skipped) ((k++)) ;;
+                success) ((s++)) ;; failed|error) ((f++)) ;; skipped) ((k++)) ;;
             esac
-        done < "$sf"
+        done < <(run_with_input "$latest_results" jq -c '.[]')
     else
         s=$(grep -c '"type":"summary".*"status":"success"' "$sf" 2>/dev/null || echo 0)
         f=$(grep -c '"type":"summary".*"status":"failed"' "$sf" 2>/dev/null || echo 0)
@@ -29187,9 +29428,8 @@ print_agent_sweep_summary() {
         local timestamp repos_json
         timestamp=$(date -Iseconds 2>/dev/null || date -u +%Y-%m-%dT%H:%M:%SZ)
         if command -v jq &>/dev/null; then
-            repos_json=$(jq -s \
-                '[.[] | select(.type=="summary") | {name:.repo,status:.status,duration:(.duration // 0),error:(.detail // ""),session:(.session // "")}]' \
-                "$sf" 2>/dev/null || echo '[]')
+            repos_json=$(run_with_input "$latest_results" jq -c \
+                '[.[] | {name:.repo,status:.status,duration:(.duration // 0),error:(.detail // ""),session:(.session // "")}]') || return 1
             jq -n --arg ts "$timestamp" --arg rid "${RUN_ID:-unknown}" \
                 --argjson dur "$duration_seconds" \
                 --argjson t "$t" --argjson s "$s" --argjson f "$f" --argjson k "$k" \
@@ -29221,7 +29461,7 @@ print_agent_sweep_summary() {
         if (( f > 0 )); then
             echo >&2 ""
             echo >&2 "Failed repos:"
-            jq -r 'select(.type=="summary" and .status == "failed") | "  • \(.repo): \(.detail // "unknown")"' "$sf" 2>/dev/null | head -10 >&2
+            run_with_input "$latest_results" jq -r '.[] | select(.status == "failed" or .status == "error") | "  • \(.repo): \(.detail // "unknown")"' 2>/dev/null | head -10 >&2
         fi
 
         # Show artifacts location
