@@ -2522,7 +2522,12 @@ and original work remain available for inspection and retry.
 Continuation requires the original checkout, branch, policy, and publication
 destination. Before resuming release work, ru checks that HEAD matches the
 recorded work or release commit and that the index, worktree, and submodules
-are clean. If a commit or hook was interrupted while applying, its effects
+are clean. Hook identity includes directly invoked executable files and literal
+script operands of `sh` or `bash`, including non-executable or ignored scripts.
+Supported interpreter options include short flag bundles, `-o`/`-O` options,
+`--noprofile`, `--norc`, and `--`. Content checks do not cover quoted or compound
+hook commands, other interpreters, or files sourced by a hook.
+If a commit or hook was interrupted while applying, its effects
 may already have occurred. In that case ru keeps the checkpoint for manual
 inspection. An older run with an existing anchor or snapshot and no workflow
 receipt also requires inspection before restarting.

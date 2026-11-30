@@ -797,6 +797,71 @@ test_workflow_receipt_identity() (
     return 0
 )
 
+test_workflow_receipt_shell_hook_identity() (
+    # shellcheck disable=SC1090
+    source "$RU_SCRIPT"
+    local AGENT_SWEEP_PUSH_STRATEGY=none AGENT_SWEEP_SECRET_SCAN=warn
+    local AGENT_SWEEP_PRE_HOOK='' AGENT_SWEEP_POST_HOOK=''
+    load_repo_agent_config "$TEST_REPO" || return 1
+    local key head dir hook_command hook_setting case_number=0 recorded
+    local workflow_receipt workflow_state
+    local script="$TEST_REPO/.git/recovery-hook.sh" bash_path
+    local -a hook_args=()
+    bash_path=$(command -v bash) || return 1
+    key=$(agent_sweep_repo_key "$TEST_REPO") || return 1
+    head=$(git -C "$TEST_REPO" rev-parse HEAD) || return 1
+
+    # These scripts are intentionally outside the worktree and not executable.
+    # The real interpreter still runs them; Git cleanliness cannot bind them.
+    for hook_setting in AGENT_SWEEP_PRE_HOOK AGENT_SWEEP_POST_HOOK; do
+        for hook_command in 'bash .git/recovery-hook.sh' \
+            'sh -eu -- .git/recovery-hook.sh' \
+            'bash --noprofile --norc -o errexit -- .git/recovery-hook.sh' \
+            "$bash_path -euo pipefail .git/recovery-hook.sh"; do
+            case_number=$((case_number + 1))
+            RUN_ID="shell-hook-$case_number"
+            RUN_ARTIFACTS_DIR="$TEST_TMP/$RUN_ID"
+            mkdir -p "$RUN_ARTIFACTS_DIR" || return 1
+            AGENT_SWEEP_PRE_HOOK=''
+            AGENT_SWEEP_POST_HOOK=''
+            printf -v "$hook_setting" '%s' "$hook_command"
+            printf '#!/usr/bin/env bash\nexit 0\n' > "$script" || return 1
+            [[ ! -x "$script" ]] || return 1
+            IFS=$' \t' read -r -a hook_args < <(printf '%s\n' "$hook_command")
+            (cd "$TEST_REPO" && "${hook_args[@]}") || return 1
+            git -C "$TEST_REPO" update-ref "refs/agent-sweep/pre-run-$RUN_ID-$key" "$head" || return 1
+            dir=$(setup_repo_artifact_dir "$TEST_REPO") || return 1
+            workflow_receipt="$dir/workflow.json"
+            sweep_receipt_open "$workflow_receipt" demo/example "$TEST_REPO" "$key" || return 1
+            sweep_receipt_update '.phase = "commit_done" | .commit_head = $head' --arg head "$head" || return 1
+            sweep_receipt_require_clean "$TEST_REPO" "$head" || return 1
+            recorded=$(cat "$workflow_receipt") || return 1
+
+            printf '#!/usr/bin/env bash\nexit 7\n' > "$script" || return 1
+            [[ -z "$(git -C "$TEST_REPO" status --porcelain --untracked-files=all)" ]] || return 1
+            if sweep_receipt_require_clean "$TEST_REPO" "$head"; then
+                printf 'Changed script still authorized mutation: %s\n' "$hook_command"
+                return 1
+            fi
+            if sweep_receipt_open "$workflow_receipt" demo/example "$TEST_REPO" "$key"; then
+                printf 'Changed script still reopened the receipt: %s\n' "$hook_command"
+                return 1
+            fi
+            [[ "$(cat "$workflow_receipt")" == "$recorded" ]] || return 1
+            [[ "$(git -C "$TEST_REPO" rev-parse HEAD)" == "$head" ]] || return 1
+            printf '#!/usr/bin/env bash\nexit 0\n' > "$script" || return 1
+            sweep_receipt_open "$workflow_receipt" demo/example "$TEST_REPO" "$key" || return 1
+            sweep_receipt_require_clean "$TEST_REPO" "$head" || return 1
+        done
+    done
+
+    # Unsupported shell grammar remains unevaluated during identity inspection.
+    AGENT_SWEEP_PRE_HOOK=''
+    printf -v AGENT_SWEEP_POST_HOOK 'bash $(touch %s)' "$TEST_TMP/unexpected-hook-evaluation"
+    sweep_policy_identity "$TEST_REPO" >/dev/null || return 1
+    [[ ! -e "$TEST_TMP/unexpected-hook-evaluation" ]]
+)
+
 test_resume_workflow_full_cycle() {
     setup_agent_sweep_results 2>/dev/null
     local original_run_id="$RUN_ID"
@@ -1118,6 +1183,7 @@ run_test "captures plan JSON" test_artifacts_plan_json_captured
 echo ""
 echo "Resume workflow:"
 run_test "workflow receipts bind Git identity, execution policy and publication" test_workflow_receipt_identity
+run_test "workflow receipts bind literal sh/bash hook script content" test_workflow_receipt_shell_hook_identity
 run_test "full resume cycle" test_resume_workflow_full_cycle
 run_test "filters pending repos after resume" test_resume_filters_pending_repos
 run_test "restart clears all state" test_restart_clears_state
