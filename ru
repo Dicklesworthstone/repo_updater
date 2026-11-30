@@ -11023,8 +11023,7 @@ process_single_repo_worker() {
     fi
 }
 
-# Run parallel sync with worker pool
-# Args: pending_repos array ref, parallel count
+# Advance the checkpoint after the coordinator accepts one complete result.
 checkpoint_completed_sync_repo() {
     local spec="$1" url branch custom_name local_path repo_id path
     resolve_repo_spec "$spec" "$PROJECTS_DIR" "$LAYOUT" url branch custom_name local_path repo_id || return 3
@@ -11037,9 +11036,11 @@ checkpoint_completed_sync_repo() {
     save_sync_state in_progress SYNC_COMPLETED SYNC_PENDING
 }
 
+# Args: repository spec array name, worker count, checkpoint completions (default true)
 run_parallel_sync() {
     local repos_name="$1"
     local parallel_count=$2
+    local checkpoint=${3:-true}
 
     _is_valid_var_name "$repos_name" || return 1
     local -a repos=()
@@ -11091,7 +11092,7 @@ run_parallel_sync() {
                     if ! printf '%s\n' "$row" >> "$RESULTS_FILE"; then
                         log_error "Cannot publish sync result for $spec"
                         rc=3
-                    elif [[ "$status" =~ ^(ok|updated|current|dry_run|skipped)$ ]]; then
+                    elif [[ "$checkpoint" == true && "$status" =~ ^(ok|updated|current|dry_run|skipped)$ ]]; then
                         checkpoint_completed_sync_repo "$spec" || rc=3
                     fi
                 else
@@ -12016,19 +12017,22 @@ cmd_sync() {
 
     # Check for positional arguments (ad-hoc repos)
     if [[ ${#ARGS[@]} -gt 0 ]]; then
-        # User passed repo URLs directly - sync them ad-hoc
-        log_step "Syncing ${#ARGS[@]} repo(s)..."
-        local repo_spec
-        for repo_spec in "${ARGS[@]}"; do
-            log_step "Syncing $repo_spec"
-            process_single_repo_worker "$repo_spec" "$PROJECTS_DIR" "$LAYOUT" "$UPDATE_STRATEGY" \
-                "$AUTOSTASH" "$CLONE_ONLY" "$PULL_ONLY" "$FETCH_REMOTES" >/dev/null
-        done
-
-        # Aggregate results and compute proper exit code
+        # Positional specs can address the same checkout more than once. Keep
+        # their order and never advance the configured run's checkpoint.
+        local adhoc_pool_rc=0
+        trap 'SYNC_INTERRUPTED=true' INT TERM
+        run_parallel_sync ARGS 1 false || adhoc_pool_rc=$?
+        trap - INT TERM
         load_aggregate_results_globals
         compute_exit_code "$FAILED" "$CONFLICTS" "$SYSTEM_ERRORS"
         local adhoc_code=$?
+        (( adhoc_pool_rc == 0 )) || adhoc_code=$adhoc_pool_rc
+        if [[ "$SYNC_INTERRUPTED" == true ]]; then
+            adhoc_code=5
+            # No ad-hoc checkpoint exists for the EXIT handler to preserve.
+            SYNC_INTERRUPTED=false
+            log_warn "Ad-hoc sync interrupted. Rerun the requested repositories."
+        fi
         if [[ "$JSON_OUTPUT" == true ]]; then
             local adhoc_data
             adhoc_data=$(generate_json_report "$CLONED" "$UPDATED" "$CURRENT" "$SKIPPED" "$CONFLICTS" "$FAILED")
@@ -12038,7 +12042,7 @@ cmd_sync() {
     fi
 
     # Load all repos from config (checks all .txt files in repos.d/)
-    local configured_repos
+    local repo_spec configured_repos
     if ! configured_repos=$(get_all_repos); then
         log_error "Could not read configured repositories; sync was not started"
         [[ "$JSON_OUTPUT" != true ]] || emit_structured "$(build_json_envelope sync '{"error":{"reason":"config_read_failed"}}' '{"exit_code":3}')"
@@ -12063,8 +12067,6 @@ cmd_sync() {
         return 0
     fi
 
-    local total=${#repos[@]}
-    local current=0
     local state_lock="$RU_STATE_DIR/sync.lock" lock_owner
     ensure_dir "$RU_STATE_DIR" || return 3
     if [[ -f "$state_lock/owner" ]] && IFS= read -r lock_owner < "$state_lock/owner" &&
@@ -12177,47 +12179,10 @@ cmd_sync() {
         log_info "No repositories to sync."
     fi
 
-    # Check for parallel mode
-    local parallel_count="${PARALLEL:-1}"
-    # Parallel mode uses portable directory locks (no external deps).
-
-    if [[ -n "$PARALLEL" && "$parallel_count" -gt 1 ]]; then
-        # Parallel mode: use worker pool
-        if [[ $resumed -gt 0 ]]; then
-            log_info "Parallel sync: $pending_count repositories ($resumed already completed) with $parallel_count workers"
-        fi
-
-        run_parallel_sync pending_repos "$parallel_count" || pool_rc=$?
-
-    else
-        # Sequential mode (original behavior)
-        if [[ $resumed -gt 0 ]]; then
-            log_info "Syncing $pending_count repositories ($resumed already completed)..."
-        else
-            log_info "Syncing $total repositories..."
-        fi
-        echo "" >&2
-
-    for repo_spec in "${pending_repos[@]+"${pending_repos[@]}"}"; do
-        [[ "$SYNC_INTERRUPTED" == true ]] && break
-        [[ -z "$repo_spec" ]] && continue
-        ((current++))
-
-        log_step "[$current/$pending_count] $repo_spec"
-        local result
-        result=$(process_single_repo_worker "$repo_spec" "$PROJECTS_DIR" "$LAYOUT" "$UPDATE_STRATEGY" \
-            "$AUTOSTASH" "$CLONE_ONLY" "$PULL_ONLY" "$FETCH_REMOTES")
-        case "$result" in
-            OK:*|SKIP:*) ;;
-            *) continue ;;
-        esac
-        if ! checkpoint_completed_sync_repo "$repo_spec"; then
-            log_error "Sync stopped because its checkpoint could not be saved"
-            pool_rc=3
-            break
-        fi
-    done
-    fi  # End of sequential mode else block
+    if (( resumed > 0 )); then
+        log_info "Syncing $pending_count repositories ($resumed already completed)..."
+    fi
+    run_parallel_sync pending_repos "${PARALLEL:-1}" || pool_rc=$?
 
     echo "" >&2
 

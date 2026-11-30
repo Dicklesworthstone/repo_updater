@@ -1041,6 +1041,38 @@ test_autostash_conflict_cannot_report_updated() {
     e2e_cleanup
 }
 
+test_serial_sync_requires_worker_receipts() {
+    sync_test_setup
+    configure_ru_repos receipt/a receipt/b
+    sync_test_finalize_mock
+    local state="$XDG_STATE_HOME/ru/sync_state.json"
+    # Fault-inject a real Bash process exit at the result writer, after the Git
+    # decision but before any bytes can reach the parent. No ru test hooks.
+    cat > "$E2E_TEMP_DIR/stop-worker.bash" <<'BASH'
+printf() {
+    if [[ "${FUNCNAME[1]:-}" == write_result && "${1:-}" == -v && "${2:-}" == line && "$action" != sync ]]; then
+        exit 42
+    fi
+    builtin printf "$@"
+}
+BASH
+    BASH_ENV="$E2E_TEMP_DIR/stop-worker.bash" run_ru_sync -j1 --pull-only --json
+    assert_equals 3 "$RU_EXIT_CODE" "Serial worker loss is a system error"
+    assert_equals 1 "$(jq -r '.data.summary.failed' <<< "$RU_STDOUT")" "Serial worker loss has an explicit failure record"
+    assert_equals 'failed:0:2' "$(jq -r '"\(.status):\(.completed|length):\(.pending|length)"' "$state")" "All unconfirmed work remains resumable"
+    local original_state
+    original_state=$(cat "$state")
+    BASH_ENV="$E2E_TEMP_DIR/stop-worker.bash" run_ru_sync --pull-only --json receipt/one receipt/two
+    assert_equals 3 "$RU_EXIT_CODE" "Positional worker loss returns a system error and structured output"
+    assert_equals '3:failed' "$(jq -r '"\(._meta.exit_code):\(.data.repos[0].status)"' <<< "$RU_STDOUT")" "Positional report identifies the missing worker"
+    assert_equals "$original_state" "$(cat "$state")" "Positional runs preserve an independent configured checkpoint"
+    run_ru_sync -j1 --pull-only --resume --json
+    assert_equals 0 "$RU_EXIT_CODE" "The configured run resumes after worker loss"
+    assert_equals 2 "$(jq -r '.data.summary.skipped' <<< "$RU_STDOUT")" "Resume processes both pending repositories"
+    e2e_preserve_on_failure
+    e2e_cleanup
+}
+
 test_failed_sync_resumes_only_pending_repos() {
     local parallel state good
     for parallel in 1 2; do
@@ -1159,6 +1191,7 @@ test_resume_rechecks_changed_pin_and_clone_mode() {
 
 log_suite_start "E2E Tests: Sync Workflow Scenarios (bd-h0m0)"
 
+run_test test_serial_sync_requires_worker_receipts
 run_test test_failed_sync_resumes_only_pending_repos
 run_test test_parallel_interruption_checkpoints_completed_work
 run_test test_resume_rechecks_changed_pin_and_clone_mode
