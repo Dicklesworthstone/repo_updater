@@ -362,6 +362,137 @@ MOCK_EOF
 }
 
 #==============================================================================
+# Agent-sweep robot transport contracts
+#==============================================================================
+
+create_sweep_ntm_reply_fixture() {
+    local fixture_dir
+    fixture_dir=$(create_temp_dir) || return 1
+    cat > "$fixture_dir/ntm" <<'MOCK_EOF'
+#!/usr/bin/env bash
+[[ -z "${NTM_REPLY_CALLS:-}" ]] || printf '%s\n' "$1" >> "$NTM_REPLY_CALLS"
+[[ -z "${NTM_REPLY_WARNING:-}" ]] || printf '%s\n' "$NTM_REPLY_WARNING" >&2
+printf '%s' "$NTM_REPLY_JSON"
+exit "${NTM_REPLY_EXIT:-0}"
+MOCK_EOF
+    chmod +x "$fixture_dir/ntm" || return 1
+    printf '%s\n' "$fixture_dir"
+}
+
+# The exported fixture values are literal JSON, never shell command arguments.
+# shellcheck disable=SC2089,SC2090
+test_sweep_ntm_requires_confirmed_robot_results() {
+    local fixture_dir response operation output rc expected
+    fixture_dir=$(create_sweep_ntm_reply_fixture) || return 1
+    local PATH="$fixture_dir:$PATH"
+    local NTM_REPLY_JSON NTM_REPLY_EXIT=0
+    export PATH NTM_REPLY_JSON NTM_REPLY_EXIT
+
+    for response in '' 'not JSON' '{}' '[]' '{"success":"true"}' \
+        '{"success":false,"error":"controlled refusal"}' \
+        $'{"success":true}\n{"success":true}' \
+        '{"success":true,"error":"still failed"}' \
+        '{"success":true,"dry_run":true}' \
+        '{"success":true,"session":"another-session"}'; do
+        NTM_REPLY_JSON="$response"
+        for operation in spawn send wait; do
+            rc=0
+            case "$operation" in
+                spawn) output=$(ntm_spawn_session owned "$fixture_dir" 1) || rc=$?; expected=1 ;;
+                send) output=$(ntm_send_prompt owned 'inspect the repository') || rc=$?; expected=1 ;;
+                wait) output=$(ntm_wait_completion owned 1) || rc=$?; expected=2 ;;
+            esac
+            assert_equals "$expected" "$rc" "$operation refuses unconfirmed exit-zero result: $response"
+            if [[ -n "$response" ]]; then
+                assert_equals "$response" "$output" "The original $operation response is retained for diagnosis"
+            else
+                assert_equals false "$(printf '%s' "$output" | jq -r .success)" "Empty $operation output never becomes synthetic success"
+            fi
+        done
+    done
+
+    NTM_REPLY_JSON='{"success":true,"session":"owned","agents":[{"ready":false}]}'
+    assert_fails "Spawn must confirm the requested agent is ready" ntm_spawn_session owned "$fixture_dir" 1
+    NTM_REPLY_JSON='{"success":true,"condition":"generating"}'
+    assert_fails "Waiting for idle cannot accept a different condition" ntm_wait_completion owned 1
+    NTM_REPLY_JSON='{"success":true,"condition":"idle","timed_out":true}'
+    assert_fails "Timed out observations never confirm completion" ntm_wait_completion owned 1
+    NTM_REPLY_JSON='{"success":true,"condition":"idle","agents":[]}'
+    assert_fails "An explicit empty agent set cannot confirm completion" ntm_wait_completion owned 1
+    NTM_REPLY_JSON='{"success":true,"condition":"idle","agents":[{"pane":"0.1","state":"ERROR"}]}'
+    assert_fails "An explicit agent error cannot confirm idle completion" ntm_wait_completion owned 1
+    NTM_REPLY_JSON='{"success":true,"successful":["0.1"],"targets":["0.1","0.2"],"failed":[]}'
+    assert_fails "Partial target delivery cannot authorize the next phase" ntm_send_prompt owned prompt
+    NTM_REPLY_JSON='{"success":true,"delivered":false}'
+    assert_fails "An undelivered prompt cannot authorize the next phase" ntm_send_prompt owned prompt
+    NTM_REPLY_JSON='{"success":true}'
+    assert_fails "Bare success without delivery evidence cannot authorize the next phase" ntm_send_prompt owned prompt
+    NTM_REPLY_JSON='{"success":true,"targets":[],"failed":[]}'
+    assert_fails "An empty target list is not delivery evidence" ntm_send_prompt owned prompt
+    NTM_REPLY_JSON='{"success":true,"blocked":true}'
+    assert_fails "A blocked prompt cannot authorize the next phase" ntm_send_prompt owned prompt
+}
+
+# The exported fixture values are literal JSON, never shell command arguments.
+# shellcheck disable=SC2089,SC2090
+test_sweep_ntm_preserves_success_and_process_errors() {
+    local fixture_dir output rc
+    fixture_dir=$(create_sweep_ntm_reply_fixture) || return 1
+    local PATH="$fixture_dir:$PATH"
+    local NTM_REPLY_JSON NTM_REPLY_EXIT=0 NTM_REPLY_WARNING='controlled diagnostic on stderr'
+    export PATH NTM_REPLY_JSON NTM_REPLY_EXIT NTM_REPLY_WARNING
+
+    NTM_REPLY_JSON='{"success":true,"session":"owned","agents":[{"pane":"0.1","ready":true}]}'
+    rc=0
+    output=$(ntm_spawn_session owned "$fixture_dir" 1 2>"$fixture_dir/spawn.stderr") || rc=$?
+    assert_equals 0 "$rc" "Confirmed readiness succeeds despite a stderr diagnostic"
+    assert_equals "$NTM_REPLY_JSON" "$output" "Robot stdout stays separate from diagnostics"
+    assert_contains "$(cat "$fixture_dir/spawn.stderr")" "$NTM_REPLY_WARNING" "Spawn diagnostics remain available on stderr"
+
+    NTM_REPLY_JSON='{"success":true,"session":"owned","targets":["0.1"],"successful":["0.1"],"failed":[],"blocked":false}'
+    assert_success "A confirmed NTM delivery receipt succeeds" ntm_send_prompt owned prompt
+    NTM_REPLY_JSON='{"success":true,"session":"owned","condition":"idle","agents_pending":[]}'
+    assert_success "A confirmed idle transition succeeds" ntm_wait_completion owned 1
+    NTM_REPLY_JSON='{"success":true,"session":"owned","condition":"idle","agents":[{"pane":"0.1","state":"WAITING"}],"agents_pending":[]}'
+    assert_success "The native NTM idle-agent envelope succeeds" ntm_wait_completion owned 1
+
+    NTM_REPLY_EXIT=3
+    rc=0
+    ntm_spawn_session owned "$fixture_dir" 1 >/dev/null 2>&1 || rc=$?
+    assert_equals 3 "$rc" "Spawn preserves the actual failed process status"
+    rc=0
+    ntm_send_prompt owned prompt >/dev/null 2>&1 || rc=$?
+    assert_equals 3 "$rc" "Delivery preserves the actual failed process status"
+    rc=0
+    ntm_wait_completion owned 1 >/dev/null 2>&1 || rc=$?
+    assert_equals 3 "$rc" "Completion preserves the actual failed process status"
+}
+
+# The exported fixture values are literal JSON, never shell command arguments.
+# shellcheck disable=SC2089,SC2090
+test_sweep_ntm_chunked_delivery_stops_on_refusal() {
+    local fixture_dir prompt output rc=0
+    fixture_dir=$(create_sweep_ntm_reply_fixture) || return 1
+    local PATH="$fixture_dir:$PATH"
+    local NTM_REPLY_JSON='{"success":false,"error":"not delivered"}' NTM_REPLY_EXIT=0
+    local NTM_REPLY_CALLS="$fixture_dir/calls"
+    export PATH NTM_REPLY_JSON NTM_REPLY_EXIT NTM_REPLY_CALLS
+    printf -v prompt '%05000d' 1
+    output=$(ntm_send_prompt owned "$prompt") || rc=$?
+    assert_equals 1 "$rc" "A failed robot envelope aborts chunked delivery"
+    assert_equals 1 "$(wc -l < "$NTM_REPLY_CALLS" | tr -d ' ')" "No later chunk is sent after an unconfirmed delivery"
+    assert_equals false "$(printf '%s' "$output" | jq -r .success)" "Chunking cannot turn rejection into success"
+
+    NTM_REPLY_JSON='{"success":true,"delivered_to":1}'
+    : > "$NTM_REPLY_CALLS"
+    rc=0
+    output=$(ntm_send_prompt owned "$prompt") || rc=$?
+    assert_equals 0 "$rc" "All confirmed chunks succeed"
+    assert_equals 2 "$(wc -l < "$NTM_REPLY_CALLS" | tr -d ' ')" "Both chunks are delivered exactly once"
+    assert_equals true "$(printf '%s' "$output" | jq -r .success)" "Chunked success requires confirmed delivery of every chunk"
+}
+
+#==============================================================================
 # has_uncommitted_changes Tests
 #==============================================================================
 
@@ -1770,6 +1901,9 @@ run_test test_json_escape_empty
 run_test test_ntm_check_available_not_installed
 run_test test_ntm_check_available_with_mock
 run_test test_ntm_check_available_broken
+run_test test_sweep_ntm_requires_confirmed_robot_results
+run_test test_sweep_ntm_preserves_success_and_process_errors
+run_test test_sweep_ntm_chunked_delivery_stops_on_refusal
 
 # has_uncommitted_changes tests
 run_test test_has_uncommitted_changes_clean

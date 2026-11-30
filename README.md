@@ -2506,9 +2506,17 @@ Interrupts stop new phases and keep the instance lock until in-flight workers
 finish. Checkpoints are saved for ordinary failures as well as interruptions.
 After the commit executor confirms success, a per-checkout receipt records the
 resulting commit and tree. If release planning times out, `--resume` can start
-release planning again at that commit. Once the release plan is saved, resume
+release planning again at that commit. The new agent session receives the
+original and confirmed commit identities plus the saved commit plan, so it can
+understand the completed work without repeating the commit phases.
+Once the release plan is saved, resume
 uses that exact plan and its recorded release steps. A completed workflow can
 also restore a missing journal summary without another commit, hook, or push.
+
+Each NTM spawn, prompt delivery, and completion must return a valid successful
+robot response. Empty, malformed, failed, or contradictory responses stop the
+workflow before pane output can authorize a commit or release. The checkpoint
+and original work remain available for inspection and retry.
 
 Continuation requires the original checkout, branch, policy, and publication
 destination. Before resuming release work, ru checks that HEAD matches the

@@ -69,6 +69,78 @@ test_agent_sweep_dry_run_lists_repo() {
     log_test_pass "$test_name"
 }
 
+test_agent_sweep_rejects_unconfirmed_robot_operations() {
+    local test_name="agent-sweep: exit-zero robot failures cannot authorize a stale pane plan"
+    log_test_start "$test_name"
+    local scenario repo_dir remote_dir state_dir before_head before_refs ref receipt session rc run_id output
+    for scenario in spawn_protocol_false send_protocol_malformed wait_protocol_empty wait_protocol_false; do
+        e2e_setup
+        e2e_create_mock_ntm "$scenario"
+        e2e_init_ru
+        repo_dir=$(create_dirty_repo testrepo)
+        remote_dir="$E2E_TEMP_DIR/remotes/testrepo.git"
+        state_dir="$XDG_STATE_HOME/ru/agent-sweep"
+        before_head=$(git -C "$repo_dir" rev-parse HEAD)
+        before_refs=$(git -C "$remote_dir" for-each-ref --format='%(refname) %(objectname)')
+        ref=$(git -C "$repo_dir" symbolic-ref HEAD)
+        e2e_add_repo example/testrepo
+
+        # The pane deliberately retains a valid publishable plan even when
+        # the transport fails. A false success would mutate real Git refs.
+        export NTM_PROTOCOL_TMUX="$E2E_PROJECT_DIR/scripts/test_bin/tmux"
+        cat > "$E2E_MOCK_BIN/tmux" <<'MOCK'
+#!/usr/bin/env bash
+if [[ "${1:-}" == capture-pane ]]; then
+    printf '%s\n' \
+        'RU_UNDERSTANDING_JSON_BEGIN' \
+        '{"summary":"Controlled stale pane output","conventions":[],"risks":[],"notes":[]}' \
+        'RU_UNDERSTANDING_JSON_END' \
+        'RU_COMMIT_PLAN_JSON_BEGIN' \
+        '{"commits":[{"files":["modified.txt"],"message":"fix: publish controlled fixture work"}],"push":true,"excluded_files":[]}' \
+        'RU_COMMIT_PLAN_JSON_END'
+else
+    exec "$NTM_PROTOCOL_TMUX" "$@"
+fi
+MOCK
+        chmod +x "$E2E_MOCK_BIN/tmux"
+        export NTM_MOCK_ARGS_LOG="$E2E_TEMP_DIR/robot.calls"
+        rc=0
+        "$E2E_RU_SCRIPT" agent-sweep --json > "$E2E_TEMP_DIR/failed.json" 2> "$E2E_TEMP_DIR/failed.stderr" || rc=$?
+        assert_equals 1 "$rc" "$scenario fails despite transport exit zero"
+        assert_equals "$before_head" "$(git -C "$repo_dir" rev-parse HEAD)" "$scenario creates no commit"
+        assert_equals "$before_refs" "$(git -C "$remote_dir" for-each-ref --format='%(refname) %(objectname)')" \
+            "$scenario publishes no receiver refs"
+        assert_equals dirty "$(cat "$repo_dir/modified.txt")" "$scenario preserves the requested dirty bytes"
+        assert_equals '' "$(git -C "$repo_dir" diff --cached --name-only)" "$scenario leaves the index unchanged"
+        assert_equals 0 "$(jq -s '[.[] | select(.type == "summary" and .status == "success")] | length' "$state_dir/results.ndjson")" \
+            "$scenario records no successful repository outcome"
+        assert_equals interrupted "$(jq -r .status "$state_dir/state.json")" "$scenario retains a resumable checkpoint"
+        run_id=$(jq -r .run_id "$state_dir/state.json")
+        receipt=$(find "$state_dir/runs" -name workflow.json -type f)
+        assert_equals pending "$(jq -r .phase "$receipt")" "$scenario never authorizes commit execution"
+        session=$(cat "$NTM_MOCK_STATE_FILE")
+        assert_equals "$session" "$(cat "$NTM_MOCK_STATE_FILE.stopped")" "$scenario cleans up its owned session"
+        assert_true "! grep '^kill ' \"$NTM_MOCK_ARGS_LOG\" | grep -vF -- \"kill $session -f\"" \
+            "$scenario never targets another session for cleanup"
+
+        # Recovery changes only the endpoint's responses. The saved run and
+        # exact same plan must now commit and publish once, proving the
+        # failed cases were blocked by protocol evidence, not an invalid plan.
+        export NTM_MOCK_SCENARIO=ok
+        rc=0
+        output=$("$E2E_RU_SCRIPT" agent-sweep --resume --json 2> "$E2E_TEMP_DIR/retry.stderr") || rc=$?
+        assert_equals 0 "$rc" "$scenario resumes when robot operations are confirmed"
+        assert_equals "$run_id" "$(printf '%s' "$output" | jq -r .data.run_id)" "$scenario resumes the original run"
+        assert_equals 1 "$(git -C "$repo_dir" rev-list --count "$before_head..HEAD")" "$scenario creates exactly one intended commit"
+        assert_equals "$(git -C "$repo_dir" rev-parse HEAD)" "$(git -C "$remote_dir" rev-parse "$ref")" \
+            "$scenario publishes the confirmed commit after recovery"
+        assert_true "[[ ! -f \"$state_dir/state.json\" ]]" "$scenario retires its checkpoint only after success"
+        unset NTM_MOCK_ARGS_LOG NTM_PROTOCOL_TMUX
+        e2e_cleanup
+    done
+    log_test_pass "$test_name"
+}
+
 test_agent_sweep_failed_commit_receipt_is_never_replayed() {
     local test_name="agent-sweep: interrupted receipt writes fence clean and dirty commit retries"
     log_test_start "$test_name"
@@ -275,6 +347,8 @@ test_agent_sweep_with_release_publishes_versioned_tag() {
     "$E2E_RU_SCRIPT" agent-sweep --with-release --json >/dev/null 2>"$E2E_TEMP_DIR/timeout.stderr" || exit_code=$?
     assert_equals 1 "$exit_code" "release planning timeout leaves an unfinished run"
     assert_true "grep -q 'Phase 3 timed out' \"$E2E_TEMP_DIR/timeout.stderr\"" "timeout occurred during release planning"
+    assert_true "! grep -q '^RU_SWEEP_RESUME_CONTEXT_JSON_BEGIN$' \"$NTM_MOCK_LAST_PROMPT\"" \
+        "the original session does not need recovery context"
     committed=$(git -C "$repo_dir" rev-parse HEAD)
     assert_equals "$base" "$(git -C "$repo_dir" rev-parse HEAD^)" "exactly one work commit precedes timeout"
     assert_equals dirty "$(git -C "$repo_dir" show HEAD:modified.txt)" "commit contains the requested file"
@@ -295,9 +369,36 @@ test_agent_sweep_with_release_publishes_versioned_tag() {
     assert_equals 1 "$exit_code" "a changed receiver blocks continuation"
     assert_equals "$committed" "$(git -C "$repo_dir" rev-parse HEAD)" "refusal preserves the confirmed commit"
     git -C "$repo_dir" config --unset remote.origin.pushurl
+    export NTM_MOCK_ARGS_LOG="$E2E_TEMP_DIR/release-resume-ntm.log"
     exit_code=0
     out=$("$E2E_RU_SCRIPT" agent-sweep --resume --json 2>"$E2E_TEMP_DIR/release.stderr") || exit_code=$?
     assert_equals "0" "$exit_code" "agent-sweep --resume completes the release"
+    local resume_context receipt
+    resume_context=$(awk '/^RU_SWEEP_RESUME_CONTEXT_JSON_BEGIN$/ {copy=1; next}
+        /^RU_SWEEP_RESUME_CONTEXT_JSON_END$/ {copy=0} copy' "$NTM_MOCK_LAST_PROMPT")
+    receipt=$(find "$state_dir/runs" -name workflow.json -type f)
+    assert_equals "$base" "$(printf '%s' "$resume_context" | jq -r .pre_run_head)" \
+        "the fresh session receives the original pre-run HEAD"
+    assert_equals "$base" "$(printf '%s' "$resume_context" | jq -r .pre_commit_head)" \
+        "the fresh session receives the start of the committed work"
+    assert_equals "$committed" "$(printf '%s' "$resume_context" | jq -r .confirmed_head)" \
+        "the fresh session receives the confirmed commit HEAD"
+    assert_equals "$(git -C "$repo_dir" rev-parse "$committed^{tree}")" \
+        "$(printf '%s' "$resume_context" | jq -r .confirmed_tree)" "the context names the confirmed tree"
+    assert_equals example/testrepo "$(printf '%s' "$resume_context" | jq -r .repo)" \
+        "the context identifies the full repository specification"
+    assert_equals "$(git -C "$repo_dir" symbolic-ref HEAD)" "$(printf '%s' "$resume_context" | jq -r .head_ref)" \
+        "the context names the full branch ref"
+    assert_equals "$receipt" "$(printf '%s' "$resume_context" | jq -r .workflow_receipt)" \
+        "the fresh session can read the exact recorded commit plan"
+    assert_equals modified.txt "$(jq -r '.commit_plan | fromjson | .commits[0].files[0]' "$receipt")" \
+        "the referenced receipt retains the completed commit plan"
+    assert_true "grep -q 'read-only' \"$NTM_MOCK_LAST_PROMPT\" && grep -q 'AGENTS.md' \"$NTM_MOCK_LAST_PROMPT\"" \
+        "the fresh session receives project orientation with a read-only boundary"
+    assert_true "grep -q 'Do not rerun' \"$NTM_MOCK_LAST_PROMPT\"" \
+        "the continuation prompt prohibits repeating completed side effects"
+    assert_equals 1 "$(grep -c '^--robot-send=' "$NTM_MOCK_ARGS_LOG")" \
+        "recovery sends only the release planning prompt"
     assert_equals "$committed" "$(git -C "$repo_dir" rev-parse 'v1.1.0^')" "release directly follows the original work commit"
     assert_equals "1.1.0" "$(git -C "$repo_dir" show v1.1.0:VERSION 2>/dev/null)" "The tag's VERSION is the planned release"
     assert_equals "## v1.1.0" "$(git -C "$repo_dir" show v1.1.0:CHANGELOG.md 2>/dev/null | grep -m1 '^## ')" "The tag's changelog leads with the planned entry"
@@ -536,7 +637,7 @@ test_agent_sweep_resume_retries_only_failed_targets() {
     e2e_init_ru
 
     local done_repo retry_repo unexpected_repo
-    done_repo=$(create_dirty_repo done)
+    done_repo=$(create_dirty_repo 'done')
     retry_repo=$(create_dirty_repo retry)
     e2e_add_repo example/done
     e2e_add_repo example/retry
@@ -896,6 +997,7 @@ test_agent_sweep_retry_preserves_initial_anchor() {
 # Run tests
 setup_cleanup_trap
 run_test test_agent_sweep_dry_run_lists_repo
+run_test test_agent_sweep_rejects_unconfirmed_robot_operations
 run_test test_agent_sweep_failed_commit_receipt_is_never_replayed
 run_test test_agent_sweep_failed_hooks_are_never_replayed
 run_test test_agent_sweep_json_dry_run

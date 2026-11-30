@@ -57,6 +57,10 @@ handle_spawn() {
         echo '{"success":false,"error_code":"INTERNAL_ERROR","error":"controlled partial session creation failed"}'
         exit 3
     fi
+    if [[ "$scenario" == spawn_protocol_false ]]; then
+        echo '{"success":false,"error_code":"INTERNAL_ERROR","error":"controlled exit-zero spawn failure"}'
+        return 0
+    fi
     echo "{\"success\":true,\"session\":\"$session\",\"agents\":[{\"pane\":\"0.1\",\"type\":\"claude\",\"ready\":true}],\"panes\":[\"0.1\"]}"
 }
 
@@ -83,6 +87,10 @@ handle_send() {
     fi
     local msg
     msg=$(extract_msg_arg "$@")
+    if [[ "$scenario" == send_protocol_malformed && "$msg" == *RU_COMMIT_PLAN_JSON_BEGIN* ]]; then
+        printf '%s\n' '{invalid robot response'
+        return 0
+    fi
     if [[ -n "$msg" ]]; then
         printf '%s' "$msg" > "$prompt_file"
     fi
@@ -94,6 +102,15 @@ handle_wait() {
         delay_controlled_stage transition
     else
         delay_controlled_stage readiness
+    fi
+    if [[ -f "$prompt_file" ]] && grep -q 'RU_COMMIT_PLAN_JSON_BEGIN' "$prompt_file"; then
+        case "$scenario" in
+            wait_protocol_empty) return 0 ;;
+            wait_protocol_false)
+                echo '{"success":false,"error_code":"AGENT_ERROR","error":"controlled exit-zero completion failure"}'
+                return 0
+                ;;
+        esac
     fi
     if [[ "$scenario" == "timeout" ]] ||
        { [[ "$scenario" == release_planning_timeout && -f "$prompt_file" ]] &&
