@@ -28298,59 +28298,170 @@ update_plan_with_gates() {
 #
 # Notes:
 # - merge is intentionally not supported by policy (skipped with warning)
-# - idempotence: actions with status "ok" are not re-executed (JSONL audit log)
+# - persist an atomic "applying" intent before invoking a remote mutation
+# - successful payloads are not repeated, even in a later review plan
+# - interrupted/failed mutations retain an unknown outcome and are not replayed
 #------------------------------------------------------------------------------
 
 get_gh_actions_log_file() {
     echo "$(get_review_state_dir)/gh-actions.jsonl"
 }
 
-canonicalize_gh_action() {
-    local action_json="$1"
-    echo "$action_json" | jq -cS '.' 2>/dev/null
+# Identity covers the effective mutation arguments, not agent annotations.
+# Match command substitution and the defaults used by the native gh adapters.
+gh_action_identity_filter() {
+    printf '%s\n' '
+        def argument_text:
+            if type == "string" then gsub("\u0000"; "") | sub("\\n+$"; "")
+            elif type == "number" or type == "boolean" then tostring
+            else . end;
+        def action_identity:
+            .target |= argument_text |
+            if .op == "comment" then {op, target, body:(.body | argument_text)}
+            elif .op == "close" then
+                if (.target | type == "string" and startswith("pr#")) then
+                    {op, target, comment:
+                        (if ((.comment // "") | argument_text) != "" then .comment | argument_text
+                         else "Closing: " + ((.reason // "completed") | argument_text) end)}
+                else
+                    {op, target, reason:((.reason // "completed") | argument_text |
+                        if . == "not_planned" then "not planned" else . end)}
+                end
+            elif .op == "label" then
+                {op, target, labels:((.labels // []) | map(tostring | split(",")[] | argument_text) | unique)}
+            else {op, target} end;
+    '
 }
 
+canonicalize_gh_action() {
+    local action_json="$1"
+    local identity_filter
+    identity_filter=$(gh_action_identity_filter) || return 1
+    printf '%s' "$action_json" | jq -ceS -s "$identity_filter"'
+        if length == 1 and (.[0] | type == "object") then .[0] | action_identity
+        else error("Expected one action object") end
+    ' 2>/dev/null
+}
+
+# Returns 0 for confirmed success, 1 for an unattempted action, 2 for an
+# unresolved remote outcome, and 3 when the receipt ledger cannot be trusted.
+# An unresolved payload remains blocked across changes of plan/run identity.
 gh_action_already_executed() {
     local repo_id="$1"
     local action_canon="$2"
-    local log_file
-    log_file=$(get_gh_actions_log_file)
+    local log_file action_status identity_filter
+    log_file=$(get_gh_actions_log_file) || return 3
+    action_canon=$(canonicalize_gh_action "$action_canon") || return 3
+    identity_filter=$(gh_action_identity_filter) || return 3
 
-    [[ -f "$log_file" ]] || return 1
-    command -v jq &>/dev/null || return 1
+    [[ -e "$log_file" || -L "$log_file" ]] || return 1
+    if [[ ! -f "$log_file" || -L "$log_file" ]]; then
+        log_error "GitHub action ledger is not a regular file: $log_file"
+        return 3
+    fi
 
-    jq -e -s \
+    if ! action_status=$(jq -er -s \
         --arg repo "$repo_id" \
-        --arg action "$action_canon" \
-        'any(.[]; .repo == $repo and .action == $action and .status == "ok")' \
-        "$log_file" >/dev/null 2>&1
+        --argjson action "$action_canon" \
+        "$identity_filter"'if all(.[];
+            type == "object" and
+            (.repo | type == "string" and length > 0) and
+            (.action | type == "string" and (fromjson | type == "object")) and
+            (.ts | type == "string" and length > 0) and
+            (.status | IN("applying", "unknown", "ok", "failed", "skipped", "blocked")) and
+            (if .status == "applying" or .status == "unknown" then
+                .schema_version == 1 and
+                (.plan_digest | type == "string" and test("^[0-9a-f]{64}$")) and
+                (.run_id | type == "string") and (.candidate_head | type == "string")
+             else true end))
+         then [.[] | select(.repo == $repo and (.action | fromjson | action_identity) == $action) |
+               select(.status | IN("applying", "unknown", "ok", "failed"))] |
+              if length == 0 then "new" else .[-1].status end
+         else error("Invalid GitHub action receipt ledger") end' \
+        "$log_file" 2>/dev/null); then
+        log_error "Cannot validate GitHub action receipts: $log_file"
+        return 3
+    fi
+    case "$action_status" in
+        ok) return 0 ;;
+        new) return 1 ;;
+        applying|unknown|failed) return 2 ;;
+        *) return 3 ;;
+    esac
 }
 
+# Claiming an action and writing its intent happen under the same lock. Return
+# 10 for a previously completed payload and 11 for an unresolved attempt.
+# Completion receipts must match the exact intent, including the approved plan.
 record_gh_action_log() {
     local repo_id="$1"
     local action_canon="$2"
-    local status="$3"          # ok|failed|skipped|blocked
+    local status="$3"          # applying|unknown|ok|failed|skipped|blocked
     local message="${4:-}"
+    local plan_digest="${5:-}" candidate_head="${6:-}" run_id="${7:-${REVIEW_RUN_ID:-}}"
 
-    local state_dir
-    state_dir=$(get_review_state_dir)
-    ensure_dir "$state_dir"
+    action_canon=$(canonicalize_gh_action "$action_canon") || return 1
+    case "$status" in
+        applying|unknown) [[ "$plan_digest" =~ ^[0-9a-f]{64}$ ]] || return 1 ;;
+        ok|failed|skipped|blocked) ;;
+        *) return 1 ;;
+    esac
 
-    local log_file
-    log_file=$(get_gh_actions_log_file)
+    # A subshell confines the lock-release trap to this operation. Remote calls
+    # run after the lock is released; a competing caller sees the saved intent.
+    (
+        local state_dir log_file lock_dir owner_pid existing=0 entry tmp_file identity_filter
+        state_dir=$(get_review_state_dir) || exit 1
+        ensure_dir "$state_dir" || exit 1
+        log_file=$(get_gh_actions_log_file) || exit 1
+        lock_dir="${log_file}.lock.d"
+        if [[ -d "$lock_dir" ]] && IFS= read -r owner_pid < "$lock_dir/owner" &&
+           [[ "$owner_pid" =~ ^[1-9][0-9]*$ ]] && ! kill -0 "$owner_pid" 2>/dev/null; then
+            dir_lock_release "$lock_dir" || exit 1
+        fi
+        if ! dir_lock_acquire "$lock_dir" 5; then
+            log_error "Cannot lock GitHub action receipts: $log_file"
+            exit 1
+        fi
+        trap 'dir_lock_release "$lock_dir"' EXIT
 
-    local now
-    now=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+        gh_action_already_executed "$repo_id" "$action_canon" || existing=$?
+        [[ "$existing" -ne 3 ]] || exit 1
+        if [[ "$status" == applying ]]; then
+            case "$existing" in
+                0) exit 10 ;;
+                2) exit 11 ;;
+            esac
+        elif [[ -n "$plan_digest" && ( "$status" == ok || "$status" == unknown ) ]]; then
+            # Never turn an unrelated or changed intent into success evidence.
+            identity_filter=$(gh_action_identity_filter) || exit 1
+            jq -e -s --arg repo "$repo_id" --argjson action "$action_canon" \
+                --arg digest "$plan_digest" --arg head "$candidate_head" --arg run "$run_id" "$identity_filter"'
+                [.[] | select(.repo == $repo and (.action | fromjson | action_identity) == $action) |
+                 select(.status | IN("applying", "unknown", "ok", "failed"))] | .[-1] |
+                .status == "applying" and .plan_digest == $digest and
+                .candidate_head == $head and .run_id == $run
+            ' "$log_file" >/dev/null 2>&1 || exit 1
+        fi
 
-    # Append a single JSON object per line (JSONL)
-    jq -nc \
-        --arg ts "$now" \
-        --arg repo "$repo_id" \
-        --arg action "$action_canon" \
-        --arg status "$status" \
-        --arg message "$message" \
-        '{ts:$ts, repo:$repo, action:$action, status:$status, message:$message}' \
-        >> "$log_file"
+        entry=$(jq -nc --arg ts "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+            --arg repo "$repo_id" --arg action "$action_canon" --arg status "$status" \
+            --arg message "$message" --arg run "$run_id" --arg digest "$plan_digest" \
+            --arg head "$candidate_head" \
+            '{schema_version:1,ts:$ts,repo:$repo,action:$action,status:$status,message:$message,
+              run_id:$run,plan_digest:$digest,candidate_head:$head}') || exit 1
+        tmp_file=$(mktemp "${log_file}.XXXXXX") || exit 1
+        if [[ -f "$log_file" ]]; then
+            # Re-emit records separately, including an old final line that may
+            # lack a newline, without exposing a partially appended ledger.
+            jq -c '.' "$log_file" > "$tmp_file" || exit 1
+        fi
+        printf '%s\n' "$entry" >> "$tmp_file" || exit 1
+        [[ ! -L "$log_file" && ( ! -e "$log_file" || -f "$log_file" ) ]] || exit 1
+        mv -f -- "$tmp_file" "$log_file" || exit 1
+        [[ -f "$log_file" && ! -L "$log_file" ]] || exit 1
+        jq -e -s --argjson entry "$entry" '.[-1] == $entry' "$log_file" >/dev/null 2>&1
+    )
 }
 
 parse_gh_action_target() {
@@ -28358,7 +28469,7 @@ parse_gh_action_target() {
     local type_var="$2"
     local number_var="$3"
 
-    if [[ "$target" =~ ^(issue|pr)#[0-9]+$ ]]; then
+    if [[ "$target" =~ ^(issue|pr)#[1-9][0-9]*$ ]]; then
         _set_out_var "$type_var" "${target%%#*}" || return 1
         _set_out_var "$number_var" "${target##*#}" || return 1
         return 0
@@ -28485,8 +28596,14 @@ execute_gh_actions() {
         return 1
     fi
 
-    local actions_count
-    if ! actions_count=$(jq '.gh_actions // [] | length' "$plan_file" 2>/dev/null); then
+    local plan_snapshot actions_json actions_count plan_digest candidate_head="" action_run_id
+    if ! plan_snapshot=$(jq -ceS -s '
+        if length == 1 and (.[0] | type == "object") and
+           (.[0].gh_actions // [] | type == "array") then .[0]
+        else error("Expected one review plan with an action array") end
+    ' "$plan_file" 2>/dev/null) ||
+       ! actions_json=$(run_with_input "$plan_snapshot" jq -c '.gh_actions // []') ||
+       ! actions_count=$(run_with_input "$actions_json" jq 'length'); then
         log_warn "Failed to read gh_actions from plan: $plan_file"
         return 1
     fi
@@ -28496,13 +28613,46 @@ execute_gh_actions() {
         return 0
     fi
 
+    plan_digest=$(review_plan_digest <(printf '%s' "$plan_snapshot")) || return 1
+    action_run_id=$(run_with_input "$plan_snapshot" jq -r '.run_id // ""') || return 1
+    if [[ -n "$expected_digest" && "$plan_digest" != "$expected_digest" ]]; then
+        log_error "Review plan changed before GitHub action execution for $repo_id"
+        return 1
+    fi
+    if [[ -n "$wt_path" ]]; then
+        candidate_head=$(git -C "$wt_path" rev-parse --verify HEAD) || return 1
+    fi
     local any_failed=false
 
     while IFS= read -r action_json; do
         [[ -n "$action_json" ]] || continue
+        # Bash arguments cannot carry NUL, and command substitution removes
+        # trailing newlines. Reject malformed inputs before they can acquire a
+        # different identity from the mutation actually submitted by gh.
+        if ! run_with_input "$action_json" jq -e '
+            def argument: type == "string" and (contains("\u0000") | not);
+            def text: argument and test("\\S");
+            def single_line: text and (test("[\r\n]") | not);
+            type == "object" and (.op | argument) and
+            (.target | single_line and test("^(issue|pr)#[1-9][0-9]*$")) and
+            (if .op == "comment" then (.body | text)
+             elif .op == "close" then
+                 (.reason == null or (.reason | text)) and
+                 (.comment == null or (.comment | argument))
+             elif .op == "label" then
+                 (.labels | type == "array" and length > 0 and all(single_line))
+             else true end)
+        ' >/dev/null 2>&1; then
+            log_error "Invalid GitHub action arguments for $repo_id: use canonical targets, string text, and labels without NUL or newline bytes"
+            return 1
+        fi
+        if [[ "$(review_plan_digest "$plan_file")" != "$plan_digest" ]]; then
+            log_error "Review plan changed before the next GitHub action for $repo_id"
+            return 1
+        fi
         if [[ -n "$expected_digest" ]]; then
-            if [[ "$(review_plan_digest "$plan_file")" != "$expected_digest" ]] ||
-               ! validate_review_identity "$repo_id" "$wt_path" "$plan_file" ||
+            if ! validate_review_identity "$repo_id" "$wt_path" "$plan_file" ||
+               [[ "$(git -C "$wt_path" rev-parse HEAD)" != "$candidate_head" ]] ||
                ! ensure_review_approval "$repo_id" "$wt_path" "$plan_file"; then
                 log_error "Review plan or candidate changed before the next GitHub action for $repo_id"
                 return 1
@@ -28512,8 +28662,8 @@ execute_gh_actions() {
         local action_canon
         action_canon=$(canonicalize_gh_action "$action_json")
         if [[ -z "$action_canon" ]]; then
-            log_warn "Skipping invalid gh_action JSON"
-            continue
+            log_error "Invalid gh_action JSON"
+            return 1
         fi
 
         # Parse operation and target
@@ -28523,37 +28673,27 @@ execute_gh_actions() {
 
         local target_type number
         if ! parse_gh_action_target "$target" target_type number; then
-            record_gh_action_log "$repo_id" "$action_canon" "failed" "Invalid target: $target"
+            record_gh_action_log "$repo_id" "$action_canon" "blocked" "Invalid target: $target" || return 1
             log_error "Invalid gh_action target: $target"
             any_failed=true
             continue
         fi
 
-        # Idempotence: skip actions already recorded as successful
-        if gh_action_already_executed "$repo_id" "$action_canon"; then
-            record_gh_action_log "$repo_id" "$action_canon" "skipped" "Already executed"
-            log_verbose "Skipping already executed gh_action: $op $target"
-            continue
-        fi
-
+        # Validate everything that can be rejected locally before persisting an
+        # intent. Once a remote command starts, any nonzero exit is ambiguous.
+        local -a action_command=()
         case "$op" in
             comment)
                 local body
                 body=$(echo "$action_json" | jq -r '.body // ""')
                 if [[ -z "$body" ]]; then
-                    record_gh_action_log "$repo_id" "$action_canon" "failed" "Missing body for comment"
+                    record_gh_action_log "$repo_id" "$action_canon" "blocked" "Missing body for comment" || return 1
                     log_error "gh_action comment missing body: $target"
                     any_failed=true
                     continue
                 fi
 
-                log_step "Commenting on $repo_id $target"
-                if execute_gh_action_comment "$repo_id" "$target_type" "$number" "$body"; then
-                    record_gh_action_log "$repo_id" "$action_canon" "ok" ""
-                else
-                    record_gh_action_log "$repo_id" "$action_canon" "failed" "gh comment failed"
-                    any_failed=true
-                fi
+                action_command=(execute_gh_action_comment "$repo_id" "$target_type" "$number" "$body")
                 ;;
 
             close)
@@ -28563,19 +28703,18 @@ execute_gh_actions() {
                 if [[ -z "$comment" ]] && [[ "$target_type" == "pr" ]]; then
                     comment="Closing: $reason"
                 fi
-
-                log_step "Closing $repo_id $target"
-                if execute_gh_action_close "$repo_id" "$target_type" "$number" "$reason" "$comment"; then
-                    record_gh_action_log "$repo_id" "$action_canon" "ok" ""
-                else
-                    record_gh_action_log "$repo_id" "$action_canon" "failed" "gh close failed"
+                if [[ "$target_type" == issue && "$reason" != completed && "$reason" != not_planned && "$reason" != "not planned" ]]; then
+                    record_gh_action_log "$repo_id" "$action_canon" "blocked" "Unsupported close reason: $reason" || return 1
+                    log_error "Unsupported issue close reason for $repo_id: $reason"
                     any_failed=true
+                    continue
                 fi
+                action_command=(execute_gh_action_close "$repo_id" "$target_type" "$number" "$reason" "$comment")
                 ;;
 
             label)
                 if [[ "$target_type" != "issue" ]]; then
-                    record_gh_action_log "$repo_id" "$action_canon" "failed" "Labels supported only for issues"
+                    record_gh_action_log "$repo_id" "$action_canon" "blocked" "Labels supported only for issues" || return 1
                     log_error "gh_action label unsupported target: $target"
                     any_failed=true
                     continue
@@ -28584,38 +28723,73 @@ execute_gh_actions() {
                 local labels_csv
                 labels_csv=$(echo "$action_json" | jq -r '.labels // [] | map(tostring) | join(",")')
                 if [[ -z "$labels_csv" || "$labels_csv" == "null" ]]; then
-                    record_gh_action_log "$repo_id" "$action_canon" "failed" "Missing labels"
+                    record_gh_action_log "$repo_id" "$action_canon" "blocked" "Missing labels" || return 1
                     log_error "gh_action label missing labels: $target"
                     any_failed=true
                     continue
                 fi
 
-                log_step "Adding labels to $repo_id $target: $labels_csv"
-                if execute_gh_action_label "$repo_id" "$number" "$labels_csv"; then
-                    record_gh_action_log "$repo_id" "$action_canon" "ok" ""
-                else
-                    record_gh_action_log "$repo_id" "$action_canon" "failed" "gh label failed"
-                    any_failed=true
-                fi
+                action_command=(execute_gh_action_label "$repo_id" "$number" "$labels_csv")
                 ;;
 
             merge)
-                record_gh_action_log "$repo_id" "$action_canon" "blocked" "merge not supported by policy"
+                record_gh_action_log "$repo_id" "$action_canon" "blocked" "merge not supported by policy" || return 1
                 log_warn "Skipping gh_action merge for $repo_id $target (policy blocked)"
                 any_failed=true
+                continue
                 ;;
 
             *)
-                record_gh_action_log "$repo_id" "$action_canon" "failed" "Unknown op: $op"
+                record_gh_action_log "$repo_id" "$action_canon" "blocked" "Unknown op: $op" || return 1
                 log_warn "Unknown gh_action op: $op"
                 any_failed=true
+                continue
                 ;;
         esac
-    done < <(jq -c '.gh_actions[]?' "$plan_file" 2>/dev/null)
 
-    if [[ -n "$expected_digest" ]] &&
-       { [[ "$(review_plan_digest "$plan_file")" != "$expected_digest" ]] ||
-         ! validate_review_identity "$repo_id" "$wt_path" "$plan_file"; }; then
+        local claim_rc=0
+        record_gh_action_log "$repo_id" "$action_canon" applying "" \
+            "$plan_digest" "$candidate_head" "$action_run_id" || claim_rc=$?
+        case "$claim_rc" in
+            10)
+                record_gh_action_log "$repo_id" "$action_canon" skipped "Already executed" \
+                    "$plan_digest" "$candidate_head" "$action_run_id" || return 1
+                log_verbose "Skipping already executed gh_action: $op $target"
+                continue
+                ;;
+            11)
+                log_error "Unresolved prior GitHub action for $repo_id $op $target; inspect the remote outcome and retained receipts before retrying"
+                any_failed=true
+                continue
+                ;;
+            0) ;;
+            *)
+                log_error "Cannot save GitHub action intent for $repo_id $op $target; no mutation started"
+                return 1
+                ;;
+        esac
+
+        log_step "Applying $op to $repo_id $target"
+        if "${action_command[@]}"; then
+            if ! record_gh_action_log "$repo_id" "$action_canon" ok "" \
+                "$plan_digest" "$candidate_head" "$action_run_id"; then
+                log_error "GitHub action completed but its receipt could not be saved; retained intent blocks replay for $repo_id $op $target"
+                return 1
+            fi
+        else
+            any_failed=true
+            if ! record_gh_action_log "$repo_id" "$action_canon" unknown "Remote outcome is unconfirmed" \
+                "$plan_digest" "$candidate_head" "$action_run_id"; then
+                log_error "Cannot save uncertain GitHub outcome; retained intent blocks replay for $repo_id $op $target"
+                return 1
+            fi
+        fi
+    done < <(run_with_input "$actions_json" jq -c '.[]')
+
+    if [[ "$(review_plan_digest "$plan_file")" != "$plan_digest" ]] ||
+       { [[ -n "$expected_digest" ]] &&
+         { ! validate_review_identity "$repo_id" "$wt_path" "$plan_file" ||
+           [[ "$(git -C "$wt_path" rev-parse HEAD)" != "$candidate_head" ]]; }; }; then
         log_error "Review plan or candidate changed during GitHub actions for $repo_id"
         return 1
     fi

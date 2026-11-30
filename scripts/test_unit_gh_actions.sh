@@ -18,7 +18,9 @@ source_ru_function "_set_out_var"
 source_ru_function "ensure_dir"
 source_ru_function "get_review_state_dir"
 source_ru_function "get_gh_actions_log_file"
+source_ru_function "gh_action_identity_filter"
 source_ru_function "canonicalize_gh_action"
+source_ru_function "review_plan_digest"
 source_ru_function "gh_action_already_executed"
 source_ru_function "record_gh_action_log"
 source_ru_function "parse_gh_action_target"
@@ -47,6 +49,11 @@ if [[ -z "${GH_LOG:-}" ]]; then
   exit 2
 fi
 
+if [[ -n "${GH_INTENT_LOG:-}" ]]; then
+  jq -e -s '.[-1] | .status == "applying" and
+    (.plan_digest | test("^[0-9a-f]{64}$"))' "$GH_INTENT_LOG" >/dev/null || exit 91
+fi
+
 echo "$*" >> "$GH_LOG"
 
 case "${GH_FAIL_MODE:-}" in
@@ -62,6 +69,14 @@ if [[ "$*" == *"--body-file -"* ]]; then
   body=$(cat)
   printf 'BODY:%s\n' "$body" >> "$GH_LOG"
 fi
+if [[ -n "${GH_WAIT_RELEASE_FILE:-}" ]]; then
+  for ((attempt=0; attempt<200; attempt++)); do
+    [[ -f "$GH_WAIT_RELEASE_FILE" ]] && break
+    sleep 0.05
+  done
+  [[ -f "$GH_WAIT_RELEASE_FILE" ]] || exit 92
+fi
+[[ "${GH_FAIL_MODE:-}" != effect_then_timeout ]] || exit 124
 exit 0
 EOF
     chmod +x "$bin_dir/gh"
@@ -69,8 +84,280 @@ EOF
     case "$mode" in
         ok) export GH_FAIL_MODE="" ;;
         fail_close) export GH_FAIL_MODE="fail_close" ;;
+        effect_then_timeout) export GH_FAIL_MODE="effect_then_timeout" ;;
         *) export GH_FAIL_MODE="" ;;
     esac
+}
+
+_gh_mutation_count() {
+    awk '/^(issue|pr) / { count++ } END { print count+0 }' "$GH_LOG"
+}
+
+_write_receipt_mv_failure() {
+    local bin_dir="$1"
+    export GH_REAL_MV
+    GH_REAL_MV=$(type -P mv)
+    cat > "$bin_dir/mv" <<'EOF'
+#!/usr/bin/env bash
+set -uo pipefail
+source_path=""
+for arg; do
+  case "$arg" in -f|--) ;; *) source_path="$arg"; break ;; esac
+done
+if [[ -n "${GH_RECEIPT_FAIL_STATUS:-}" && -f "$source_path" ]] &&
+   jq -e -s --arg status "$GH_RECEIPT_FAIL_STATUS" '.[-1].status == $status' "$source_path" >/dev/null 2>&1; then
+  exit 73
+fi
+exec "$GH_REAL_MV" "$@"
+EOF
+    chmod +x "$bin_dir/mv"
+}
+
+test_action_intent_precedes_remote_and_binds_candidate() {
+    local env_root old_path="$PATH" digest candidate
+    env_root=$(create_test_env)
+    export RU_STATE_DIR="$env_root/state/ru" GH_LOG="$env_root/gh.log"
+    : > "$GH_LOG"
+    _write_mock_gh "$env_root/bin"
+    export PATH="$env_root/bin:$PATH"
+    export GH_INTENT_LOG="$RU_STATE_DIR/review/gh-actions.jsonl"
+    mkdir -p "$env_root/repo"
+    git -C "$env_root/repo" init -q -b main || return 1
+    git -C "$env_root/repo" -c user.name=Receipt -c user.email=receipt@example.invalid \
+        commit -q --allow-empty -m Initial || return 1
+    candidate=$(git -C "$env_root/repo" rev-parse HEAD)
+    printf '%s\n' '{"run_id":"receipt-run","gh_actions":[{"op":"comment","target":"issue#42","body":"Verified fix"}]}' > "$env_root/plan.json"
+    digest=$(review_plan_digest "$env_root/plan.json")
+
+    assert_exit_code 0 "Mutation sees a saved intent before the controlled remote call" \
+        execute_gh_actions owner/repo "$env_root/plan.json" "" "$env_root/repo"
+    assert_equals 1 "$(_gh_mutation_count)" "One comment was submitted"
+    assert_equals '["applying","ok"]' "$(jq -sc 'map(.status)' "$GH_INTENT_LOG")" "Confirmed outcome follows persisted intent"
+    assert_equals "$digest" "$(jq -sr '.[0].plan_digest' "$GH_INTENT_LOG")" "Intent binds the exact plan"
+    assert_equals "$candidate" "$(jq -sr '.[0].candidate_head' "$GH_INTENT_LOG")" "Intent binds the actual candidate HEAD"
+    assert_equals receipt-run "$(jq -sr '.[0].run_id' "$GH_INTENT_LOG")" "Intent retains the review run"
+    assert_exit_code 0 "Confirmed comment is skipped on replay" execute_gh_actions owner/repo "$env_root/plan.json" "" "$env_root/repo"
+    assert_equals 1 "$(_gh_mutation_count)" "Replay does not submit another comment"
+
+    printf '%s\n' '{"run_id":"receipt-run","gh_actions":[{"op":"comment","target":"issue#42","body":"A separate approved update"}]}' > "$env_root/next-plan.json"
+    assert_exit_code 0 "A distinct comment payload remains actionable" execute_gh_actions owner/repo "$env_root/next-plan.json" "" "$env_root/repo"
+    assert_equals 2 "$(_gh_mutation_count)" "The new payload reaches the controlled endpoint once"
+    export PATH="$old_path"
+    unset GH_INTENT_LOG
+}
+
+test_action_ledger_failure_prevents_remote_mutation() {
+    local env_root old_path="$PATH"
+    env_root=$(create_test_env)
+    export RU_STATE_DIR="$env_root/state/ru" GH_LOG="$env_root/gh.log"
+    : > "$GH_LOG"
+    _write_mock_gh "$env_root/bin"
+    export PATH="$env_root/bin:$PATH"
+    mkdir -p "$RU_STATE_DIR/review/gh-actions.jsonl"
+    create_valid_plan_with_actions "$env_root/plan.json"
+
+    assert_exit_code 1 "A ledger path that is a directory refuses before mutation" execute_gh_actions owner/repo "$env_root/plan.json"
+    assert_exit_code 1 "Repeating an unwritable ledger does not report success" execute_gh_actions owner/repo "$env_root/plan.json"
+    assert_equals 0 "$(_gh_mutation_count)" "Neither attempt invokes a remote mutation"
+    assert_dir_exists "$RU_STATE_DIR/review/gh-actions.jsonl" "The invalid receipt destination is retained"
+    export PATH="$old_path"
+}
+
+test_action_corrupt_receipts_refuse_replay() {
+    local env_root old_path="$PATH" case_id=0 receipt before
+    env_root=$(create_test_env)
+    export GH_LOG="$env_root/gh.log"
+    : > "$GH_LOG"
+    _write_mock_gh "$env_root/bin"
+    export PATH="$env_root/bin:$PATH"
+    create_valid_plan_with_actions "$env_root/plan.json"
+
+    for receipt in '{"repo":' '{"repo":"owner/repo","status":"ok"}' 'null'; do
+        case_id=$((case_id + 1))
+        export RU_STATE_DIR="$env_root/state-$case_id"
+        mkdir -p "$RU_STATE_DIR/review"
+        printf '%s\n' "$receipt" > "$RU_STATE_DIR/review/gh-actions.jsonl"
+        before=$(cat "$RU_STATE_DIR/review/gh-actions.jsonl")
+        assert_exit_code 1 "Malformed receipt case $case_id blocks the action batch" execute_gh_actions owner/repo "$env_root/plan.json"
+        assert_equals "$before" "$(cat "$RU_STATE_DIR/review/gh-actions.jsonl")" "Malformed evidence remains unchanged"
+    done
+    assert_equals 0 "$(_gh_mutation_count)" "Corrupt state never becomes permission to replay"
+    export PATH="$old_path"
+}
+
+test_action_remote_timeout_keeps_unknown_outcome() {
+    local env_root old_path="$PATH" before
+    env_root=$(create_test_env)
+    export RU_STATE_DIR="$env_root/state/ru" GH_LOG="$env_root/gh.log"
+    : > "$GH_LOG"
+    _write_mock_gh "$env_root/bin" effect_then_timeout
+    export PATH="$env_root/bin:$PATH"
+    export GH_INTENT_LOG="$RU_STATE_DIR/review/gh-actions.jsonl"
+    printf '%s\n' '{"run_id":"first-run","gh_actions":[{"op":"comment","target":"issue#42","body":"Already accepted remotely"}]}' > "$env_root/plan.json"
+
+    assert_exit_code 1 "A client timeout after a remote effect is unsuccessful" execute_gh_actions owner/repo "$env_root/plan.json"
+    assert_equals 1 "$(_gh_mutation_count)" "The first remote call occurred"
+    assert_equals '["applying","unknown"]' "$(jq -sc 'map(.status)' "$GH_INTENT_LOG")" "Timeout retains an explicitly unknown outcome"
+    before=$(cat "$GH_INTENT_LOG")
+    export GH_FAIL_MODE=""
+    assert_exit_code 1 "Unknown remote success must not be retried automatically" execute_gh_actions owner/repo "$env_root/plan.json"
+    jq '.run_id = "different-run" | .metadata = {notes:"new plan"} |
+        .gh_actions[0].notes = "new action annotation" |
+        .gh_actions[0].body += "\n"' "$env_root/plan.json" > "$env_root/changed-plan.json"
+    assert_exit_code 1 "A new plan or ignored action annotation cannot bypass the same effective payload" execute_gh_actions owner/repo "$env_root/changed-plan.json"
+    assert_equals 1 "$(_gh_mutation_count)" "The comment is never duplicated"
+    assert_equals "$before" "$(cat "$GH_INTENT_LOG")" "Blocked retries retain the original intent and outcome"
+    export PATH="$old_path"
+    unset GH_INTENT_LOG GH_FAIL_MODE
+}
+
+test_action_receipt_persistence_failure_boundaries() {
+    local env_root old_path="$PATH"
+    env_root=$(create_test_env)
+    export RU_STATE_DIR="$env_root/state/ru" GH_LOG="$env_root/gh.log"
+    : > "$GH_LOG"
+    _write_mock_gh "$env_root/bin"
+    _write_receipt_mv_failure "$env_root/bin"
+    export PATH="$env_root/bin:$PATH"
+    export GH_INTENT_LOG="$RU_STATE_DIR/review/gh-actions.jsonl"
+    printf '%s\n' '{"run_id":"persist-run","gh_actions":[{"op":"comment","target":"issue#42","body":"Durable intent required"}]}' > "$env_root/plan.json"
+
+    export GH_RECEIPT_FAIL_STATUS=applying
+    assert_exit_code 1 "Failed atomic intent publication stops before the remote call" execute_gh_actions owner/repo "$env_root/plan.json"
+    assert_equals 0 "$(_gh_mutation_count)" "No remote effect without a durable intent"
+    assert_file_not_exists "$GH_INTENT_LOG" "A failed first atomic replacement exposes no partial ledger"
+
+    export GH_RECEIPT_FAIL_STATUS=ok
+    assert_exit_code 1 "Remote success with failed receipt persistence reports failure" execute_gh_actions owner/repo "$env_root/plan.json"
+    assert_equals 1 "$(_gh_mutation_count)" "The action reached the remote once"
+    assert_equals '["applying"]' "$(jq -sc 'map(.status)' "$GH_INTENT_LOG")" "Original intent survives a failed completion replacement"
+    unset GH_RECEIPT_FAIL_STATUS
+    assert_exit_code 1 "Restoring storage cannot make an ambiguous effect safe to replay" execute_gh_actions owner/repo "$env_root/plan.json"
+    assert_equals 1 "$(_gh_mutation_count)" "No duplicate effect after storage recovers"
+    export PATH="$old_path"
+    unset GH_INTENT_LOG GH_REAL_MV
+}
+
+test_action_equivalent_arguments_keep_unknown_outcome() {
+    local env_root old_path="$PATH" idx
+    env_root=$(create_test_env)
+    export GH_LOG="$env_root/gh.log"
+    : > "$GH_LOG"
+    _write_mock_gh "$env_root/bin" effect_then_timeout
+    export PATH="$env_root/bin:$PATH"
+    local -a original=(
+        '{"op":"close","target":"issue#42","reason":"not_planned"}'
+        '{"op":"label","target":"issue#42","labels":["bug","urgent"]}'
+        '{"op":"close","target":"pr#15","reason":"Out of scope"}'
+    )
+    local -a equivalent=(
+        '{"op":"close","target":"issue#42","reason":"not planned","comment":"unused on issues"}'
+        '{"op":"label","target":"issue#42","labels":["urgent","bug","bug"],"notes":"reordered"}'
+        '{"op":"close","target":"pr#15","comment":"Closing: Out of scope","reason":"unused with comment"}'
+    )
+    for idx in 0 1 2; do
+        export RU_STATE_DIR="$env_root/state-$idx"
+        export GH_INTENT_LOG="$RU_STATE_DIR/review/gh-actions.jsonl"
+        printf '{"run_id":"original","gh_actions":[%s]}\n' "${original[$idx]}" > "$env_root/plan-$idx.json"
+        printf '{"run_id":"changed","gh_actions":[%s]}\n' "${equivalent[$idx]}" > "$env_root/equivalent-$idx.json"
+        assert_exit_code 1 "Operation $idx times out after a controlled effect" execute_gh_actions owner/repo "$env_root/plan-$idx.json"
+        assert_equals "$((idx + 1))" "$(_gh_mutation_count)" "Original operation reaches the endpoint once"
+        assert_exit_code 1 "Equivalent effective arguments cannot bypass operation $idx intent" execute_gh_actions owner/repo "$env_root/equivalent-$idx.json"
+        assert_equals "$((idx + 1))" "$(_gh_mutation_count)" "Equivalent payload produces no duplicate remote effect"
+    done
+    export PATH="$old_path"
+    unset GH_INTENT_LOG GH_FAIL_MODE
+}
+
+test_action_argument_aliases_rejected_before_claim() {
+    local env_root old_path="$PATH" action case_id=0
+    env_root=$(create_test_env)
+    export RU_STATE_DIR="$env_root/state/ru" GH_LOG="$env_root/gh.log"
+    : > "$GH_LOG"
+    _write_mock_gh "$env_root/bin"
+    export PATH="$env_root/bin:$PATH"
+    export GH_INTENT_LOG="$RU_STATE_DIR/review/gh-actions.jsonl"
+    local -a invalid_actions=(
+        '{"op":"label","target":"issue#42","labels":["fixed\n"]}'
+        '{"op":"close","target":"pr#15","reason":"Reviewed","comment":5}'
+        '{"op":"comment","target":"issue#42","body":"Fixed\u0000"}'
+        '{"op":"comment","target":"issue#042","body":"Fixed"}'
+        '{"op":"comment","target":"pr#0","body":"Fixed"}'
+        '{"op":"comment","target":"issue#42\n","body":"Fixed"}'
+        '{"op":"label","target":"issue#42","labels":[5]}'
+        '{"op":"close","target":"pr#15","reason":5}'
+    )
+    for action in "${invalid_actions[@]}"; do
+        case_id=$((case_id + 1))
+        printf '{"gh_actions":[%s]}\n' "$action" > "$env_root/invalid-$case_id.json"
+        assert_exit_code 1 "Argument alias case $case_id is refused before claim" execute_gh_actions owner/repo "$env_root/invalid-$case_id.json"
+    done
+    assert_equals 0 "$(_gh_mutation_count)" "Rejected argument aliases invoke no remote calls"
+    assert_file_not_exists "$GH_INTENT_LOG" "Local validation refusals do not leave ambiguous intents"
+    printf '%s\n' '{"gh_actions":[{"op":"comment","target":"issue#42","body":"First line\nSecond line\n"}]}' > "$env_root/valid.json"
+    assert_exit_code 0 "Supported multiline comment text remains actionable" execute_gh_actions owner/repo "$env_root/valid.json"
+    assert_equals 1 "$(_gh_mutation_count)" "The supported positive control reaches the endpoint once"
+    export PATH="$old_path"
+    unset GH_INTENT_LOG
+}
+
+test_action_legacy_alias_receipts_block_replay() {
+    local env_root old_path="$PATH" idx before
+    env_root=$(create_test_env)
+    export GH_LOG="$env_root/gh.log"
+    : > "$GH_LOG"
+    _write_mock_gh "$env_root/bin"
+    export PATH="$env_root/bin:$PATH"
+    local -a historical=(
+        '{"op":"label","target":"issue#42","labels":["fixed\n"]}'
+        '{"op":"close","target":"pr#15","reason":"Reviewed","comment":5}'
+        '{"op":"comment","target":"issue#42","body":"Fixed\u0000"}'
+    )
+    local -a current=(
+        '{"op":"label","target":"issue#42","labels":["fixed"]}'
+        '{"op":"close","target":"pr#15","reason":"Reviewed","comment":"5"}'
+        '{"op":"comment","target":"issue#42","body":"Fixed"}'
+    )
+    for idx in 0 1 2; do
+        export RU_STATE_DIR="$env_root/state-$idx"
+        mkdir -p "$RU_STATE_DIR/review"
+        jq -nc --arg action "${historical[$idx]}" \
+            '{repo:"owner/repo",action:$action,status:"failed",ts:"2026-11-30T12:00:00Z"}' > "$RU_STATE_DIR/review/gh-actions.jsonl"
+        before=$(cat "$RU_STATE_DIR/review/gh-actions.jsonl")
+        printf '{"gh_actions":[%s]}\n' "${current[$idx]}" > "$env_root/plan-$idx.json"
+        assert_exit_code 1 "Historical ambiguous alias $idx blocks the equivalent supported payload" execute_gh_actions owner/repo "$env_root/plan-$idx.json"
+        assert_equals "$before" "$(cat "$RU_STATE_DIR/review/gh-actions.jsonl")" "Historical evidence is retained unchanged"
+    done
+    assert_equals 0 "$(_gh_mutation_count)" "No historical ambiguous effect is replayed"
+    export PATH="$old_path"
+}
+
+test_action_concurrent_claims_mutate_only_once() {
+    local env_root old_path="$PATH" worker_pid attempt worker_rc=0
+    env_root=$(create_test_env)
+    export RU_STATE_DIR="$env_root/state/ru" GH_LOG="$env_root/gh.log"
+    : > "$GH_LOG"
+    _write_mock_gh "$env_root/bin"
+    export PATH="$env_root/bin:$PATH"
+    export GH_INTENT_LOG="$RU_STATE_DIR/review/gh-actions.jsonl" GH_WAIT_RELEASE_FILE="$env_root/release"
+    printf '%s\n' '{"run_id":"parallel-run","gh_actions":[{"op":"comment","target":"issue#42","body":"Only once"}]}' > "$env_root/plan.json"
+
+    execute_gh_actions owner/repo "$env_root/plan.json" > "$env_root/worker.log" 2>&1 &
+    worker_pid=$!
+    for ((attempt=0; attempt<100; attempt++)); do
+        [[ "$(_gh_mutation_count)" -eq 1 ]] && break
+        sleep 0.05
+    done
+    assert_equals 1 "$(_gh_mutation_count)" "First caller reached the endpoint after claiming the action"
+    assert_exit_code 1 "Concurrent caller sees pending intent and refuses another mutation" execute_gh_actions owner/repo "$env_root/plan.json"
+    : > "$GH_WAIT_RELEASE_FILE"
+    wait "$worker_pid" || worker_rc=$?
+    assert_equals 0 "$worker_rc" "Original caller records its successful completion"
+    assert_exit_code 0 "Completed concurrent attempt is safe to inspect again" execute_gh_actions owner/repo "$env_root/plan.json"
+    assert_equals 1 "$(_gh_mutation_count)" "Concurrency and replay together still submit one comment"
+    assert_equals 1 "$(jq -s '[.[] | select(.status == "applying")] | length' "$GH_INTENT_LOG")" "Exactly one durable claim was admitted"
+    export PATH="$old_path"
+    unset GH_INTENT_LOG GH_WAIT_RELEASE_FILE
 }
 
 test_execute_gh_actions_happy_path_and_idempotent() {
@@ -543,8 +830,8 @@ test_gh_action_already_executed_different_repo() {
     log_test_pass "$test_name"
 }
 
-test_gh_action_already_executed_ignores_failed() {
-    local test_name="gh_action_already_executed: ignores failed status"
+test_gh_action_already_executed_unconfirmed_failure() {
+    local test_name="gh_action_already_executed: reports an unconfirmed failure"
     log_test_start "$test_name"
 
     local env_root
@@ -554,11 +841,8 @@ test_gh_action_already_executed_ignores_failed() {
     local action='{"op":"comment"}'
     record_gh_action_log "owner/repo" "$action" "failed" "Error"
 
-    if gh_action_already_executed "owner/repo" "$action"; then
-        fail "Should not consider failed actions as duplicates"
-    else
-        pass "Correctly ignores failed actions"
-    fi
+    assert_exit_code 2 "A historical failed action has an unresolved remote outcome" \
+        gh_action_already_executed "owner/repo" "$action"
 
     log_test_pass "$test_name"
 }
@@ -609,6 +893,15 @@ run_test test_execute_gh_actions_happy_path_and_idempotent
 run_test test_execute_gh_actions_continues_on_failure
 run_test test_close_reason_native_arguments
 run_test test_execute_gh_actions_runs_commands
+run_test test_action_intent_precedes_remote_and_binds_candidate
+run_test test_action_ledger_failure_prevents_remote_mutation
+run_test test_action_corrupt_receipts_refuse_replay
+run_test test_action_remote_timeout_keeps_unknown_outcome
+run_test test_action_receipt_persistence_failure_boundaries
+run_test test_action_equivalent_arguments_keep_unknown_outcome
+run_test test_action_argument_aliases_rejected_before_claim
+run_test test_action_legacy_alias_receipts_block_replay
+run_test test_action_concurrent_claims_mutate_only_once
 run_test test_execute_gh_actions_handles_errors
 
 # parse_gh_action_target tests
@@ -630,7 +923,7 @@ run_test test_gh_action_already_executed_no_log
 run_test test_gh_action_already_executed_not_found
 run_test test_gh_action_already_executed_found
 run_test test_gh_action_already_executed_different_repo
-run_test test_gh_action_already_executed_ignores_failed
+run_test test_gh_action_already_executed_unconfirmed_failure
 
 # canonicalize_gh_action tests
 run_test test_canonicalize_gh_action_sorts_keys

@@ -29,6 +29,7 @@ source_ru_function "ensure_dir"
 source_ru_function "json_get_field"
 source_ru_function "json_escape"
 source_ru_function "validate_review_plan"
+source_ru_function "gh_action_identity_filter"
 source_ru_function "canonicalize_gh_action"
 source_ru_function "parse_gh_action_target"
 

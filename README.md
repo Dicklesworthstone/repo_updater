@@ -1809,20 +1809,21 @@ ru review --apply
 | `close` | `gh issue close` | Close an issue |
 | `label` | `gh issue edit --add-label` | Add labels to issue |
 
-**Idempotent execution:**
+**Recovery without duplicate actions:**
 
-Actions are logged and deduplicated to prevent repeated execution:
+Before contacting GitHub, ru atomically saves an `applying` receipt in
+`~/.local/state/ru/review/gh-actions.jsonl`. Each receipt identifies the repository,
+review run, exact plan digest, candidate HEAD, and effective action arguments.
+Concurrent applications cannot claim the same action twice. An invalid or
+unwritable receipt ledger stops execution before a remote action starts.
 
-```
-~/.local/state/ru/review/gh_actions.jsonl
-```
-
-```json
-{"timestamp":"2025-01-05T14:30:00Z","repo":"owner/repo","target":"issue/42","action":"close","status":"success"}
-{"timestamp":"2025-01-05T14:30:01Z","repo":"owner/repo","target":"issue/43","action":"comment","status":"success"}
-```
-
-If a session is restarted, already-executed actions are skipped automatically.
+A confirmed action receives an `ok` receipt and is skipped on later applications,
+including a new review plan containing the same action. If the command fails or
+the completion receipt cannot be saved, the outcome may already have occurred
+on GitHub. The retained `applying` or `unknown` receipt blocks automatic replay.
+Inspect the remote issue or PR and the retained receipts before resolving that
+uncertainty; changing a run ID, annotation, or equivalent argument spelling does
+not authorize another attempt.
 
 **Action parsing:**
 
