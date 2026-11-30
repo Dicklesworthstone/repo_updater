@@ -731,6 +731,66 @@ test_artifacts_plan_json_captured() {
 # Tests for resume workflow
 #------------------------------------------------------------------------------
 
+# Real refs, index, hooks and remote URLs exercise persisted recovery evidence.
+test_workflow_receipt_identity() (
+    # shellcheck disable=SC1090
+    source "$RU_SCRIPT"
+    RUN_ID=test-run
+    RUN_ARTIFACTS_DIR="$TEST_TMP/run"
+    mkdir -p "$RUN_ARTIFACTS_DIR" || return 1
+    local key head ref dir workflow_receipt workflow_state original
+    local AGENT_SWEEP_PUSH_STRATEGY=none AGENT_SWEEP_SECRET_SCAN=warn
+    load_repo_agent_config "$TEST_REPO" || return 1
+    key=$(agent_sweep_repo_key "$TEST_REPO") || return 1
+    dir=$(setup_repo_artifact_dir "$TEST_REPO") || return 1
+    head=$(git -C "$TEST_REPO" rev-parse HEAD) || return 1
+    ref=$(git -C "$TEST_REPO" symbolic-ref HEAD) || return 1
+    git -C "$TEST_REPO" update-ref "refs/agent-sweep/pre-run-$RUN_ID-$key" "$head" || return 1
+    git -C "$TEST_REPO" remote add origin "$TEST_TMP/receiver A" || return 1
+    workflow_receipt="$dir/workflow.json"
+    sweep_receipt_open "$workflow_receipt" demo/example "$TEST_REPO" "$key" || return 1
+    sweep_receipt_update '.phase = "commit_applying" | .commit_plan = $p' --arg p '{"commits":[]}' || return 1
+    sweep_receipt_open "$workflow_receipt" demo/example "$TEST_REPO" "$key" || return 1
+    jq -e '.phase == "commit_applying" and .commit_plan == "{\"commits\":[]}"' "$workflow_receipt" >/dev/null || return 1
+    sweep_receipt_require_clean "$TEST_REPO" "$head" || return 1
+
+    echo staged >> "$TEST_REPO/file.txt" || return 1
+    git -C "$TEST_REPO" add file.txt || return 1
+    if sweep_receipt_require_clean "$TEST_REPO" "$head"; then return 1; fi
+    git -C "$TEST_REPO" diff --cached --quiet && return 1
+    git -C "$TEST_REPO" checkout -q HEAD -- file.txt || return 1
+    git -C "$TEST_REPO" update-index --assume-unchanged file.txt || return 1
+    echo hidden >> "$TEST_REPO/file.txt" || return 1
+    if sweep_receipt_require_clean "$TEST_REPO" "$head"; then return 1; fi
+    git -C "$TEST_REPO" update-index --no-assume-unchanged file.txt || return 1
+    git -C "$TEST_REPO" checkout -q HEAD -- file.txt || return 1
+    git -C "$TEST_REPO" checkout -qb other-branch || return 1
+    if sweep_receipt_open "$workflow_receipt" demo/example "$TEST_REPO" "$key"; then return 1; fi
+    git -C "$TEST_REPO" checkout -q "${ref#refs/heads/}" || return 1
+
+    git -C "$TEST_REPO" remote set-url --push origin "$TEST_TMP/receiver B" || return 1
+    if sweep_receipt_open "$workflow_receipt" demo/example "$TEST_REPO" "$key"; then return 1; fi
+    git -C "$TEST_REPO" config --unset-all remote.origin.pushurl || return 1
+    AGENT_SWEEP_SECRET_SCAN=block
+    if sweep_receipt_open "$workflow_receipt" demo/example "$TEST_REPO" "$key"; then return 1; fi
+    AGENT_SWEEP_SECRET_SCAN=warn
+    local hook="$TEST_REPO/.git/hooks/pre-commit"
+    printf '#!/bin/sh\nexit 0\n' > "$hook" && chmod +x "$hook" || return 1
+    if sweep_receipt_open "$workflow_receipt" demo/example "$TEST_REPO" "$key"; then return 1; fi
+    chmod -x "$hook" || return 1
+    sweep_receipt_open "$workflow_receipt" demo/example "$TEST_REPO" "$key" || return 1
+
+    original=$(cat "$workflow_receipt") || return 1
+    (write_json_atomic() { return 1; }; sweep_receipt_update '.phase = "complete"') && return 1
+    [[ "$(cat "$workflow_receipt")" == "$original" ]] || return 1
+    printf '%s' "$original" | jq '.phase = "complete"' > "$workflow_receipt" || return 1
+    if sweep_receipt_open "$workflow_receipt" demo/example "$TEST_REPO" "$key"; then return 1; fi
+    if sweep_receipt_check_target demo/example different-key; then return 1; fi
+    mv "$workflow_receipt" "$dir/retained.json" || return 1
+    if sweep_receipt_open "$workflow_receipt" demo/example "$TEST_REPO" "$key"; then return 1; fi
+    return 0
+)
+
 test_resume_workflow_full_cycle() {
     setup_agent_sweep_results 2>/dev/null
     local original_run_id="$RUN_ID"
@@ -1051,6 +1111,7 @@ run_test "captures plan JSON" test_artifacts_plan_json_captured
 
 echo ""
 echo "Resume workflow:"
+run_test "workflow receipts bind Git identity, execution policy and publication" test_workflow_receipt_identity
 run_test "full resume cycle" test_resume_workflow_full_cycle
 run_test "filters pending repos after resume" test_resume_filters_pending_repos
 run_test "restart clears all state" test_restart_clears_state

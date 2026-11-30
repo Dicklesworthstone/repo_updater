@@ -6108,25 +6108,20 @@ release_checkout_identity() {
 release_check_sweep_checkout() {
     local repo_path="$1" head="$2" identity="$3"
     [[ -n "$identity" ]] || return 0
-    local current status git_dir marker
+    local current
     current=$(release_checkout_identity "$repo_path") || return 1
     if [[ "$current" != "$identity" || "$(git -C "$repo_path" rev-parse --verify HEAD)" != "$head" ]]; then
         log_error "Checkout, branch, HEAD or release receiver changed; preserving sweep evidence"
         return 1
     fi
     if [[ "${SWEEP_RESUMING:-false}" == true ]]; then
-        git_dir=$(agent_sweep_repo_git_dir "$repo_path") || return 1
-        for marker in MERGE_HEAD CHERRY_PICK_HEAD REVERT_HEAD BISECT_START rebase-merge rebase-apply sequencer index.lock; do
-            if [[ -e "$git_dir/$marker" ]]; then
-                log_error "Git operation in progress: $marker"
-                return 1
-            fi
-        done
-        status=$(GIT_OPTIONAL_LOCKS=0 git -C "$repo_path" status --porcelain=v1 --untracked-files=all --ignore-submodules=none) || return 1
-        [[ -z "$status" ]] && repo_preflight_check "$repo_path" || {
-            log_error "Resumed release requires a clean checkout and submodules"
-            return 1
-        }
+        if [[ -n "${workflow_state:-}" ]]; then
+            sweep_receipt_require_clean "$repo_path" "$head" || return 1
+        else
+            local ref
+            ref=$(git -C "$repo_path" symbolic-ref --quiet HEAD) || return 1
+            sweep_resume_checkout_ok "$repo_path" "$ref" "$head" || return 1
+        fi
     fi
     return 0
 }
@@ -7490,6 +7485,165 @@ agent_sweep_repo_key() {
     [[ "$key" =~ ^([a-f0-9]{40}|[a-f0-9]{64})$ ]] || return 1
     printf '%s\n' "$key"
 }
+
+# Bind the actual push target and GitHub repository selection without writing
+# credentials from rewritten URLs to the workflow journal. Local-only plans
+# can legitimately have no resolvable push target.
+sweep_publication_identity() {
+    local path="$1" target remotes remote urls push_urls
+    target=$(get_commit_publication_target "$path" 2>/dev/null) || target=null
+    remotes=$(git -C "$path" remote) || return 1
+    (
+        printf '%s\0' "$target" "${GH_REPO:-}" "${GH_HOST:-}"
+        while IFS= read -r remote; do
+            [[ -n "$remote" ]] || continue
+            urls=$(git -C "$path" remote get-url --all "$remote") || exit 1
+            push_urls=$(git -C "$path" remote get-url --push --all "$remote") || exit 1
+            printf '%s\0' "$remote" "$urls" "$push_urls"
+        done < <(printf '%s\n' "$remotes")
+    ) | git -C "$path" hash-object --stdin
+}
+
+# NUL framing distinguishes shell snippets, file names and prompts containing
+# whitespace/newlines. Inspect release policy files without executing them.
+sweep_policy_identity() {
+    local path="$1" hooks hook digest phase prompt config denylist
+    hooks=$(git -C "$path" rev-parse --git-path hooks) || return 1
+    [[ "$hooks" == /* ]] || hooks="$path/$hooks"
+    denylist=$(get_denylist_patterns) || return 1
+    {
+        printf '%s\0' "${AGENT_SWEEP_EXECUTION_MODE:-agent}" "${AGENT_SWEEP_WITH_RELEASE:-false}" \
+            "${AGENT_SWEEP_SECRET_SCAN:-warn}" "${AGENT_SWEEP_MAX_FILE_SIZE:-}" "${AGENT_SWEEP_MAX_COMMITS:-50}" \
+            "${AGENT_SWEEP_ALLOW_BINARY_PATTERNS:-}" "${AGENT_SWEEP_MAX_UNTRACKED:-1000}" \
+            "${AGENT_SWEEP_PUSH_STRATEGY:-push}" "${AGENT_SWEEP_ENABLED:-true}" "${AGENT_SWEEP_EXTRA_CONTEXT:-}" \
+            "${AGENT_SWEEP_PRE_HOOK:-}" "${AGENT_SWEEP_POST_HOOK:-}" "$denylist" "$hooks"
+        for config in "$path"/.ru-agent.{yml,yaml,json} "$path/.ru/agent-sweep.conf" \
+            "${RU_CONFIG_DIR:-$HOME/.config/ru}/agent-sweep.d/${path##*/}.conf"; do
+            [[ -f "$config" ]] || continue
+            digest=$(git -C "$path" hash-object --no-filters -- "$config") || exit 1
+            printf '%s\0' "$config" "$digest"
+        done
+        for hook in "$hooks"/*; do
+            [[ -f "$hook" && -x "$hook" && "$hook" != *.sample ]] || continue
+            digest=$(git -C "$path" hash-object --no-filters -- "$hook") || exit 1
+            printf '%s\0' "$hook" "$digest"
+        done
+        for phase in 1 2 3; do
+            prompt=$(get_effective_phase_prompt "$phase" "$path") || exit 1
+            printf '%s\0' "$prompt"
+        done
+        printf '%s\0' ${AGENT_SWEEP_SKIP_PHASES[@]+"${AGENT_SWEEP_SKIP_PHASES[@]}"}
+    } | git -C "$path" hash-object --stdin
+}
+
+sweep_workflow_binding() {
+    local path="$1" spec="$2" key="$3" root gitdir anchor ref policy destination
+    root=$(agent_sweep_repo_root "$path") || return 1
+    gitdir=$(agent_sweep_repo_git_dir "$root") || return 1
+    ref=$(git -C "$root" symbolic-ref --quiet HEAD) || return 1
+    anchor=$(git -C "$root" rev-parse --verify "refs/agent-sweep/pre-run-${RUN_ID}-$key^{commit}") || return 1
+    policy=$(sweep_policy_identity "$root") || return 1
+    destination=$(sweep_publication_identity "$root") || return 1
+    jq -cn --arg run "$RUN_ID" --arg spec "$spec" --arg key "$key" --arg root "$root" --arg gitdir "$gitdir" \
+        --arg ref "$ref" --arg anchor "$anchor" --arg policy "$policy" --arg destination "$destination" \
+        '{run:$run,spec:$spec,key:$key,root:$root,gitdir:$gitdir,ref:$ref,anchor:$anchor,policy:$policy,destination:$destination}'
+}
+
+# A symlink retarget can otherwise make a previous receipt invisible. Look
+# up the original checkout by the saved spec independently of its new path.
+sweep_receipt_spec_file() {
+    local id
+    [[ -d "$RUN_ARTIFACTS_DIR" ]] || return 1
+    id=$(printf '%s' "$1" | git -C "$RUN_ARTIFACTS_DIR" hash-object --stdin) || return 1
+    printf '%s/spec-%s.checkout\n' "$RUN_ARTIFACTS_DIR" "$id"
+}
+
+sweep_receipt_check_target() {
+    local marker saved
+    marker=$(sweep_receipt_spec_file "$1") || return 1
+    [[ ! -e "$marker" && ! -L "$marker" ]] && return 0
+    [[ -f "$marker" && ! -L "$marker" ]] && saved=$(cat "$marker") && [[ "$saved" == "$2" ]] || {
+        log_error "Saved sweep checkout differs from the current target for $1"
+        return 1
+    }
+}
+
+# The worker owns workflow_receipt and workflow_state. Losing either side
+# of the spec-to-receipt mapping stops the workflow before another mutation.
+sweep_receipt_open() {
+    local file="$1" spec="$2" path="$3" key="$4" marker binding digest payload saved
+    workflow_receipt="$file"
+    workflow_state=""
+    sweep_receipt_check_target "$spec" "$key" || return 1
+    marker=$(sweep_receipt_spec_file "$spec") || return 1
+    binding=$(sweep_workflow_binding "$path" "$spec" "$key") || return 1
+    if [[ -e "$marker" || -e "$file" || -L "$file" ]]; then
+        if [[ -f "$marker" && -f "$file" && ! -L "$file" ]] &&
+           saved=$(jq -ces --argjson b "$binding" 'select(length == 1) | .[0] | select(.schema == 1 and .binding == $b)' "$file") &&
+           payload=$(run_with_input "$saved" jq -cS 'del(.digest)') &&
+           digest=$(printf '%s' "$payload" | git -C "$RUN_ARTIFACTS_DIR" hash-object --stdin) &&
+           [[ "$digest" == "$(run_with_input "$saved" jq -r .digest)" ]]; then
+            workflow_state="$saved"
+            return 0
+        fi
+        log_error "Cannot verify saved workflow, checkout, policy or receivers for $spec"
+        return 1
+    fi
+    (set -C; printf '%s\n' "$key" > "$marker") || return 1
+    workflow_state=$(jq -cn --argjson b "$binding" '{schema:1,binding:$b,phase:"pending"}') || return 1
+    sweep_receipt_update '.'
+}
+
+sweep_receipt_update() {
+    local filter="$1" payload digest next old_digest previous
+    shift
+    [[ ! -L "$workflow_receipt" && ! -d "$workflow_receipt" ]] || return 1
+    old_digest=$(run_with_input "$workflow_state" jq -r '.digest // empty') || return 1
+    if [[ -n "$old_digest" ]]; then
+        previous=$(jq -ce . "$workflow_receipt") || return 1
+        [[ "$previous" == "$workflow_state" ]] || { log_error "Workflow receipt changed during execution"; return 1; }
+    elif [[ -e "$workflow_receipt" ]]; then
+        return 1
+    fi
+    payload=$(run_with_input "$workflow_state" jq -ceS "$@" "($filter) | del(.digest)") || return 1
+    digest=$(printf '%s' "$payload" | git -C "$RUN_ARTIFACTS_DIR" hash-object --stdin) || return 1
+    next=$(run_with_input "$payload" jq -c --arg d "$digest" '.digest = $d') || return 1
+    write_json_atomic "$workflow_receipt" "$next" || return 1
+    workflow_state="$next"
+}
+
+# Ignore-submodules and untracked-display preferences cannot mask work the
+# user owns. repo_preflight_check also inspects linked worktrees and modules.
+sweep_resume_checkout_ok() {
+    local path="$1" ref="$2" expected="$3" current actual changes
+    [[ -z "${GIT_INDEX_FILE:-}" && "$expected" =~ ^([0-9a-f]{40}|[0-9a-f]{64})$ && "$ref" == refs/heads/* ]] &&
+        current=$(git -C "$path" symbolic-ref --quiet HEAD) && [[ "$current" == "$ref" ]] &&
+        actual=$(git -C "$path" rev-parse --verify HEAD) && [[ "$actual" == "$expected" ]] &&
+        repo_preflight_check "$path" &&
+        # Git status trusts assume-unchanged and skip-worktree entries even
+        # when their bytes differ from HEAD. Never clear a user's index flags.
+        git -C "$path" ls-files -v | LC_ALL=C awk '/^[a-zS] / { hidden=1 } END { exit hidden+0 }' &&
+        changes=$(GIT_OPTIONAL_LOCKS=0 git -c core.fsmonitor=false -C "$path" status --porcelain=v1 --ignore-submodules=none --untracked-files=all) &&
+        [[ -z "$changes" ]] || {
+            log_error "Sweep continuation requires the recorded clean checkout at $expected on $ref: $path"
+            return 1
+        }
+}
+
+sweep_receipt_require_clean() {
+    local path="$1" expected="$2" saved_binding current key spec ref
+    saved_binding=$(run_with_input "$workflow_state" jq -ce '.binding') || return 1
+    key=$(agent_sweep_repo_key "$path") || return 1
+    spec=$(run_with_input "$saved_binding" jq -er .spec) || return 1
+    current=$(sweep_workflow_binding "$path" "$spec" "$key") || return 1
+    run_with_input "$saved_binding" jq -e --argjson c "$current" '. == $c' >/dev/null || {
+        log_error "Workflow checkout, policy or publication destinations changed for $spec"
+        return 1
+    }
+    ref=$(run_with_input "$saved_binding" jq -er .ref) || return 1
+    sweep_resume_checkout_ok "$path" "$ref" "$expected"
+}
+
 
 # Reject ambiguous work before agents or a fresh journal can be started.
 # -ef also detects filesystem aliases whose physical path strings differ.
@@ -28379,7 +28533,7 @@ agent_sweep_operation_in_progress() {
         PREFLIGHT_SKIP_REASON=merge_in_progress
     elif [[ -f "$git_dir/CHERRY_PICK_HEAD" ]]; then
         PREFLIGHT_SKIP_REASON=cherry_pick_in_progress
-    elif [[ -f "$git_dir/REVERT_HEAD" || -d "$git_dir/sequencer" || -f "$git_dir/BISECT_START" ]]; then
+    elif [[ -f "$git_dir/REVERT_HEAD" || -d "$git_dir/sequencer" || -f "$git_dir/BISECT_START" || -e "$git_dir/index.lock" ]]; then
         PREFLIGHT_SKIP_REASON=git_operation_in_progress
     else
         return 1
@@ -28515,7 +28669,7 @@ preflight_skip_reason_message() {
         rebase_in_progress)         echo "A rebase is in progress" ;;
         merge_in_progress)          echo "A merge is in progress" ;;
         cherry_pick_in_progress)    echo "A cherry-pick is in progress" ;;
-        git_operation_in_progress)  echo "A revert, bisect, or sequenced Git operation is in progress" ;;
+        git_operation_in_progress)  echo "A Git operation or index update is in progress" ;;
         detached_HEAD)              echo "HEAD is detached (not on a branch)" ;;
         no_upstream_branch)         echo "No upstream tracking branch configured" ;;
         diverged_from_upstream)     echo "Branch has diverged from upstream" ;;
