@@ -2756,8 +2756,7 @@ run_ai_session_workflow() {
         ntm "${spawn_args[@]}" --pane-env GIT_ALLOW_PROTOCOL= > "$artifact_dir/spawn.stdout" 2> "$artifact_dir/spawn.stderr" || spawn_exit=$?
     transport_exit=$spawn_exit
     if [[ "$spawn_exit" -eq 0 ]]; then
-        local prompt wait_exit=0 ready_exit=0
-        prompt=$(cat "$artifact_dir/prompt.txt") || return 2
+        local wait_exit=0 ready_exit=0
         printf 'readiness\n' > "$artifact_dir/phase"
         ntm --robot-wait="$session_name" --condition=idle --wait-timeout="${timeout_seconds}s" --exit-on-error \
             > "$artifact_dir/ready.stdout" 2> "$artifact_dir/ready.stderr" || ready_exit=$?
@@ -2767,7 +2766,8 @@ run_ai_session_workflow() {
         elif [[ "$ready_exit" -eq 0 ]] && jq -es 'length == 1 and .[0].success == true' "$artifact_dir/ready.stdout" >/dev/null; then
             printf 'send\n' > "$artifact_dir/phase"
             local send_exit=0
-            ntm --robot-send="$session_name" --type="$agent_type" --msg="$prompt" > "$artifact_dir/send.stdout" 2> "$artifact_dir/send.stderr" || send_exit=$?
+            ntm --robot-send="$session_name" --type="$agent_type" --msg-file=- < "$artifact_dir/prompt.txt" \
+                > "$artifact_dir/send.stdout" 2> "$artifact_dir/send.stderr" || send_exit=$?
             if [[ "$send_exit" -eq 0 ]] && jq -es 'length == 1 and .[0].success == true' "$artifact_dir/send.stdout" >/dev/null; then
                 printf 'transition\n' > "$artifact_dir/phase"
                 ntm --robot-wait="$session_name" --condition=idle --wait-timeout="${timeout_seconds}s" --exit-on-error --transition \
@@ -18731,10 +18731,12 @@ ntm_spawn_session() {
     fi
 }
 
-# Send a prompt to a Claude Code session, handling large prompts via chunking.
+# Send one complete prompt to a Claude Code session.
 # Usage: ntm_send_prompt session prompt
 # Returns: JSON response on stdout
-# Prompts >4KB are automatically chunked to avoid tmux SendKeys limits.
+# NTM reads the entire stdin message before dispatching it. A concurrent writer
+# avoids both argv limits and synchronous small-pipe writes without adding a
+# newline or submitting incomplete instruction fragments as separate turns.
 ntm_send_prompt() {
     local session="${1:-}"
     local prompt="${2:-}"
@@ -18743,16 +18745,9 @@ ntm_send_prompt() {
     [[ -z "$session" ]] && { echo '{"success":false,"error":"session name required"}'; return 1; }
     [[ -z "$prompt" ]] && { echo '{"success":false,"error":"prompt required"}'; return 1; }
 
-    # Check prompt size - tmux has ~4KB practical limit per SendKeys call
-    if [[ ${#prompt} -gt 4000 ]]; then
-        log_warn "Prompt is ${#prompt} chars (>4KB), sending in chunks"
-        ntm_send_prompt_chunked "$session" "$prompt"
-        return $?
-    fi
-
     if output=$(ntm --robot-send="$session" \
-        --msg="$prompt" \
-        --type=claude); then
+        --msg-file=- \
+        --type=claude < <(printf '%s' "$prompt")); then
         if ntm_robot_response_ok "$output" send "$session"; then
             printf '%s\n' "$output"
             return 0
@@ -18773,30 +18768,6 @@ ntm_send_prompt() {
         fi
         return $exit_code
     fi
-}
-
-# Send a large prompt in chunks to avoid tmux SendKeys limits.
-# Internal helper for ntm_send_prompt.
-ntm_send_prompt_chunked() {
-    local session="${1:-}"
-    local prompt="${2:-}"
-    local chunk_size=3500  # Leave buffer below 4KB limit
-    local offset=0
-    local length=${#prompt}
-
-    while [[ $offset -lt $length ]]; do
-        local chunk="${prompt:$offset:$chunk_size}"
-        if ! ntm_send_prompt "$session" "$chunk" >/dev/null; then
-            echo "{\"success\":false,\"error\":\"chunk send failed at offset $offset\"}"
-            return 1
-        fi
-        ((offset += chunk_size))
-        # Small delay between chunks to let terminal process
-        sleep 0.1
-    done
-
-    echo '{"success":true,"chunked":true}'
-    return 0
 }
 
 # Wait for Claude Code agent to complete work and return to idle state.
@@ -19028,54 +18999,73 @@ ntm_driver_start_session() {
     local session_name="$2"
     local prompt="$3"
 
+    [[ -d "$wt_path" && -n "$session_name" && -n "$prompt" ]] || {
+        log_error "An existing worktree, session name and prompt are required"
+        return 1
+    }
+
     # Validate ntm is available
     if ! ntm_is_available; then
         log_error "ntm is not available or not responding"
         return 1
     fi
 
+    # An existing or uninspectable session is never ours to replace or stop.
+    local ownership_exit=0
+    tmux has-session -t "=$session_name" >/dev/null 2>&1 || ownership_exit=$?
+    if [[ "$ownership_exit" -ne 1 ]]; then
+        log_error "NTM session already exists or its ownership cannot be checked: $session_name"
+        return 1
+    fi
+
     # Create .ru directory for session artifacts
     local ru_dir="$wt_path/.ru"
-    ensure_dir "$ru_dir"
+    ensure_dir "$ru_dir" || return 1
 
     local state_file="$ru_dir/session.state"
     local log_file="$ru_dir/session.log"
 
     # Initialize state file
-    printf '{
-  "session_id": "%s",
-  "state": "starting",
-  "driver": "ntm",
-  "started_at": "%s"
-}
-' "$session_name" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" > "$state_file"
+    jq -n --arg session "$session_name" --arg started "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+        '{session_id:$session,state:"starting",driver:"ntm",started_at:$started}' > "$state_file" || return 1
 
-    # Use ntm robot-spawn to create session
-    local spawn_result
-    if ! spawn_result=$(ntm --robot-spawn "$session_name" --dir "$wt_path" --prompt "$prompt" 2>&1); then
+    # Confirm readiness before delivering the initial prompt exactly once.
+    local spawn_result operation_exit
+    if spawn_result=$(ntm_spawn_session "$session_name" "$wt_path"); then
+        operation_exit=0
+    else
+        operation_exit=$?
         log_error "ntm spawn failed: $spawn_result"
+        return "$operation_exit"
+    fi
+
+    # The native spawn envelope lists the user pane as well as the agent.
+    local pane_id
+    if ! pane_id=$(run_with_input "$spawn_result" jq -er \
+        '[.agents[] | select(.type != "user") | .pane | select(type == "string" and length > 0)][0]'); then
+        log_error "NTM did not identify the requested agent pane"
+        ntm_kill_session "$session_name"
         return 1
     fi
 
-    # Parse spawn result for pane info
-    local pane_id
-    pane_id=$(echo "$spawn_result" | jq -r '.panes[0] // empty' 2>/dev/null)
-
-    if [[ -z "$pane_id" ]]; then
-        pane_id=$(tmux list-panes -t "$session_name" -F "#{pane_id}" 2>/dev/null | head -1)
+    local send_result
+    if send_result=$(ntm_send_prompt "$session_name" "$prompt"); then
+        operation_exit=0
+    else
+        operation_exit=$?
+        log_error "NTM initial prompt was not confirmed: $send_result"
+        ntm_kill_session "$session_name"
+        return "$operation_exit"
     fi
 
     # Update state to running
-    printf '{
-  "session_id": "%s",
-  "pane_id": "%s",
-  "state": "generating",
-  "driver": "ntm",
-  "worktree": "%s",
-  "log_file": "%s",
-  "started_at": "%s"
-}
-' "$session_name" "${pane_id:-unknown}" "$wt_path" "$log_file" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" > "$state_file"
+    if ! jq -n --arg session "$session_name" --arg pane "$pane_id" --arg worktree "$wt_path" \
+        --arg log "$log_file" --arg started "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+        '{session_id:$session,pane_id:$pane,state:"generating",driver:"ntm",worktree:$worktree,log_file:$log,started_at:$started}' \
+        > "$state_file"; then
+        ntm_kill_session "$session_name"
+        return 1
+    fi
 
     cat "$state_file"
     return 0
@@ -19086,40 +19076,15 @@ ntm_driver_send_to_session() {
     local session_id="$1"
     local message="$2"
 
-    # Get pane ID from ntm status
-    local pane_id
-    pane_id=$(ntm --robot-status 2>/dev/null | jq -r ".sessions[\"$session_id\"].panes[0] // empty" 2>/dev/null)
-
-    if [[ -z "$pane_id" ]]; then
-        pane_id=$(tmux list-panes -t "$session_id" -F "#{pane_id}" 2>/dev/null | head -1)
-    fi
-
-    if [[ -z "$pane_id" ]]; then
-        log_error "Cannot find pane for session: $session_id"
-        return 1
-    fi
-
-    # Use ntm robot-send for delivery confirmation
-    local send_result
-    if send_result=$(ntm --robot-send --pane="$pane_id" --msg="$message" 2>&1); then
-        local delivered
-        delivered=$(echo "$send_result" | jq -r '.delivered // false' 2>/dev/null)
-        if [[ "$delivered" == "true" ]]; then
-            return 0
-        fi
-    fi
-
-    # Fallback: direct tmux send
-    log_verbose "Falling back to direct tmux send for $session_id"
-    tmux send-keys -t "$session_id" "$message" Enter
-    return $?
+    # A rejected or ambiguous send cannot authorize a second submission.
+    ntm_send_prompt "$session_id" "$message" >/dev/null
 }
 
 # Map ntm activity state to unified state
 ntm_map_state() {
     local ntm_state="$1"
     case "${ntm_state^^}" in
-        GENERATING) echo "generating" ;;
+        GENERATING|WAITING_ON_JOB) echo "generating" ;;
         WAITING)    echo "waiting" ;;
         THINKING)   echo "thinking" ;;
         STALLED)    echo "stalled" ;;
@@ -19132,53 +19097,37 @@ ntm_map_state() {
 # ntm driver: Get current session state with enhanced activity detection
 ntm_driver_get_session_state() {
     local session_id="$1"
-
-    if ! tmux has-session -t "$session_id" 2>/dev/null; then
-        printf '{
-  "session_id": "%s",
-  "state": "dead",
-  "driver": "ntm",
-  "reason": "session not found"
-}
-' "$session_id"
+    local presence_exit=0
+    tmux has-session -t "=$session_id" 2>/dev/null || presence_exit=$?
+    if [[ "$presence_exit" -ne 0 ]]; then
+        local state=unknown reason='session presence could not be checked'
+        if [[ "$presence_exit" -eq 1 ]]; then state=dead; reason='session not found'; fi
+        jq -n --arg session "$session_id" --arg state "$state" --arg reason "$reason" \
+            '{session_id:$session,state:$state,driver:"ntm",reason:$reason}'
         return 0
     fi
 
-    local pane_id
-    pane_id=$(ntm --robot-status 2>/dev/null | jq -r ".sessions[\"$session_id\"].panes[0] // empty" 2>/dev/null)
-    if [[ -z "$pane_id" ]]; then
-        pane_id=$(tmux list-panes -t "$session_id" -F "#{pane_id}" 2>/dev/null | head -1)
-    fi
-
-    local activity_json
-    if activity_json=$(ntm --robot-activity="$pane_id" 2>/dev/null); then
-        local ntm_state velocity confidence unified_state
-        ntm_state=$(echo "$activity_json" | jq -r '.state // "UNKNOWN"')
-        velocity=$(echo "$activity_json" | jq -r '.velocity // 0')
-        confidence=$(echo "$activity_json" | jq -r '.confidence // 0')
+    # Activity is session-scoped. This driver creates exactly one Claude pane;
+    # never adopt a user pane or another agent's idle state as its completion.
+    local activity_json observation ntm_state unified_state
+    if activity_json=$(ntm --robot-activity="$session_id" 2>/dev/null) &&
+       observation=$(run_with_input "$activity_json" jq -ces --arg session "$session_id" '
+            select(length == 1) | .[0] |
+            select(type == "object" and .success == true and .session == $session and
+                   (.error // "") == "" and (.error_code // "") == "" and (.agents | type == "array")) |
+            [.agents[] | select(.agent_type == "claude")] | select(length == 1) | .[0] |
+            select((.pane | type == "string" and length > 0) and (.state | type == "string") and
+                   (.velocity | type == "number" and . >= 0) and
+                   (.confidence | type == "number" and . >= 0 and . <= 1) and
+                   (.capture_provenance // "live") == "live")' 2>/dev/null); then
+        ntm_state=$(run_with_input "$observation" jq -r .state) || return 1
         unified_state=$(ntm_map_state "$ntm_state")
-
-        printf '{
-  "session_id": "%s",
-  "pane_id": "%s",
-  "state": "%s",
-  "driver": "ntm",
-  "ntm_state": "%s",
-  "velocity": %s,
-  "confidence": %s
-}
-' "$session_id" "$pane_id" "$unified_state" "$ntm_state" "$velocity" "$confidence"
+        run_with_input "$observation" jq --arg session "$session_id" --arg state "$unified_state" \
+            '{session_id:$session,pane_id:.pane,state:$state,driver:"ntm",ntm_state:.state,velocity:.velocity,confidence:.confidence}'
     else
-        printf '{
-  "session_id": "%s",
-  "pane_id": "%s",
-  "state": "unknown",
-  "driver": "ntm",
-  "reason": "ntm activity query failed"
-}
-' "$session_id" "$pane_id"
+        jq -n --arg session "$session_id" \
+            '{session_id:$session,state:"unknown",driver:"ntm",reason:"NTM did not confirm the review agent activity"}'
     fi
-    return 0
 }
 
 # ntm driver: Stop a session
@@ -19189,12 +19138,7 @@ ntm_driver_stop_session() {
 
 # ntm driver: Interrupt/pause a session
 ntm_driver_interrupt_session() {
-    local session_id="$1"
-    if tmux has-session -t "$session_id" 2>/dev/null; then
-        tmux send-keys -t "$session_id" C-c
-        return $?
-    fi
-    return 1
+    ntm_interrupt_session "$1"
 }
 
 # ntm driver: Stream events from session (polling-based)
@@ -19202,31 +19146,24 @@ ntm_driver_interrupt_session() {
 ntm_driver_stream_events() {
     local session_id="$1" callback="$2"
     local poll_interval="${3:-2}"
-    local last_state="" pane_id
-
-    pane_id=$(ntm --robot-status 2>/dev/null | jq -r ".sessions[\"$session_id\"].panes[0] // empty" 2>/dev/null)
+    local last_state=""
 
     while true; do
-        if ! tmux has-session -t "$session_id" 2>/dev/null; then
+        local state_json current_state event_json
+        state_json=$(ntm_driver_get_session_state "$session_id") || return 1
+        current_state=$(run_with_input "$state_json" jq -er .state) || return 1
+        if [[ "$current_state" == dead ]]; then
             $callback "session_end" '{"reason": "session terminated"}'
             break
         fi
 
-        local activity_json
-        if activity_json=$(ntm --robot-activity="$pane_id" 2>/dev/null); then
-            local current_state
-            current_state=$(echo "$activity_json" | jq -r '.state // "UNKNOWN"')
-
-            if [[ "$current_state" != "$last_state" ]]; then
-                local unified_state
-                unified_state=$(ntm_map_state "$current_state")
-                $callback "state_change" "{\"state\": \"$unified_state\", \"ntm_state\": \"$current_state\"}"
-
-                if [[ "$current_state" == "WAITING" ]]; then
-                    $callback "waiting" "$activity_json"
-                fi
-                last_state="$current_state"
+        if [[ "$current_state" != "$last_state" ]]; then
+            event_json=$(run_with_input "$state_json" jq -c '{state,ntm_state}') || return 1
+            $callback "state_change" "$event_json"
+            if [[ "$current_state" == waiting ]]; then
+                $callback "waiting" "$state_json"
             fi
+            last_state="$current_state"
         fi
 
         local health_json
@@ -19248,13 +19185,18 @@ ntm_driver_list_sessions() {
     if ! status_json=$(ntm --robot-status 2>/dev/null); then
         return 1
     fi
-    echo "$status_json" | jq -r '.sessions | keys[]' 2>/dev/null
+    run_with_input "$status_json" jq -rs '
+        if length != 1 then error("invalid NTM response") else .[0] end |
+        if type == "object" and .success == true and (.sessions | type == "array") and
+           (.error // "") == "" and (.error_code // "") == "" and
+           all(.sessions[]; type == "object" and (.name | type == "string" and length > 0))
+        then .sessions[].name else error("invalid NTM session list") end' 2>/dev/null
 }
 
 # ntm driver: Check if session is alive
 ntm_driver_session_alive() {
     local session_id="$1"
-    tmux has-session -t "$session_id" 2>/dev/null
+    tmux has-session -t "=$session_id" 2>/dev/null
     return $?
 }
 

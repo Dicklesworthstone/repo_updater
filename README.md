@@ -1568,7 +1568,7 @@ ru review -j 4 --plan
 | Function | Purpose |
 |----------|---------|
 | `ntm --robot-spawn` | Create a Claude Code session in a new tmux pane |
-| `ntm --robot-send` | Send prompts with chunking for long messages |
+| `ntm --robot-send` | Submit one complete prompt through `--msg-file=-` and confirm delivery |
 | `ntm --robot-wait` | Block until session completes with timeout |
 | `ntm --robot-activity` | Query real-time session state (idle/typing/thinking) |
 | `ntm --robot-status` | Get status of all managed sessions |
@@ -1589,7 +1589,7 @@ ru review -j 4 --plan
         │
         ▼
 ┌───────────────┐
-│ ntm_send_     │◀─────── Delivers prompt (auto-chunks if >4KB)
+│ ntm_send_     │◀─────── Delivers the complete prompt through stdin
 │ prompt()      │         Handles message delivery confirmation
 └───────┬───────┘
         │
@@ -1612,19 +1612,26 @@ ntm reports granular activity states that ru maps to unified states:
 
 | ntm State | ru Unified State | Meaning |
 |-----------|-----------------|---------|
-| `IDLE` | `idle` | Session waiting for input |
-| `TYPING` | `active` | User/agent is typing |
-| `THINKING` | `active` | AI processing |
-| `TOOL_USE` | `active` | Executing tool calls |
-| `COMPLETE` | `done` | Session finished |
+| `GENERATING` | `generating` | Agent is producing output |
+| `WAITING_ON_JOB` | `generating` | Agent is waiting for an active job |
+| `WAITING` | `waiting` | Agent is ready for input |
+| `THINKING` | `thinking` | AI processing |
+| `STALLED` | `stalled` | Agent activity has stalled |
+| `IDLE` | `idle` | Session is idle |
 | `ERROR` | `error` | Something went wrong |
+
+Review activity queries identify the session and select its single Claude agent.
+Malformed, failed, cached, or ambiguous observations report `unknown`; they cannot
+make another pane's idle state look like review completion. Long initial prompts
+and replies are sent once, with their exact bytes preserved. A refused or
+unconfirmed send does not trigger a second submission through tmux.
+NTM's native message limit still applies: prompts larger than 10 MiB are refused.
 
 **Fallback Behavior:**
 
 When ntm is not available, ru falls back to the `local` driver which uses raw tmux commands. The local driver provides the same core functionality but without:
-- Message chunking for long prompts
 - Activity state detection
-- Delivery confirmation
+- Native robot delivery receipts
 
 ### Claude Code Integration
 

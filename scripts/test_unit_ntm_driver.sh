@@ -371,6 +371,13 @@ create_sweep_ntm_reply_fixture() {
     cat > "$fixture_dir/ntm" <<'MOCK_EOF'
 #!/usr/bin/env bash
 [[ -z "${NTM_REPLY_CALLS:-}" ]] || printf '%s\n' "$1" >> "$NTM_REPLY_CALLS"
+[[ -z "${NTM_REPLY_ARGUMENTS:-}" ]] || printf '%s\n' "$@" > "$NTM_REPLY_ARGUMENTS"
+for argument in "$@"; do
+    case "$argument" in
+        --msg-file=-) cat > "${NTM_REPLY_INPUT:-/dev/null}" ;;
+        --msg=*) printf '%s' "${argument#--msg=}" > "${NTM_REPLY_INPUT:-/dev/null}" ;;
+    esac
+done
 [[ -z "${NTM_REPLY_WARNING:-}" ]] || printf '%s\n' "$NTM_REPLY_WARNING" >&2
 printf '%s' "$NTM_REPLY_JSON"
 exit "${NTM_REPLY_EXIT:-0}"
@@ -470,26 +477,266 @@ test_sweep_ntm_preserves_success_and_process_errors() {
 
 # The exported fixture values are literal JSON, never shell command arguments.
 # shellcheck disable=SC2089,SC2090
-test_sweep_ntm_chunked_delivery_stops_on_refusal() {
-    local fixture_dir prompt output rc=0
+test_sweep_ntm_prompt_delivery_is_atomic() {
+    local fixture_dir prompt output rc=0 padding
     fixture_dir=$(create_sweep_ntm_reply_fixture) || return 1
     local PATH="$fixture_dir:$PATH"
-    local NTM_REPLY_JSON='{"success":false,"error":"not delivered"}' NTM_REPLY_EXIT=0
+    local NTM_REPLY_JSON='{"success":true,"session":"owned","successful":["0.1"],"targets":["0.1"],"failed":[]}' NTM_REPLY_EXIT=0
     local NTM_REPLY_CALLS="$fixture_dir/calls"
-    export PATH NTM_REPLY_JSON NTM_REPLY_EXIT NTM_REPLY_CALLS
-    printf -v prompt '%05000d' 1
-    output=$(ntm_send_prompt owned "$prompt") || rc=$?
-    assert_equals 1 "$rc" "A failed robot envelope aborts chunked delivery"
-    assert_equals 1 "$(wc -l < "$NTM_REPLY_CALLS" | tr -d ' ')" "No later chunk is sent after an unconfirmed delivery"
-    assert_equals false "$(printf '%s' "$output" | jq -r .success)" "Chunking cannot turn rejection into success"
+    local NTM_REPLY_INPUT="$fixture_dir/delivered" NTM_REPLY_ARGUMENTS="$fixture_dir/arguments" NTM_REPLY_WARNING=''
+    export PATH NTM_REPLY_JSON NTM_REPLY_EXIT NTM_REPLY_CALLS NTM_REPLY_INPUT NTM_REPLY_ARGUMENTS NTM_REPLY_WARNING
+    printf -v padding '%0262144d' 1
+    local short_prompt=$'Read the complete instruction: café / λ.\nKeep trailing newlines.\n\n'
+    local long_prompt=$'RU_COMPLETE_PROMPT_BEGIN\nUnicode café / λ, literal $(do not execute), quotes " and \'\n'"$padding"$'\nRU_COMPLETE_PROMPT_END\n\n'
+    for prompt in "$short_prompt" "$long_prompt"; do
+        printf '%s' "$prompt" > "$fixture_dir/expected"
+        : > "$NTM_REPLY_CALLS"
+        rc=0
+        output=$(ntm_send_prompt owned "$prompt") || rc=$?
+        assert_equals 0 "$rc" "The complete ${#prompt}-character prompt is accepted"
+        assert_equals 1 "$(wc -l < "$NTM_REPLY_CALLS" | tr -d ' ')" "One logical prompt produces exactly one submission"
+        assert_success "The receiver gets every byte, sentinel and trailing newline" cmp -s "$fixture_dir/expected" "$NTM_REPLY_INPUT"
+        assert_contains "$(cat "$NTM_REPLY_ARGUMENTS")" '--msg-file=-' "NTM receives the prompt through its stdin file API"
+        assert_not_contains "$(cat "$NTM_REPLY_ARGUMENTS")" '--msg=' "Prompt content is absent from process arguments"
+        assert_equals "$NTM_REPLY_JSON" "$output" "The native delivery receipt is retained"
+    done
 
-    NTM_REPLY_JSON='{"success":true,"delivered_to":1}'
+    NTM_REPLY_JSON='{"success":false,"error":"not delivered"}'
     : > "$NTM_REPLY_CALLS"
     rc=0
     output=$(ntm_send_prompt owned "$prompt") || rc=$?
-    assert_equals 0 "$rc" "All confirmed chunks succeed"
-    assert_equals 2 "$(wc -l < "$NTM_REPLY_CALLS" | tr -d ' ')" "Both chunks are delivered exactly once"
-    assert_equals true "$(printf '%s' "$output" | jq -r .success)" "Chunked success requires confirmed delivery of every chunk"
+    assert_equals 1 "$rc" "An unconfirmed full prompt remains a failure"
+    assert_equals 1 "$(wc -l < "$NTM_REPLY_CALLS" | tr -d ' ')" "A refusal never causes partial or fallback submissions"
+    assert_equals "$NTM_REPLY_JSON" "$output" "Refusal details are preserved"
+
+    NTM_REPLY_EXIT=3
+    NTM_REPLY_WARNING='controlled delivery diagnostic'
+    : > "$NTM_REPLY_CALLS"
+    rc=0
+    output=$(ntm_send_prompt owned "$prompt" 2> "$fixture_dir/send.stderr") || rc=$?
+    assert_equals 3 "$rc" "Large prompt delivery preserves the actual nonzero process status"
+    assert_equals 1 "$(wc -l < "$NTM_REPLY_CALLS" | tr -d ' ')" "A failed operation is submitted once"
+    assert_equals "$NTM_REPLY_JSON" "$output" "Native error stdout remains unchanged"
+    assert_contains "$(cat "$fixture_dir/send.stderr")" "$NTM_REPLY_WARNING" "Native diagnostics remain on stderr"
+}
+
+create_native_review_ntm_fixture() {
+    local fixture_dir
+    fixture_dir=$(create_temp_dir) || return 1
+    cat > "$fixture_dir/ntm" <<'NTM_NATIVE'
+#!/usr/bin/env bash
+set -uo pipefail
+printf '%s\n' "$*" >> "$NTM_NATIVE_ROOT/ntm.calls"
+case "${1:-}" in
+    --robot-status)
+        if [[ -n "${NTM_NATIVE_STATUS_JSON_FILE:-}" ]]; then cat "$NTM_NATIVE_STATUS_JSON_FILE";
+        else printf '%s\n' '{"success":true,"sessions":[{"name":"review-owned","agent_count":1,"health":{"status":"ok"}},{"name":"review-other","agent_count":1,"health":{"status":"ok"}}]}'; fi
+        ;;
+    --robot-spawn=*)
+        session=${1#--robot-spawn=}
+        shift
+        for argument in "$@"; do
+            case "$argument" in
+                --spawn-cc=1|--spawn-wait|--spawn-dir=*|--ready-timeout=*) ;;
+                *) printf '%s\n' '{"success":false,"error_code":"INVALID_FLAG"}'; exit 4 ;;
+            esac
+        done
+        if [[ "${NTM_NATIVE_SPAWN_EXIT:-0}" != 0 ]]; then
+            printf '%s\n' '{"success":false,"error":"controlled spawn refusal"}'
+            exit "$NTM_NATIVE_SPAWN_EXIT"
+        fi
+        printf '%s' "$session" > "$NTM_NATIVE_ROOT/session"
+        jq -cn --arg session "$session" '{success:true,session:$session,agents:[{pane:"0.0",type:"user",ready:true},{pane:"0.1",type:"claude",ready:true}]}'
+        ;;
+    --robot-send=*)
+        session=${1#--robot-send=}
+        [[ "$#" -eq 3 && "$2" == --msg-file=- && "$3" == --type=claude ]] || {
+            printf '%s\n' '{"success":false,"error_code":"INVALID_FLAG"}'
+            exit 4
+        }
+        cat > "$NTM_NATIVE_ROOT/delivered"
+        if [[ "${NTM_NATIVE_SEND_REFUSE:-false}" == true || "${NTM_NATIVE_SEND_EXIT:-0}" != 0 ]]; then
+            printf '%s\n' '{"success":false,"error":"controlled delivery refusal"}'
+            printf 'controlled native diagnostic\n' >&2
+            exit "${NTM_NATIVE_SEND_EXIT:-0}"
+        fi
+        jq -cn --arg session "$session" '{success:true,session:$session,targets:["0.1"],successful:["0.1"],failed:[]}'
+        ;;
+    --robot-activity=review-owned)
+        [[ -n "${NTM_NATIVE_ACTIVITY_JSON_FILE:-}" ]] || exit 2
+        cat "$NTM_NATIVE_ACTIVITY_JSON_FILE"
+        exit "${NTM_NATIVE_ACTIVITY_EXIT:-0}"
+        ;;
+    --robot-health=review-owned) printf '%s\n' '{"success":true,"session":"review-owned","alerts":[]}' ;;
+    --robot-interrupt=review-owned) printf '%s' review-owned > "$NTM_NATIVE_ROOT/interrupted" ;;
+    kill) printf '%s' "$2" > "$NTM_NATIVE_ROOT/stopped" ;;
+    *) printf '%s\n' '{"success":false,"error_code":"INVALID_FLAG"}'; exit 4 ;;
+esac
+NTM_NATIVE
+    cat > "$fixture_dir/tmux" <<'TMUX_NATIVE'
+#!/usr/bin/env bash
+set -uo pipefail
+printf '%s\n' "$*" >> "$NTM_NATIVE_ROOT/tmux.calls"
+case "${1:-}" in
+    has-session)
+        [[ "${NTM_NATIVE_OWNERSHIP_ERROR:-false}" != true ]] || exit 2
+        if [[ "${NTM_NATIVE_MAX_CHECKS:-0}" -gt 0 ]]; then
+            printf 'checked\n' >> "$NTM_NATIVE_ROOT/presence.calls"
+            [[ "$(wc -l < "$NTM_NATIVE_ROOT/presence.calls")" -le "$NTM_NATIVE_MAX_CHECKS" ]] || exit 1
+        fi
+        [[ "${NTM_NATIVE_EXISTING:-false}" != true ]] || exit 0
+        [[ -f "$NTM_NATIVE_ROOT/session" && ! -f "$NTM_NATIVE_ROOT/stopped" ]] || exit 1
+        [[ "${3#=}" == "$(cat "$NTM_NATIVE_ROOT/session")" ]] || exit 1
+        ;;
+    list-panes) printf '0.0\n' ;;
+    send-keys) printf 'fallback submission\n' >> "$NTM_NATIVE_ROOT/fallback" ;;
+    *) exit 2 ;;
+esac
+TMUX_NATIVE
+    chmod +x "$fixture_dir/ntm" "$fixture_dir/tmux" || return 1
+    printf '%s\n' "$fixture_dir"
+}
+
+test_ntm_review_driver_atomic_start_and_reply() {
+    local fixture_dir prompt padding result rc=0 worktree
+    fixture_dir=$(create_native_review_ntm_fixture) || return 1
+    local PATH="$fixture_dir:$PATH" NTM_NATIVE_ROOT="$fixture_dir" NTM_NATIVE_SEND_REFUSE=false
+    export PATH NTM_NATIVE_ROOT NTM_NATIVE_SEND_REFUSE
+    worktree="$fixture_dir/review \"space\""
+    mkdir -p "$worktree" || return 1
+    printf -v padding '%0262144d' 1
+    prompt=$'REVIEW_COMPLETE_BEGIN\n'"$padding"$'\nREVIEW_COMPLETE_END\n\n'
+    printf '%s' "$prompt" > "$fixture_dir/expected"
+    result=$(ntm_driver_start_session "$worktree" review-owned "$prompt") || rc=$?
+    assert_equals 0 "$rc" "Review starts through the actual ready-session and message-file APIs"
+    assert_success "Review keeps its established driver result shape and agent pane" \
+        jq -e --arg worktree "$worktree" \
+        '.session_id == "review-owned" and .pane_id == "0.1" and .state == "generating" and .driver == "ntm" and .worktree == $worktree' \
+        "$worktree/.ru/session.state"
+    assert_equals "$result" "$(cat "$worktree/.ru/session.state")" "The returned state is the persisted review state"
+    assert_success "The large initial review instruction arrives intact" cmp -s "$fixture_dir/expected" "$fixture_dir/delivered"
+    assert_equals 1 "$(grep -c '^--robot-send=' "$fixture_dir/ntm.calls")" "The initial review instruction is submitted once"
+    rc=0
+    result=$(ntm_driver_send_to_session review-owned "$prompt") || rc=$?
+    assert_equals 0 "$rc" "A large follow-up receives native delivery confirmation"
+    assert_equals '' "$result" "Review replies preserve the no-output driver interface"
+    assert_success "The follow-up retains every byte" cmp -s "$fixture_dir/expected" "$fixture_dir/delivered"
+    assert_equals 2 "$(grep -c '^--robot-send=' "$fixture_dir/ntm.calls")" "Each logical review message is submitted once"
+    NTM_NATIVE_SEND_REFUSE=true
+    rc=0
+    ntm_driver_send_to_session review-owned "$prompt" 2> "$fixture_dir/refused.stderr" || rc=$?
+    assert_equals 1 "$rc" "A false delivery envelope is returned as failure"
+    assert_equals 3 "$(grep -c '^--robot-send=' "$fixture_dir/ntm.calls")" "Refusal creates no second submission"
+    assert_file_not_exists "$fixture_dir/fallback" "No direct tmux fallback can bypass a refused send"
+    assert_file_not_exists "$fixture_dir/stopped" "A refused reply does not stop an existing review session"
+}
+
+test_ntm_review_driver_refusal_preserves_session_ownership() {
+    local fixture_dir worktree mode rc expected original_path="$PATH"
+    local PATH="$original_path" NTM_NATIVE_ROOT NTM_NATIVE_EXISTING NTM_NATIVE_OWNERSHIP_ERROR
+    local NTM_NATIVE_SPAWN_EXIT NTM_NATIVE_SEND_EXIT NTM_NATIVE_SEND_REFUSE
+    export PATH NTM_NATIVE_ROOT NTM_NATIVE_EXISTING NTM_NATIVE_OWNERSHIP_ERROR
+    export NTM_NATIVE_SPAWN_EXIT NTM_NATIVE_SEND_EXIT NTM_NATIVE_SEND_REFUSE
+    for mode in existing unknown spawn send-false send-error; do
+        fixture_dir=$(create_native_review_ntm_fixture) || return 1
+        PATH="$fixture_dir:$original_path"
+        NTM_NATIVE_ROOT="$fixture_dir"
+        NTM_NATIVE_EXISTING=false NTM_NATIVE_OWNERSHIP_ERROR=false
+        NTM_NATIVE_SPAWN_EXIT=0 NTM_NATIVE_SEND_EXIT=0 NTM_NATIVE_SEND_REFUSE=false
+        expected=1
+        case "$mode" in
+            existing) NTM_NATIVE_EXISTING=true ;;
+            unknown) NTM_NATIVE_OWNERSHIP_ERROR=true ;;
+            spawn) NTM_NATIVE_SPAWN_EXIT=3; expected=3 ;;
+            send-false) NTM_NATIVE_SEND_REFUSE=true ;;
+            send-error) NTM_NATIVE_SEND_EXIT=7; expected=7 ;;
+        esac
+        worktree="$fixture_dir/review"
+        mkdir -p "$worktree/.ru" || return 1
+        printf 'prior operator state\n' > "$worktree/.ru/session.state"
+        rc=0
+        ntm_driver_start_session "$worktree" review-owned 'Complete bounded review instruction' \
+            > "$fixture_dir/result" 2> "$fixture_dir/diagnostics" || rc=$?
+        assert_equals "$expected" "$rc" "$mode preserves the actual failure classification"
+        assert_equals '' "$(cat "$fixture_dir/result")" "$mode emits no successful driver state"
+        assert_file_not_exists "$fixture_dir/fallback" "$mode never bypasses NTM with a fallback submission"
+        case "$mode" in
+            send-*)
+                assert_equals review-owned "$(cat "$fixture_dir/stopped")" "$mode cleans only the session confirmed as newly owned"
+                assert_equals 1 "$(grep -c '^--robot-send=' "$fixture_dir/ntm.calls")" "$mode attempts the full instruction once"
+                assert_contains "$(cat "$fixture_dir/diagnostics")" 'controlled native diagnostic' "$mode retains native stderr"
+                ;;
+            *)
+                assert_file_not_exists "$fixture_dir/stopped" "$mode never stops an unconfirmed or pre-existing session"
+                assert_not_contains "$(cat "$fixture_dir/ntm.calls")" '--robot-send=' "$mode never dispatches a prompt"
+                ;;
+        esac
+        if [[ "$mode" == existing || "$mode" == unknown ]]; then
+            assert_equals 'prior operator state' "$(cat "$worktree/.ru/session.state")" "$mode preserves the prior session artifact"
+            assert_not_contains "$(cat "$fixture_dir/ntm.calls")" '--robot-spawn' "$mode never attempts a conflicting spawn"
+        fi
+    done
+}
+
+test_ntm_review_driver_reads_native_activity_and_sessions() {
+    local fixture_dir pair result base expression rc
+    fixture_dir=$(create_native_review_ntm_fixture) || return 1
+    local PATH="$fixture_dir:$PATH" NTM_NATIVE_ROOT="$fixture_dir" NTM_NATIVE_EXISTING=true
+    local NTM_NATIVE_ACTIVITY_JSON_FILE="$fixture_dir/activity.json" NTM_NATIVE_ACTIVITY_EXIT=0
+    local NTM_NATIVE_STATUS_JSON_FILE='' NTM_NATIVE_OWNERSHIP_ERROR=false
+    export PATH NTM_NATIVE_ROOT NTM_NATIVE_EXISTING NTM_NATIVE_ACTIVITY_JSON_FILE NTM_NATIVE_ACTIVITY_EXIT
+    export NTM_NATIVE_STATUS_JSON_FILE NTM_NATIVE_OWNERSHIP_ERROR
+    base='{"success":true,"session":"review-owned","agents":[{"pane":"0.2","agent_type":"codex","state":"GENERATING","velocity":30,"confidence":0.8},{"pane":"0.1","agent_type":"claude","state":"WAITING","velocity":1.5,"confidence":0.9}]}'
+    for pair in GENERATING:generating WAITING:waiting THINKING:thinking STALLED:stalled ERROR:error WAITING_ON_JOB:generating; do
+        printf '%s' "$base" | jq --arg state "${pair%%:*}" '.agents[1].state=$state' > "$NTM_NATIVE_ACTIVITY_JSON_FILE"
+        result=$(ntm_driver_get_session_state review-owned)
+        assert_equals "${pair#*:}" "$(printf '%s' "$result" | jq -r .state)" "Native ${pair%%:*} activity reaches the review monitor"
+        assert_equals 0.1 "$(printf '%s' "$result" | jq -r .pane_id)" "Activity identifies the Claude pane rather than the user or another agent"
+        assert_equals 1.5 "$(printf '%s' "$result" | jq -r .velocity)" "Native per-agent activity measurements are retained"
+    done
+    for expression in '.success=false' '.session="another-session"' '.agents=[]' '.agents[1].capture_provenance="unavailable"' '.agents[1].velocity="invalid"' '.agents += [.agents[1]]'; do
+        printf '%s' "$base" | jq "$expression" > "$NTM_NATIVE_ACTIVITY_JSON_FILE"
+        result=$(ntm_driver_get_session_state review-owned)
+        assert_equals unknown "$(printf '%s' "$result" | jq -r .state)" "Unconfirmed activity cannot appear idle: $expression"
+    done
+    printf '%s' "$base" > "$NTM_NATIVE_ACTIVITY_JSON_FILE"
+    NTM_NATIVE_ACTIVITY_EXIT=3
+    result=$(ntm_driver_get_session_state review-owned)
+    assert_equals unknown "$(printf '%s' "$result" | jq -r .state)" "A native failed query cannot report idle from its stdout"
+    NTM_NATIVE_ACTIVITY_EXIT=0
+    assert_not_contains "$(cat "$fixture_dir/ntm.calls")" '--robot-activity=0.' "Activity requests name the session, never a pane"
+    assert_contains "$(cat "$fixture_dir/tmux.calls")" 'has-session -t =review-owned' "Presence checks use the exact session name"
+    result=$(ntm_driver_list_sessions)
+    assert_equals $'review-owned\nreview-other' "$result" "Native status headers yield actual session names"
+    NTM_NATIVE_STATUS_JSON_FILE="$fixture_dir/status.json"
+    printf '%s\n' '{"success":true,"sessions":[]}' > "$NTM_NATIVE_STATUS_JSON_FILE"
+    rc=0
+    result=$(ntm_driver_list_sessions) || rc=$?
+    assert_equals 0 "$rc" "A confirmed empty session list is successful"
+    assert_equals '' "$result" "An empty native list emits no names"
+    printf '%s\n' '{"success":false,"sessions":[{"name":"unconfirmed"}]}' > "$NTM_NATIVE_STATUS_JSON_FILE"
+    assert_fails "A failed status query cannot authorize session names" ntm_driver_list_sessions
+    NTM_NATIVE_EXISTING=false
+    result=$(ntm_driver_get_session_state review-owned)
+    assert_equals dead "$(printf '%s' "$result" | jq -r .state)" "An absent exact session reports termination"
+    NTM_NATIVE_OWNERSHIP_ERROR=true
+    result=$(ntm_driver_get_session_state review-owned)
+    assert_equals unknown "$(printf '%s' "$result" | jq -r .state)" "An inspection error is not session termination"
+}
+
+test_ntm_review_driver_streams_native_state_events() {
+    local fixture_dir
+    fixture_dir=$(create_native_review_ntm_fixture) || return 1
+    local PATH="$fixture_dir:$PATH" NTM_NATIVE_ROOT="$fixture_dir" NTM_NATIVE_EXISTING=true NTM_NATIVE_MAX_CHECKS=3
+    local NTM_NATIVE_ACTIVITY_JSON_FILE="$fixture_dir/activity.json"
+    export PATH NTM_NATIVE_ROOT NTM_NATIVE_EXISTING NTM_NATIVE_MAX_CHECKS NTM_NATIVE_ACTIVITY_JSON_FILE
+    printf '%s\n' '{"success":true,"session":"review-owned","agents":[{"pane":"0.1","agent_type":"claude","state":"WAITING","velocity":0,"confidence":1}]}' > "$NTM_NATIVE_ACTIVITY_JSON_FILE"
+    record_native_review_event() { printf '%s\n' "$1" >> "$NTM_NATIVE_ROOT/events"; }
+    assert_success "Native activity reaches the bounded review event stream" ntm_driver_stream_events review-owned record_native_review_event 0
+    assert_equals $'state_change\nwaiting\nsession_end' "$(cat "$fixture_dir/events")" "One idle transition is emitted before actual session termination"
+    assert_success "Interrupts use NTM's session-scoped robot API" ntm_driver_interrupt_session review-owned
+    assert_equals review-owned "$(cat "$fixture_dir/interrupted")" "The requested agent session receives the interrupt"
+    assert_file_not_exists "$fixture_dir/fallback" "Events and interrupts do not target the user pane through tmux send-keys"
 }
 
 #==============================================================================
@@ -1082,6 +1329,29 @@ if [[ -f "$NTM_MOCK_STATE_FILE.stopped" ]] && [[ "$(cat "$NTM_MOCK_STATE_FILE.st
 exit 0
 TMUX
     chmod +x "$mock_bin/ntm" "$mock_bin/codex" "$mock_bin/tmux"
+}
+
+test_ai_session_delivers_large_artifact_prompt() {
+    local repo_path env_root result evidence rc=0 before
+    repo_path=$(create_ai_work_fixture) || return 1
+    env_root=${repo_path%/*}
+    create_controlled_ai_bin "$env_root/mock-bin" || return 1
+    printf 'actual work from the complete large instruction\n' > "$repo_path/planned.txt"
+    printf 'AI_COMPLETE_BEGIN\n%0262144d\nAI_COMPLETE_END\n\n' 1 > "$env_root/prompt.txt"
+    before=$(git -C "$repo_path" rev-parse HEAD)
+    local PATH="$env_root/mock-bin:$PATH" NTM_MOCK_SCENARIO=session_work NTM_MOCK_REPO="$repo_path"
+    local NTM_MOCK_STATE_FILE="$env_root/ntm.state" NTM_MOCK_LAST_PROMPT="$env_root/delivered"
+    local NTM_MOCK_ARGS_LOG="$env_root/ntm.args" AGENT_SWEEP_SECRET_SCAN=warn
+    export PATH NTM_MOCK_SCENARIO NTM_MOCK_REPO NTM_MOCK_STATE_FILE NTM_MOCK_LAST_PROMPT NTM_MOCK_ARGS_LOG AGENT_SWEEP_SECRET_SCAN
+    result=$(spawn_ai_session "$repo_path" "$env_root/prompt.txt" --agent=codex --timeout=20 --no-push) || rc=$?
+    evidence=$(printf '%s' "$result" | jq -r '.evidence_dir')
+    assert_equals 0 "$rc" "AI workflow accepts a prompt beyond the process argument limit"
+    assert_success "The real Git result satisfies the common session contract" validate_ai_session_result "$result" "$rc" "$repo_path"
+    assert_success "NTM receives the exact retained prompt including host instructions" cmp -s "$evidence/prompt.txt" "$env_root/delivered"
+    assert_equals 1 "$(grep -c '^--robot-send=' "$env_root/ntm.args")" "AI workflow dispatches the complete prompt once"
+    assert_not_contains "$(cat "$env_root/ntm.args")" 'AI_COMPLETE_BEGIN' "Large prompt text is absent from process arguments"
+    assert_equals 1 "$(git -C "$repo_path" rev-list --count "$before..HEAD")" "Completed local work creates one real commit"
+    assert_equals 'actual work from the complete large instruction' "$(git -C "$repo_path" show HEAD:planned.txt 2>/dev/null)" "The confirmed commit contains the requested content"
 }
 
 test_controlled_ai_transport_and_real_git_work_results() {
@@ -1903,7 +2173,11 @@ run_test test_ntm_check_available_with_mock
 run_test test_ntm_check_available_broken
 run_test test_sweep_ntm_requires_confirmed_robot_results
 run_test test_sweep_ntm_preserves_success_and_process_errors
-run_test test_sweep_ntm_chunked_delivery_stops_on_refusal
+run_test test_sweep_ntm_prompt_delivery_is_atomic
+run_test test_ntm_review_driver_atomic_start_and_reply
+run_test test_ntm_review_driver_refusal_preserves_session_ownership
+run_test test_ntm_review_driver_reads_native_activity_and_sessions
+run_test test_ntm_review_driver_streams_native_state_events
 
 # has_uncommitted_changes tests
 run_test test_has_uncommitted_changes_clean
@@ -1933,6 +2207,7 @@ run_test test_ai_work_remaining_files_are_preserved_and_typed
 run_test test_ai_work_branch_change_cannot_succeed
 run_test test_ai_session_result_schema_checks_actual_exit_and_publication
 run_test test_controlled_ai_transport_and_real_git_work_results
+run_test test_ai_session_delivers_large_artifact_prompt
 run_test test_ai_host_publication_success
 run_test test_ai_host_publication_rejected
 run_test test_ai_host_no_push_invokes_no_transport

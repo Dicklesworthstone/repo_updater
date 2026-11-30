@@ -69,6 +69,37 @@ test_agent_sweep_dry_run_lists_repo() {
     log_test_pass "$test_name"
 }
 
+test_agent_sweep_delivers_large_context_once_per_phase() {
+    local test_name="agent-sweep: large project context arrives in one complete instruction"
+    log_test_start "$test_name"
+    e2e_setup
+    e2e_create_mock_ntm
+    e2e_init_ru
+    local repo_dir before context padding output rc=0
+    repo_dir=$(create_dirty_repo testrepo)
+    before=$(git -C "$repo_dir" rev-parse HEAD)
+    e2e_add_repo example/testrepo
+    printf '\n.ru-agent.json\n' >> "$repo_dir/.git/info/exclude"
+    printf -v padding '%012000d' 1
+    context=$'RU_LONG_CONTEXT_BEGIN\nFollow the repository rules for café / λ.\n'"$padding"$'\nRU_LONG_CONTEXT_END'
+    jq -n --arg context "$context" '{agent_sweep:{extra_context:$context}}' > "$repo_dir/.ru-agent.json"
+    export NTM_MOCK_REQUIRE_COMPLETE_PROMPT=true
+    export NTM_MOCK_PROMPT_LOG="$E2E_TEMP_DIR/prompts.ndjson"
+    export NTM_MOCK_ARGS_LOG="$E2E_TEMP_DIR/ntm.args"
+    output=$("$E2E_RU_SCRIPT" agent-sweep --json 2> "$E2E_TEMP_DIR/sweep.stderr") || rc=$?
+    assert_equals 0 "$rc" "Complete large instructions finish the real Git workflow"
+    assert_equals 1 "$(git -C "$repo_dir" rev-list --count "$before..HEAD")" "One intended commit is created"
+    assert_equals dirty "$(git -C "$repo_dir" show HEAD:modified.txt 2>/dev/null)" "The commit contains the requested bytes"
+    assert_equals 2 "$(grep -c '^--robot-send=' "$NTM_MOCK_ARGS_LOG")" "Understanding and commit planning each submit once"
+    assert_success "Each submission contains all of its project context" jq -es --arg context "$context" \
+        'length == 2 and all(.[]; .prompt | endswith($context))' "$NTM_MOCK_PROMPT_LOG"
+    assert_equals 1 "$(printf '%s' "$output" | jq -r '.data.summary.succeeded')" "The completed workflow reports success"
+    assert_equals '' "$(git -C "$repo_dir" status --porcelain)" "No partial instruction leaves unfinished Git work"
+    unset NTM_MOCK_REQUIRE_COMPLETE_PROMPT NTM_MOCK_PROMPT_LOG NTM_MOCK_ARGS_LOG
+    e2e_cleanup
+    log_test_pass "$test_name"
+}
+
 test_agent_sweep_rejects_unconfirmed_robot_operations() {
     local test_name="agent-sweep: exit-zero robot failures cannot authorize a stale pane plan"
     log_test_start "$test_name"
@@ -997,6 +1028,7 @@ test_agent_sweep_retry_preserves_initial_anchor() {
 # Run tests
 setup_cleanup_trap
 run_test test_agent_sweep_dry_run_lists_repo
+run_test test_agent_sweep_delivers_large_context_once_per_phase
 run_test test_agent_sweep_rejects_unconfirmed_robot_operations
 run_test test_agent_sweep_failed_commit_receipt_is_never_replayed
 run_test test_agent_sweep_failed_hooks_are_never_replayed

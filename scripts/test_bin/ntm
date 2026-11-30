@@ -65,7 +65,7 @@ handle_spawn() {
 }
 
 extract_msg_arg() {
-    local msg=""
+    local msg="" message_file=""
     while [[ $# -gt 0 ]]; do
         case "$1" in
             --msg=*) msg="${1#--msg=}" ;;
@@ -73,10 +73,21 @@ extract_msg_arg() {
                 shift
                 msg="${1:-}"
                 ;;
+            --msg-file=*) message_file="${1#--msg-file=}" ;;
+            --msg-file)
+                shift
+                message_file="${1:-}"
+                ;;
         esac
         shift || true
     done
-    echo "$msg"
+    if [[ "$message_file" == - ]]; then
+        cat
+    elif [[ -n "$message_file" ]]; then
+        cat -- "$message_file"
+    else
+        printf '%s' "$msg"
+    fi
 }
 
 handle_send() {
@@ -86,7 +97,15 @@ handle_send() {
         exit 3
     fi
     local msg
-    msg=$(extract_msg_arg "$@")
+    IFS= read -r -d '' msg < <(extract_msg_arg "$@" && printf '\0') || return 2
+    if [[ -n "${NTM_MOCK_PROMPT_LOG:-}" ]]; then
+        jq -cn --arg prompt "$msg" '{prompt:$prompt}' >> "$NTM_MOCK_PROMPT_LOG" || return 2
+    fi
+    if [[ "${NTM_MOCK_REQUIRE_COMPLETE_PROMPT:-false}" == true ]] &&
+       [[ "$msg" != *RU_LONG_CONTEXT_BEGIN* || "$msg" != *RU_LONG_CONTEXT_END* ]]; then
+        printf '%s\n' '{"success":false,"error":"The instruction was submitted before its context was complete"}'
+        return 0
+    fi
     if [[ "$scenario" == send_protocol_malformed && "$msg" == *RU_COMMIT_PLAN_JSON_BEGIN* ]]; then
         printf '%s\n' '{invalid robot response'
         return 0
