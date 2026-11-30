@@ -7536,7 +7536,7 @@ sweep_publication_identity() {
 # NUL framing distinguishes shell snippets, file names and prompts containing
 # whitespace/newlines. Inspect release policy files without executing them.
 sweep_policy_identity() {
-    local path="$1" hooks hook digest phase prompt config denylist
+    local path="$1" hooks hook digest phase prompt config denylist command_word executable
     hooks=$(git -C "$path" rev-parse --git-path hooks) || return 1
     [[ "$hooks" == /* ]] || hooks="$path/$hooks"
     denylist=$(get_denylist_patterns) || return 1
@@ -7551,6 +7551,19 @@ sweep_policy_identity() {
             [[ -f "$config" ]] || continue
             digest=$(git -C "$path" hash-object --no-filters -- "$config") || exit 1
             printf '%s\0' "$config" "$digest"
+        done
+        # A configured hook may call an ignored or external script directly.
+        # Resolve only a literal path in command position; never evaluate it.
+        for hook in "${AGENT_SWEEP_PRE_HOOK:-}" "${AGENT_SWEEP_POST_HOOK:-}"; do
+            command_word="${hook%%[[:space:]]*}"
+            case "$command_word" in
+                /*) executable="$command_word" ;;
+                */*) executable="$path/$command_word" ;;
+                *) continue ;;
+            esac
+            [[ -f "$executable" && -x "$executable" ]] || continue
+            digest=$(git -C "$path" hash-object --no-filters -- "$executable") || exit 1
+            printf '%s\0' "$executable" "$digest"
         done
         for hook in "$hooks"/*; do
             [[ -f "$hook" && -x "$hook" && "$hook" != *.sample ]] || continue

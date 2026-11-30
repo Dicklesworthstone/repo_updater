@@ -747,6 +747,9 @@ test_workflow_receipt_identity() (
     ref=$(git -C "$TEST_REPO" symbolic-ref HEAD) || return 1
     git -C "$TEST_REPO" update-ref "refs/agent-sweep/pre-run-$RUN_ID-$key" "$head" || return 1
     git -C "$TEST_REPO" remote add origin "$TEST_TMP/receiver A" || return 1
+    local direct_hook="$TEST_REPO/.git/local-post-hook"
+    printf '#!/bin/sh\nexit 0\n' > "$direct_hook" && chmod +x "$direct_hook" || return 1
+    AGENT_SWEEP_POST_HOOK="./.git/local-post-hook --release"
     workflow_receipt="$dir/workflow.json"
     sweep_receipt_open "$workflow_receipt" demo/example "$TEST_REPO" "$key" || return 1
     sweep_receipt_update '.phase = "commit_applying" | .commit_plan = $p' --arg p '{"commits":[]}' || return 1
@@ -771,6 +774,9 @@ test_workflow_receipt_identity() (
     git -C "$TEST_REPO" remote set-url --push origin "$TEST_TMP/receiver B" || return 1
     if sweep_receipt_open "$workflow_receipt" demo/example "$TEST_REPO" "$key"; then return 1; fi
     git -C "$TEST_REPO" config --unset-all remote.origin.pushurl || return 1
+    printf '#!/bin/sh\nexit 2\n' > "$direct_hook" || return 1
+    if sweep_receipt_open "$workflow_receipt" demo/example "$TEST_REPO" "$key"; then return 1; fi
+    printf '#!/bin/sh\nexit 0\n' > "$direct_hook" || return 1
     AGENT_SWEEP_SECRET_SCAN=block
     if sweep_receipt_open "$workflow_receipt" demo/example "$TEST_REPO" "$key"; then return 1; fi
     AGENT_SWEEP_SECRET_SCAN=warn
