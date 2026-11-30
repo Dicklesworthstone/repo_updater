@@ -6091,6 +6091,107 @@ release_state_resumes() {
     jq -e --arg object "$object" '.tag_object == $object and .complete != true' "$file" >/dev/null 2>&1
 }
 
+# Hash the effective Git and GitHub destinations without persisting credentials.
+# The commit transport and gh can use different remotes for the same checkout.
+release_checkout_identity() {
+    local repo_path="$1" key ref target remotes
+    key=$(agent_sweep_repo_key "$repo_path") || return 1
+    ref=$(git -C "$repo_path" symbolic-ref --quiet HEAD) || return 1
+    target=$(get_commit_publication_target "$repo_path") || return 1
+    remotes=$(git -C "$repo_path" remote -v) || return 1
+    printf '%s\0' "$key" "$ref" "$target" "$remotes" "${GH_REPO:-}" "${GH_HOST:-}" |
+        git -C "$repo_path" hash-object --stdin
+}
+
+# Recheck before each publication, including the tag push that follows a
+# successful branch push. The legacy standalone executor has no sweep context.
+release_check_sweep_checkout() {
+    local repo_path="$1" head="$2" identity="$3"
+    [[ -n "$identity" ]] || return 0
+    local current status git_dir marker
+    current=$(release_checkout_identity "$repo_path") || return 1
+    if [[ "$current" != "$identity" || "$(git -C "$repo_path" rev-parse --verify HEAD)" != "$head" ]]; then
+        log_error "Checkout, branch, HEAD or release receiver changed; preserving sweep evidence"
+        return 1
+    fi
+    if [[ "${SWEEP_RESUMING:-false}" == true ]]; then
+        git_dir=$(agent_sweep_repo_git_dir "$repo_path") || return 1
+        for marker in MERGE_HEAD CHERRY_PICK_HEAD REVERT_HEAD BISECT_START rebase-merge rebase-apply sequencer index.lock; do
+            if [[ -e "$git_dir/$marker" ]]; then
+                log_error "Git operation in progress: $marker"
+                return 1
+            fi
+        done
+        status=$(GIT_OPTIONAL_LOCKS=0 git -C "$repo_path" status --porcelain=v1 --untracked-files=all --ignore-submodules=none) || return 1
+        [[ -z "$status" ]] && repo_preflight_check "$repo_path" || {
+            log_error "Resumed release requires a clean checkout and submodules"
+            return 1
+        }
+    fi
+    return 0
+}
+
+# Inspect the per-tag evidence without running any release steps. A missing
+# record starts at the confirmed base; a partial record pins the one allowed
+# release commit, even if tests failed before the local tag was created.
+sweep_release_progress() {
+    local plan_json="$1" repo_path="$2" context="$3" identity="${4:-}"
+    local base ref version tag file hash state expected tree parents tag_object actual_tag
+    base=$(run_with_input "$context" jq -er '.commit_head | select(type == "string" and test("^([0-9a-f]{40}|[0-9a-f]{64})$"))') || return 1
+    ref=$(run_with_input "$context" jq -er '.workflow.ref | select(startswith("refs/heads/"))') || return 1
+    [[ "$(git -C "$repo_path" symbolic-ref --quiet HEAD)" == "$ref" ]] || return 1
+    version=$(run_with_input "$plan_json" jq -r '.version // empty') || return 1
+    if [[ -z "$version" ]]; then
+        [[ "$(git -C "$repo_path" rev-parse --verify HEAD)" == "$base" ]] || return 1
+        echo pending
+        return 0
+    fi
+    [[ -n "$identity" ]] || identity=$(release_checkout_identity "$repo_path") || return 1
+    expected="$base"
+    local progress=pending
+    tag=$(run_with_input "$plan_json" jq -r '.tag // .tag_name // empty') || return 1
+    [[ -n "$tag" ]] || tag="$version"
+    [[ "$version" == v* && "$tag" != v* ]] && tag="v$tag"
+    # Only version tags may name release state files.
+    [[ "$version" =~ ^v?[0-9]+\.[0-9]+\.[0-9]+(-[a-zA-Z0-9.-]+)?(\+[a-zA-Z0-9.-]+)?$ &&
+       ( "$tag" == "${version#v}" || "$tag" == "v${version#v}" ) ]] || return 1
+    file=$(release_state_file "$repo_path" "$tag") || return 1
+    actual_tag=$(git -C "$repo_path" rev-parse --verify --quiet "refs/tags/$tag") || actual_tag=""
+    if [[ -e "$file" ]]; then
+        hash=$(printf '%s' "$plan_json" | git -C "$repo_path" hash-object --stdin) || return 1
+        if ! state=$(jq -ces --argjson ctx "$context" --arg hash "$hash" --arg tag "$tag" --arg identity "$identity" '
+            def oid: type == "string" and test("^([0-9a-f]{40}|[0-9a-f]{64})$");
+            select(length == 1) | .[0] | select(.sweep == $ctx and .plan_hash == $hash and .tag == $tag
+                and .identity == $identity and (.complete | type == "boolean") and (.commit | oid) and (.tree | oid))' "$file"); then
+            log_error "Release $tag has incomplete or unrelated execution evidence; inspect $file"
+            return 1
+        fi
+        expected=$(run_with_input "$state" jq -r '.commit')
+        tree=$(run_with_input "$state" jq -r '.tree')
+        parents=$(git -C "$repo_path" show -s --format=%P "$expected") || return 1
+        if [[ "$expected" != "$base" && "$parents" != "$base" ]] ||
+           [[ "$(git -C "$repo_path" rev-parse --verify "$expected^{tree}")" != "$tree" ]]; then
+            log_error "Release commit for $tag does not match its sweep base and tree"
+            return 1
+        fi
+        tag_object=$(run_with_input "$state" jq -r '.tag_object // empty')
+        if [[ "$actual_tag" != "$tag_object" ]] ||
+           { [[ -n "$tag_object" ]] && [[ "$(git -C "$repo_path" rev-parse --verify "refs/tags/$tag^{commit}")" != "$expected" ]]; }; then
+            log_error "Local tag $tag differs from the recorded release"
+            return 1
+        fi
+        if run_with_input "$state" jq -e '.complete' >/dev/null; then
+            [[ -n "$tag_object" ]] && run_with_input "$state" jq -e '.steps.publish == "done"' >/dev/null || return 1
+            progress=complete
+        fi
+    elif [[ -n "$actual_tag" ]]; then
+        log_error "Local tag $tag has no matching sweep release record"
+        return 1
+    fi
+    release_check_sweep_checkout "$repo_path" "$expected" "$identity" || return 1
+    printf '%s\n' "$progress"
+}
+
 # Apply a jq filter (after any jq options) to a release state file.
 release_state_set() {
     local file="$1" filter="$2" current='{}'
@@ -6420,6 +6521,7 @@ release_receivers_accept_tag() {
 # receiver already reflects is not repeated.
 release_publish() {
     local repo_path="$1" commit="$2" tag="$3" tag_object="$4"
+    local sweep_identity="${5:-}"
     local target remote ref destination tip branch_tip tag_tip output i
     local -a destinations=() branch_tips=() tag_tips=() branch_push=()
     target=$(get_commit_publication_target "$repo_path") || {
@@ -6474,6 +6576,7 @@ release_publish() {
     for i in "${!destinations[@]}"; do
         destination="${destinations[i]}"
         if [[ "${branch_push[i]}" == true ]]; then
+            release_check_sweep_checkout "$repo_path" "$commit" "$sweep_identity" || return 1
             if ! output=$(run_commit_publication_transport "$repo_path" "$remote" "$destination" push \
                 "$ref" "$commit" "${branch_tips[i]}" 2>&1); then
                 log_error "Release branch push failed: $output"
@@ -6486,6 +6589,7 @@ release_publish() {
             fi
         fi
         if [[ -z "${tag_tips[i]}" ]]; then
+            release_check_sweep_checkout "$repo_path" "$commit" "$sweep_identity" || return 1
             if ! output=$(run_commit_publication_transport "$repo_path" "$remote" "$destination" push \
                 "refs/tags/$tag" "$tag_object" "" "refs/tags/$tag" "$commit" 2>&1); then
                 log_error "Release tag push failed: $output"
@@ -6506,6 +6610,7 @@ release_publish() {
 # release URL.
 release_publish_github() {
     local repo_path="$1" tag="$2" title="$3" body="$4" plan_json="$5" view output file
+    local sweep_identity="${6:-}" expected_head="${7:-}"
     local -a gh_args=(release create "$tag" --verify-tag --title "$title")
     if view=$(cd "$repo_path" && gh release view "$tag" --json tagName,url 2>/dev/null) &&
        run_with_input "$view" jq -e --arg tag "$tag" '.tagName == $tag' >/dev/null 2>&1; then
@@ -6524,6 +6629,7 @@ release_publish_github() {
                 log_warn "Release asset not found, skipping: $file"
             fi
         done < <(run_with_input "$plan_json" jq -r '(.files // [])[]')
+        release_check_sweep_checkout "$repo_path" "$expected_head" "$sweep_identity" || return 1
         if ! output=$(cd "$repo_path" && gh "${gh_args[@]}" 2>&1); then
             log_error "Failed to create GitHub release: $output"
             return 1
@@ -6644,6 +6750,7 @@ release_verify_checksums() {
 execute_release_plan() {
     local plan_json="$1"
     local repo_path="$2"
+    local sweep_context="${3:-}" sweep_identity="" progress
 
     if [[ -z "$plan_json" ]]; then
         log_error "Release plan is empty"
@@ -6691,6 +6798,11 @@ execute_release_plan() {
         log_info "Release plan requests no release for $repo_path"
         return 0
     fi
+    if [[ -n "$sweep_context" ]]; then
+        sweep_identity=$(release_checkout_identity "$repo_path") || return 1
+        progress=$(sweep_release_progress "$plan_json" "$repo_path" "$sweep_context" "$sweep_identity") || return 1
+        [[ "$progress" == pending ]] || { log_error "Release is already complete"; return 1; }
+    fi
 
     # Log any warnings
     local warning
@@ -6733,6 +6845,15 @@ execute_release_plan() {
 
     local state_file tag_object="" commit="" output
     state_file=$(release_state_file "$repo_path" "$tag_name") || return 1
+    if [[ -f "$state_file" ]]; then
+        if [[ -n "$sweep_context" ]]; then
+            # Checks may have failed after the release commit but before tagging.
+            commit=$(jq -er '.commit' "$state_file") || return 1
+        elif jq -e 'has("sweep")' "$state_file" >/dev/null 2>&1; then
+            log_error "Release $tag_name belongs to a sweep; resume its original run"
+            return 1
+        fi
+    fi
     if tag_object=$(git -C "$repo_path" rev-parse --verify --quiet "refs/tags/$tag_name"); then
         # validate_release_plan accepted the tag only because an unfinished
         # run of this release recorded creating it.
@@ -6748,9 +6869,28 @@ execute_release_plan() {
     release_receivers_accept_tag "$repo_path" "$tag_name" "$tag_object" || return 1
 
     if [[ -z "$commit" ]]; then
+        if [[ -n "$sweep_context" ]]; then
+            local plan_hash base claim
+            plan_hash=$(printf '%s' "$plan_json" | git -C "$repo_path" hash-object --stdin) || return 1
+            base=$(run_with_input "$sweep_context" jq -er '.commit_head') || return 1
+            release_check_sweep_checkout "$repo_path" "$base" "$sweep_identity" || return 1
+            # Claim this tag atomically without replacing another run's evidence.
+            ensure_dir "$(dirname "$state_file")" || return 1
+            claim=$(mktemp "$state_file.claim.XXXXXX") || return 1
+            if ! jq -cn --argjson ctx "$sweep_context" --arg hash "$plan_hash" --arg tag "$tag_name" --arg identity "$sweep_identity" \
+                '{sweep:$ctx,plan_hash:$hash,tag:$tag,identity:$identity,complete:false}' > "$claim" ||
+               ! ln "$claim" "$state_file"; then
+                rm -f -- "$claim"
+                log_error "Cannot claim release state: $state_file"
+                return 1
+            fi
+            rm -f -- "$claim"
+        fi
         commit=$(release_prepare_commit "$repo_path" "$plan_json" "$tag_name" "$plain_version" "$entry") || return 1
-        release_state_set "$state_file" '.tag = $tag | .version = $version | .commit = $commit | .complete = false' \
-            --arg tag "$tag_name" --arg version "$version" --arg commit "$commit" || return 1
+        local release_tree
+        release_tree=$(git -C "$repo_path" rev-parse --verify "$commit^{tree}") || return 1
+        release_state_set "$state_file" '.tag = $tag | .version = $version | .commit = $commit | .tree = $tree | .complete = false' \
+            --arg tag "$tag_name" --arg version "$version" --arg commit "$commit" --arg tree "$release_tree" || return 1
     fi
 
     if ! jq -e --arg commit "$commit" '.steps.checks == {commit: $commit, result: "passed"}' "$state_file" >/dev/null 2>&1; then
@@ -6763,6 +6903,7 @@ execute_release_plan() {
     fi
 
     if [[ -z "$tag_object" ]]; then
+        release_check_sweep_checkout "$repo_path" "$commit" "$sweep_identity" || return 1
         log_info "Creating tag: $tag_name"
         if ! output=$(git -C "$repo_path" tag -a "$tag_name" -m "$title" "$commit" 2>&1); then
             log_error "Failed to create tag: $output"
@@ -6772,7 +6913,7 @@ execute_release_plan() {
         release_state_set "$state_file" '.tag_object = $object' --arg object "$tag_object" || return 1
     fi
 
-    if ! release_publish "$repo_path" "$commit" "$tag_name" "$tag_object"; then
+    if ! release_publish "$repo_path" "$commit" "$tag_name" "$tag_object" "$sweep_identity"; then
         release_state_set "$state_file" '.steps.publish = "failed"' || true
         return 1
     fi
@@ -6783,7 +6924,7 @@ execute_release_plan() {
             log_warn "gh CLI not available; $tag_name is published but no GitHub release was created"
         else
             local release_url
-            if ! release_url=$(release_publish_github "$repo_path" "$tag_name" "$title" "$body" "$plan_json"); then
+            if ! release_url=$(release_publish_github "$repo_path" "$tag_name" "$title" "$body" "$plan_json" "$sweep_identity" "$commit"); then
                 release_state_set "$state_file" '.steps.github_release = "failed"' || true
                 return 1
             fi
@@ -29321,7 +29462,14 @@ run_single_agent_workflow() {
     if [[ "$with_release" == true && "$release_strategy" != "never" ]] && \
        ! should_skip_phase "phase3" && ! should_skip_phase "release"; then
         progress_update_phase 3
-        local phase3_prompt
+        local phase3_prompt release_context="" release_base release_ref
+        if [[ "$exec_mode" != plan ]]; then
+            release_base=$(git -C "$rp" rev-parse --verify HEAD) || return 1
+            release_ref=$(git -C "$rp" symbolic-ref --quiet HEAD) || return 1
+            release_context=$(jq -cn --arg run "$RUN_ID" --arg spec "$repo_spec" --arg key "$repo_key" \
+                --arg base "$release_base" --arg ref "$release_ref" \
+                '{workflow:{run_id:$run,repo_spec:$spec,repo_key:$key,ref:$ref},commit_head:$base}') || return 1
+        fi
         phase3_prompt=$(get_effective_phase_prompt 3 "$rp")
         if [[ -n "$AGENT_SWEEP_EXTRA_CONTEXT" ]]; then
             phase3_prompt+=$'\n\nAdditional context:\n'"$AGENT_SWEEP_EXTRA_CONTEXT"
@@ -29375,7 +29523,7 @@ run_single_agent_workflow() {
             write_result "$rn" "release" "skipped" 0 "plan mode" "$rp"
         else
             agent_sweep_check_cancelled "$rp" "$session_name" || return 1
-            if ! execute_release_plan "$release_plan" "$rp"; then
+            if ! execute_release_plan "$release_plan" "$rp" "$release_context"; then
                 log_error "Release execution failed for $rn"
                 write_result "$rn" "release" "failed" 0 "release execution failed" "$rp"
                 log_activity_snapshot "$rp" "phase3" "execution_failed"

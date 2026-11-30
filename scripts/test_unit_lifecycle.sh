@@ -577,6 +577,73 @@ test_release_resumes_after_github_release_failure() {
     log_test_pass "execute_release_plan: a retry after a failed GitHub release resumes instead of refusing the tag"
 }
 
+test_sweep_release_continues_only_its_exact_plan_and_receivers() {
+    log_test_start "sweep release continuation verifies its commit, plan and receivers"
+    setup_release_test tag-only
+    git -C "$RELEASE_REPO" add -f .ru/agent-sweep.conf
+    git -C "$RELEASE_REPO" commit --quiet -m 'Track release strategy'
+    git -C "$RELEASE_REPO" push --quiet origin main
+    local base plan context rc=0 commit state progress other
+    base=$(git -C "$RELEASE_REPO" rev-parse HEAD)
+    plan=$(release_plan_json)
+    context=$(jq -cn --arg base "$base" \
+        '{workflow:{ref:"refs/heads/main",run_id:"fixture-run",repo_key:"fixture-key"},commit_head:$base}')
+    RELEASE_TEST_OK=no execute_release_plan "$plan" "$RELEASE_REPO" "$context" || rc=$?
+    assert_equals 1 "$rc" "Checks may fail after the local release commit"
+    commit=$(git -C "$RELEASE_REPO" rev-parse HEAD)
+    assert_equals "$base" "$(git -C "$RELEASE_REPO" rev-parse HEAD^)" "There is exactly one release commit"
+    state=$(release_state_file "$RELEASE_REPO" v1.2.0)
+    assert_success "Run and release commit are durable" jq -e --argjson ctx "$context" --arg commit "$commit" \
+        '.sweep == $ctx and .commit == $commit and .steps.checks.result == "failed"' "$state"
+
+    local SWEEP_RESUMING=true
+    rc=0
+    execute_release_plan "$plan " "$RELEASE_REPO" "$context" || rc=$?
+    assert_equals 1 "$rc" "A different plan cannot adopt a release commit"
+    other=$(run_with_input "$context" jq -c '.workflow.run_id = "other"')
+    rc=0
+    execute_release_plan "$plan" "$RELEASE_REPO" "$other" || rc=$?
+    assert_equals 1 "$rc" "Another run cannot adopt a release commit"
+    printf 'unrelated staged work\n' > "$RELEASE_REPO/peer.txt"
+    git -C "$RELEASE_REPO" add peer.txt
+    rc=0
+    execute_release_plan "$plan" "$RELEASE_REPO" "$context" || rc=$?
+    assert_equals 1 "$rc" "A changed index blocks resumed mutation"
+    assert_equals peer.txt "$(git -C "$RELEASE_REPO" diff --cached --name-only)" "Peer staging is preserved"
+    git -C "$RELEASE_REPO" rm -fq peer.txt
+
+    # Count attempts on the real receiver. Reject the first tag after the
+    # branch has been accepted.
+    printf '%s\n' '#!/usr/bin/env bash' 'echo "$1" >> calls' \
+        'if [[ "$1" == refs/tags/* && ! -e retry-tag ]]; then touch retry-tag; exit 1; fi' \
+        > "$RELEASE_REMOTE/hooks/update"
+    chmod +x "$RELEASE_REMOTE/hooks/update"
+    rc=0
+    execute_release_plan "$plan" "$RELEASE_REPO" "$context" || rc=$?
+    assert_equals 1 "$rc" "A rejected tag leaves the release resumable"
+    assert_equals "$commit" "$(git -C "$RELEASE_REMOTE" rev-parse refs/heads/main)" "The branch was accepted"
+    assert_equals "" "$(git -C "$RELEASE_REMOTE" tag -l)" "The rejected tag is absent"
+    git -C "$RELEASE_REPO" config remote.origin.pushurl "$TEST_DIR/other.git"
+    rc=0
+    execute_release_plan "$plan" "$RELEASE_REPO" "$context" || rc=$?
+    assert_equals 1 "$rc" "A different receiver cannot inherit publication progress"
+    git -C "$RELEASE_REPO" config --unset remote.origin.pushurl
+    rc=0
+    execute_release_plan "$plan" "$RELEASE_REPO" "$context" || rc=$?
+    assert_equals 0 "$rc" "An exact retry publishes the missing tag"
+    assert_equals 1 "$(grep -c '^refs/heads/main$' "$RELEASE_REMOTE/calls")" "The branch is pushed only once"
+    assert_equals 2 "$(grep -c '^refs/tags/v1.2.0$' "$RELEASE_REMOTE/calls")" "Only the rejected tag is retried"
+    assert_equals "$commit" "$(git -C "$RELEASE_REPO" rev-parse HEAD)" "The release commit is never replayed"
+    progress=$(sweep_release_progress "$plan" "$RELEASE_REPO" "$context")
+    assert_equals complete "$progress" "A missing workflow summary can adopt the completed release"
+    git -C "$RELEASE_REPO" commit --quiet --allow-empty -m 'Unrelated descendant'
+    rc=0
+    sweep_release_progress "$plan" "$RELEASE_REPO" "$context" >/dev/null || rc=$?
+    assert_equals 1 "$rc" "Even a clean descendant cannot adopt the release"
+    teardown_release_test
+    log_test_pass "sweep release continuation verifies its commit, plan and receivers"
+}
+
 test_release_null_version_is_no_release() {
     log_test_start "execute_release_plan: a plan with no version releases nothing and succeeds"
     setup_release_test auto
@@ -1718,6 +1785,7 @@ run_test test_release_plan_tag_only_strategy
 run_test test_release_applies_version_files_changelog_and_publishes
 run_test test_release_failed_check_publishes_nothing_and_retry_continues
 run_test test_release_resumes_after_github_release_failure
+run_test test_sweep_release_continues_only_its_exact_plan_and_receivers
 run_test test_release_null_version_is_no_release
 run_test test_release_refusals_leave_repository_unchanged
 run_test test_release_tag_only_publishes_without_github
