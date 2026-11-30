@@ -28228,6 +28228,23 @@ execute_gh_actions() {
 # SECTION 13.9: AGENT SWEEP PREFLIGHT CHECKS
 #==============================================================================
 
+# Operation records belong to the individual worktree. In a linked checkout,
+# .git is a pointer file, so use the directory Git resolved for that worktree.
+agent_sweep_operation_in_progress() {
+    local git_dir="$1"
+    if [[ -d "$git_dir/rebase-apply" || -d "$git_dir/rebase-merge" ]]; then
+        PREFLIGHT_SKIP_REASON=rebase_in_progress
+    elif [[ -f "$git_dir/MERGE_HEAD" ]]; then
+        PREFLIGHT_SKIP_REASON=merge_in_progress
+    elif [[ -f "$git_dir/CHERRY_PICK_HEAD" ]]; then
+        PREFLIGHT_SKIP_REASON=cherry_pick_in_progress
+    elif [[ -f "$git_dir/REVERT_HEAD" || -d "$git_dir/sequencer" || -f "$git_dir/BISECT_START" ]]; then
+        PREFLIGHT_SKIP_REASON=git_operation_in_progress
+    else
+        return 1
+    fi
+}
+
 # Repository preflight check for agent-sweep
 # Validates that a repository is in a safe state before invoking an agent.
 # Sets PREFLIGHT_SKIP_REASON on failure with machine-readable reason.
@@ -28245,8 +28262,10 @@ repo_preflight_check() {
         return 1
     fi
 
-    # Check 1: Is it a git repo?
-    if ! git -C "$repo_path" rev-parse --is-inside-work-tree &>/dev/null; then
+    # Resolve both worktree-specific and shared repository state through Git.
+    local git_dir shallow
+    if ! git_dir=$(git -C "$repo_path" rev-parse --absolute-git-dir 2>/dev/null) ||
+       ! shallow=$(git -C "$repo_path" rev-parse --is-shallow-repository); then
         PREFLIGHT_SKIP_REASON="not_a_git_repo"
         return 1
     fi
@@ -28264,7 +28283,7 @@ repo_preflight_check() {
     fi
 
     # Check 4: Shallow clone? (some operations may fail)
-    if [[ -f "$repo_path/.git/shallow" ]]; then
+    if [[ "$shallow" == true ]]; then
         PREFLIGHT_SKIP_REASON="shallow_clone"
         return 1
     fi
@@ -28286,21 +28305,7 @@ repo_preflight_check() {
         return 1
     fi
 
-    # Check 6: Rebase in progress?
-    if [[ -d "$repo_path/.git/rebase-apply" ]] || [[ -d "$repo_path/.git/rebase-merge" ]]; then
-        PREFLIGHT_SKIP_REASON="rebase_in_progress"
-        return 1
-    fi
-
-    # Check 7: Merge in progress?
-    if [[ -f "$repo_path/.git/MERGE_HEAD" ]]; then
-        PREFLIGHT_SKIP_REASON="merge_in_progress"
-        return 1
-    fi
-
-    # Check 8: Cherry-pick in progress?
-    if [[ -f "$repo_path/.git/CHERRY_PICK_HEAD" ]]; then
-        PREFLIGHT_SKIP_REASON="cherry_pick_in_progress"
+    if agent_sweep_operation_in_progress "$git_dir"; then
         return 1
     fi
 
@@ -28369,6 +28374,7 @@ preflight_skip_reason_message() {
         rebase_in_progress)         echo "A rebase is in progress" ;;
         merge_in_progress)          echo "A merge is in progress" ;;
         cherry_pick_in_progress)    echo "A cherry-pick is in progress" ;;
+        git_operation_in_progress)  echo "A revert, bisect, or sequenced Git operation is in progress" ;;
         detached_HEAD)              echo "HEAD is detached (not on a branch)" ;;
         no_upstream_branch)         echo "No upstream tracking branch configured" ;;
         diverged_from_upstream)     echo "Branch has diverged from upstream" ;;
@@ -28394,6 +28400,7 @@ preflight_skip_reason_action() {
         rebase_in_progress)         echo "Complete or abort the rebase: git rebase --continue OR git rebase --abort" ;;
         merge_in_progress)          echo "Complete or abort the merge: git merge --continue OR git merge --abort" ;;
         cherry_pick_in_progress)    echo "Complete or abort: git cherry-pick --continue OR git cherry-pick --abort" ;;
+        git_operation_in_progress)  echo "Inspect git status and finish the active operation" ;;
         detached_HEAD)              echo "Switch to a branch: git checkout <branch>" ;;
         no_upstream_branch)         echo "Set upstream: git branch --set-upstream-to=origin/<branch>" ;;
         diverged_from_upstream)     echo "Pull and rebase: git pull --rebase" ;;

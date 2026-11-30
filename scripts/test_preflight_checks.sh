@@ -45,6 +45,7 @@ AGENT_SWEEP_MAX_UNTRACKED=""
 
 # Source required functions from ru
 source_preflight_functions() {
+    source_ru_function "agent_sweep_operation_in_progress"
     source_ru_function "repo_preflight_check"
     source_ru_function "preflight_skip_reason_message"
     # Also need has_uncommitted_changes for some tests
@@ -420,6 +421,27 @@ test_preflight_rebase_in_progress() {
 #==============================================================================
 # Test: Check 7 - Merge In Progress
 #==============================================================================
+
+test_preflight_linked_worktree_operation() {
+    source_preflight_functions
+    local repo linked marker
+    repo=$(create_valid_test_repo)
+    linked="${repo}-linked"
+    git -C "$repo" worktree add -q -b linked "$linked" || return 1
+    git -C "$linked" branch --set-upstream-to=origin/main >/dev/null || return 1
+    # Both trees are clean to ordinary diff checks. Only the linked checkout
+    # has a pending merge and must be excluded.
+    git -C "$repo" commit -qm "additional commit" --allow-empty || return 1
+    git -C "$linked" merge --no-ff --no-commit main >/dev/null 2>&1 || return 1
+    assert_fails "Linked checkout with a pending merge is blocked" repo_preflight_check "$linked"
+    assert_equals merge_in_progress "$PREFLIGHT_SKIP_REASON" "Pending operation is identified"
+    assert_success "Sibling checkout can still run" repo_preflight_check "$repo"
+    git -C "$linked" merge --abort || return 1
+    marker=$(git -C "$linked" rev-parse --absolute-git-dir)
+    mkdir -p "$marker/sequencer"
+    assert_fails "A paused sequencer also blocks a sweep" repo_preflight_check "$linked"
+    assert_equals git_operation_in_progress "$PREFLIGHT_SKIP_REASON" "Sequencer is identified"
+}
 
 test_preflight_merge_in_progress() {
     log_test_start "Preflight rejects repo with merge in progress"
@@ -928,6 +950,7 @@ main() {
     # Checks 6-8: In-progress operations
     run_test test_preflight_rebase_in_progress
     run_test test_preflight_merge_in_progress
+    run_test test_preflight_linked_worktree_operation
     run_test test_preflight_cherry_pick_in_progress
 
     # Check 9: Detached HEAD
