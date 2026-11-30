@@ -2391,6 +2391,9 @@ still run; a pre-commit hook that changes the candidate stops the commit.
 alone. `--respect-staging` explicitly adds a staged group using its exact index
 blobs; a different unstaged version stays in the worktree. In JSON mode, dry runs
 count planned commits and executed runs count commits actually created.
+`--dry-run` always takes precedence over `--execute` and `--apply`, regardless
+of option order. A preview preserves HEAD, staged content and worktree files
+without running commit hooks.
 
 File policies and secret scans inspect the exact Git blobs, including planned
 untracked files. Publication scans every unpublished commit, so removing a secret

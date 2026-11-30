@@ -26829,6 +26829,7 @@ cs_process_repo() {
 
 cmd_commit_sweep() {
     local execute_mode="false"
+    local dry_run="${DRY_RUN:-false}"
     local respect_staging="false"
     local repos_pattern=""
     if ! command -v jq >/dev/null 2>&1; then
@@ -26845,13 +26846,18 @@ cmd_commit_sweep() {
             --execute|--apply) execute_mode="true" ;;
             --respect-staging) respect_staging="true" ;;
             --repos=*) repos_pattern="${arg#--repos=}" ;;
-            --dry-run) execute_mode="false" ;;
+            --dry-run) dry_run="true" ;;
             -*)
                 log_error "Unknown commit-sweep option: $arg"
                 exit 4
                 ;;
         esac
     done
+
+    # The global parser consumes --dry-run, including when it precedes the
+    # command. A preview must stay read-only regardless of --execute/--apply
+    # ordering, and direct callers may also supply the flag through ARGS.
+    [[ "$dry_run" != true ]] || execute_mode=false
 
     local configured_repos
     if ! configured_repos=$(get_all_repos); then

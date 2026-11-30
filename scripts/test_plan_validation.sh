@@ -1365,6 +1365,63 @@ test_index_source_rejects_invalid_source_types() {
     assert_contains "$(cat "$repo_path/README.md")" 'unstaged operator work' "Valid source leaves later work untouched"
 }
 
+test_commit_sweep_cli_dry_run_overrides_execution() {
+    local env_root repo_path before index_path index_before staged_blob worktree_blob source_blob mode rc
+    env_root=$(create_test_env)
+    repo_path=$(create_commit_sweep_cli_fixture "$env_root")
+    printf 'selected staged content\n' > "$repo_path/README.md"
+    git -C "$repo_path" add README.md
+    staged_blob=$(git -C "$repo_path" rev-parse :README.md)
+    printf 'later unstaged work\n' >> "$repo_path/README.md"
+    worktree_blob=$(git hash-object "$repo_path/README.md")
+    printf 'untracked feature content\n' > "$repo_path/feature.rs"
+    source_blob=$(git hash-object "$repo_path/feature.rs")
+    printf '%s\n' '#!/usr/bin/env bash' 'printf "hook ran\n" > "$RU_TEST_HOOK_MARKER"' > "$repo_path/.git/hooks/pre-commit"
+    chmod +x "$repo_path/.git/hooks/pre-commit"
+    before=$(git -C "$repo_path" rev-parse HEAD)
+    index_path=$(git -C "$repo_path" rev-parse --git-path index)
+    [[ "$index_path" == /* ]] || index_path="$repo_path/$index_path"
+    index_before=$(git hash-object "$index_path")
+    local -a cli_env=(
+        "PATH=$env_root/cli-bin" CI=true RU_CHECK_UPDATES=false
+        "XDG_CONFIG_HOME=$env_root/config" "XDG_STATE_HOME=$env_root/state" "XDG_CACHE_HOME=$env_root/cache"
+        "RU_CONFIG_DIR=$env_root/config/ru" "RU_STATE_DIR=$env_root/state/ru" "RU_CACHE_DIR=$env_root/cache/ru"
+        "RU_PROJECTS_DIR=$env_root/projects" RU_LAYOUT=flat AGENT_SWEEP_EXECUTION_MODE=agent AGENT_SWEEP_SECRET_SCAN=block
+        "RU_TEST_HOOK_MARKER=$env_root/hook-marker"
+    )
+    for mode in execute-first dry-first global-dry apply-first dry-apply global-apply; do
+        local -a arguments=()
+        case "$mode" in
+            execute-first) arguments=(commit-sweep --execute --dry-run) ;;
+            dry-first) arguments=(commit-sweep --dry-run --execute) ;;
+            global-dry) arguments=(--dry-run commit-sweep --execute) ;;
+            apply-first) arguments=(commit-sweep --apply --dry-run) ;;
+            dry-apply) arguments=(commit-sweep --dry-run --apply) ;;
+            global-apply) arguments=(--dry-run commit-sweep --apply) ;;
+        esac
+        rc=0
+        env "${cli_env[@]}" bash "$PROJECT_DIR/ru" "${arguments[@]}" --respect-staging --json --non-interactive \
+            > "$env_root/$mode.stdout" 2> "$env_root/$mode.stderr" || rc=$?
+        assert_equals 0 "$rc" "$mode preview succeeds: $(cat "$env_root/$mode.stderr")"
+        assert_equals dry-run "$(jq -r '.data.mode' "$env_root/$mode.stdout")" "$mode reports preview mode"
+        assert_equals 2 "$(jq -r '.data.summary.planned_commits' "$env_root/$mode.stdout")" "$mode includes staged and untracked plans"
+        assert_equals 0 "$(jq -r '.data.summary.commits_succeeded' "$env_root/$mode.stdout")" "$mode creates no commits"
+        assert_equals "$before" "$(git -C "$repo_path" rev-parse HEAD)" "$mode preserves HEAD"
+        assert_equals "$index_before" "$(git hash-object "$index_path")" "$mode preserves exact index bytes"
+        assert_equals "$staged_blob" "$(git -C "$repo_path" rev-parse :README.md)" "$mode preserves staged content"
+        assert_equals "$worktree_blob" "$(git hash-object "$repo_path/README.md")" "$mode preserves unstaged content"
+        assert_equals "$source_blob" "$(git hash-object "$repo_path/feature.rs")" "$mode preserves untracked content"
+        assert_fails "$mode does not run commit hooks" test -e "$env_root/hook-marker"
+    done
+    rc=0
+    run_commit_sweep_cli_fixture "$env_root" execute-control --respect-staging || rc=$?
+    assert_equals 0 "$rc" "Execution without --dry-run still commits the validated plan"
+    assert_equals 2 "$(git -C "$repo_path" rev-list --count "$before..HEAD")" "Positive control creates both planned commits"
+    assert_file_exists "$env_root/hook-marker" "Positive execution control runs the project hook"
+    assert_equals "$staged_blob" "$(git -C "$repo_path" rev-parse HEAD:README.md)" "Positive control commits exact staged content"
+    assert_equals "$worktree_blob" "$(git hash-object "$repo_path/README.md")" "Positive control retains unstaged work"
+}
+
 test_commit_sweep_cli_preserves_denied_peer_staging() {
     local env_root repo_path denied_blob denied_bytes before rc=0
     env_root=$(create_test_env)
@@ -1840,6 +1897,7 @@ run_test test_index_lock_refusal_preserves_exact_peer_state
 run_test test_real_remote_push_failure_preserves_local_candidate
 run_test test_index_source_commits_exact_staged_blob
 run_test test_index_source_rejects_invalid_source_types
+run_test test_commit_sweep_cli_dry_run_overrides_execution
 run_test test_commit_sweep_cli_preserves_denied_peer_staging
 run_test test_commit_sweep_cli_respect_staging_selects_original_bytes
 run_test test_commit_sweep_cli_preserves_all_unusual_names
