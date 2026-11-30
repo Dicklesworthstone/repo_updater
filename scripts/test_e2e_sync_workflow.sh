@@ -603,6 +603,50 @@ test_sync_missing_pin_named_like_tracked_file() {
     e2e_cleanup
 }
 
+test_sync_protects_checkout_before_switching_pins() {
+    sync_test_setup
+    create_test_remote pins protected 2
+    local remote="${REMOTE_REGISTRY[pins/protected]}" tip branch clone="$RU_PROJECTS_DIR/protected"
+    tip=$(git -C "$remote" rev-parse HEAD)
+    branch=$(git -C "$remote" symbolic-ref --short HEAD)
+    git -C "$remote" tag pinned "$tip"
+    configure_ru_repos pins/protected
+    sync_test_finalize_mock
+    run_ru_sync --json
+    printf '%s\n' pins/protected@pinned > "$XDG_CONFIG_HOME/ru/repos.d/public.txt"
+    run_ru_sync --json
+    assert_equals 0 "$RU_EXIT_CODE" "A new tag pin selects the exact ref"
+    assert_equals updated "$(jq -r '.data.repos[0].status' <<< "$RU_STDOUT")" "Changing branch to a tag at the same SHA counts as updated"
+    assert_fails "Same-SHA tag selection detaches from the branch" git -C "$clone" symbolic-ref --quiet HEAD
+
+    git -C "$clone" checkout -q --detach pinned
+    git -C "$clone" -c user.name=Test -c user.email=test@example.org commit -q --allow-empty -m 'Local work on detached HEAD'
+    local work
+    work=$(git -C "$clone" rev-parse HEAD)
+    run_ru_sync --json
+    assert_equals 2 "$RU_EXIT_CODE" "Sync refuses to abandon an unreferenced detached commit"
+    assert_equals branch_error "$(jq -r '.data.repos[0].status' <<< "$RU_STDOUT")" "Pin refusal has a recoverable branch result"
+    assert_equals "$work" "$(git -C "$clone" rev-parse HEAD)" "Detached local commit is still checked out"
+    git -C "$clone" branch saved-work "$work"
+    run_ru_sync --resume --json
+    assert_equals 0 "$RU_EXIT_CODE" "Anchoring detached work makes the pin safe to resume"
+    assert_equals "$tip" "$(git -C "$clone" rev-parse HEAD)" "Resume reaches the fixed pin"
+    assert_equals "$work" "$(git -C "$clone" rev-parse saved-work)" "User's recovery branch still owns detached work"
+
+    # A bisect can have a clean detached HEAD reachable from a remote ref. It
+    # still belongs to the active bisect, including in a linked worktree.
+    local linked="$RU_PROJECTS_DIR/linked"
+    git -C "$clone" worktree add -q --detach "$linked" "$tip"
+    git -C "$linked" bisect start >/dev/null
+    run_ru_sync --autostash --json "pins/protected@$branch as linked"
+    assert_equals 2 "$RU_EXIT_CODE" "A clean active bisect prevents repinning even with autostash"
+    assert_equals conflict "$(jq -r '.data.repos[0].status' <<< "$RU_STDOUT")" "The active Git operation is reported"
+    assert_fails "Sync leaves the bisect's detached checkout intact" git -C "$linked" symbolic-ref --quiet HEAD
+    git -C "$linked" bisect reset >/dev/null 2>&1
+    e2e_preserve_on_failure
+    e2e_cleanup
+}
+
 test_sync_pinned_tag_is_stable() {
     sync_test_setup
     create_test_remote pins tag-repo 2
@@ -1209,6 +1253,7 @@ run_test test_autostash_conflict_cannot_report_updated
 run_test test_sync_clone_with_branch
 run_test test_sync_missing_ref_preserves_clone_and_checkpoint
 run_test test_sync_missing_pin_named_like_tracked_file
+run_test test_sync_protects_checkout_before_switching_pins
 run_test test_sync_pinned_tag_is_stable
 run_test test_sync_can_change_a_detached_pin
 run_test test_sync_detached_pin_dirty_autostash

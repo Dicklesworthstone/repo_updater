@@ -451,7 +451,13 @@ test_pin_worker_routes_and_propagates_pull_failure() {
         check_remote_mismatch() { return 1; }
         get_repo_status() { printf 'STATUS=no_upstream DIRTY=%s\n' "$ru_probe_dirty"; }
         repo_matches_requested_ref() { [[ "$ru_probe_matches" == true ]]; }
-        git() { return "$ru_probe_symbolic_rc"; }
+        git() {
+            if [[ "${3:-}" == rev-parse && "${4:-}" == --absolute-git-dir ]]; then
+                command git "$@"
+            else
+                return "$ru_probe_symbolic_rc"
+            fi
+        }
         do_pull() { return "$ru_probe_pull_rc"; }
         do_clone() { printf 'Unexpected clone route in pin dispatch test\n' >&2; return 99; }
         while IFS='|' read -r ru_probe_requested ru_probe_matches ru_probe_dirty ru_probe_symbolic_rc ru_probe_pull_rc ru_probe_autostash ru_probe_expected; do

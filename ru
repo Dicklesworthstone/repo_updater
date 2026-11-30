@@ -10380,6 +10380,10 @@ repo_matches_requested_ref() {
         [[ "$(git -C "$repo_path" symbolic-ref --quiet HEAD 2>/dev/null)" == "refs/heads/$requested" ]]
         return $?
     fi
+    # A branch at the tag's commit still follows a movable ref.
+    if git -C "$repo_path" symbolic-ref --quiet HEAD >/dev/null 2>&1; then
+        return 1
+    fi
     local tag_sha head_sha
     tag_sha=$(git -C "$repo_path" rev-parse --verify "refs/tags/$requested^{commit}" 2>/dev/null) || return 1
     head_sha=$(git -C "$repo_path" rev-parse HEAD) || return 1
@@ -10390,6 +10394,17 @@ repo_matches_requested_ref() {
 # tracked path, so a missing pin could restore a file and report success.
 checkout_requested_ref() {
     local repo_path="$1" requested="$2"
+    # Switching a detached checkout must not strand its only copy of a commit
+    # in the reflog. An existing branch, tag or tracking ref can retain it.
+    if ! git -C "$repo_path" symbolic-ref --quiet HEAD >/dev/null 2>&1; then
+        local retaining_ref
+        retaining_ref=$(git -C "$repo_path" for-each-ref --count=1 --contains=HEAD \
+            --format='%(refname)' refs/heads refs/tags refs/remotes) || return 1
+        if [[ -z "$retaining_ref" ]]; then
+            printf 'Detached HEAD has unreferenced commits. Create a branch or tag at HEAD before selecting %s.\n' "$requested" >&2
+            return 1
+        fi
+    fi
     if git -C "$repo_path" show-ref --verify --quiet "refs/heads/$requested"; then
         git -C "$repo_path" checkout "$requested" -- || return $?
     elif git -C "$repo_path" show-ref --verify --quiet "refs/remotes/origin/$requested"; then
@@ -10951,6 +10966,23 @@ process_single_repo_worker() {
             echo "CONFLICT:mismatch:$repo_label"
             return 0
         fi
+
+        # Git operations may own a clean checkout, including a detached HEAD
+        # paused by bisect or rebase. Each linked worktree has its own gitdir.
+        local git_dir marker
+        if ! git_dir=$(git -C "$local_path" rev-parse --absolute-git-dir) || [[ -z "$git_dir" ]]; then
+            write_result "$repo_label" "pull" "failed" "0" "cannot inspect Git operation state" "$local_path"
+            echo "FAIL:failed:$repo_label"
+            return 0
+        fi
+        for marker in MERGE_HEAD CHERRY_PICK_HEAD REVERT_HEAD rebase-merge rebase-apply sequencer BISECT_START; do
+            if [[ -e "$git_dir/$marker" ]]; then
+                log_warn "Git operation in progress ($marker): $repo_label" >&2
+                write_result "$repo_label" "pull" "conflict" "0" "Git operation in progress ($marker)" "$local_path"
+                echo "CONFLICT:conflict:$repo_label"
+                return 0
+            fi
+        done
 
         local status_info dirty status
         # Even a preliminary fetch updates refs and FETCH_HEAD.
