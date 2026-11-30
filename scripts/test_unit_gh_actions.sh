@@ -21,6 +21,11 @@ source_ru_function "get_gh_actions_log_file"
 source_ru_function "gh_action_identity_filter"
 source_ru_function "canonicalize_gh_action"
 source_ru_function "review_plan_digest"
+source_ru_function "gh_action_receipt_id"
+source_ru_function "read_gh_action_ledger"
+source_ru_function "get_unresolved_gh_actions"
+source_ru_function "append_gh_action_receipt"
+source_ru_function "resolve_gh_action_receipt"
 source_ru_function "gh_action_already_executed"
 source_ru_function "record_gh_action_log"
 source_ru_function "parse_gh_action_target"
@@ -91,6 +96,23 @@ EOF
 
 _gh_mutation_count() {
     awk '/^(issue|pr) / { count++ } END { print count+0 }' "$GH_LOG"
+}
+
+_run_action_recovery_cli() {
+    local env_root="$1"
+    shift
+    env RU_CONFIG_DIR="$env_root/config/ru" RU_PROJECTS_DIR="$env_root/projects" \
+        RU_LOG_DIR="$env_root/state/ru/logs" XDG_CACHE_HOME="$env_root/cache" \
+        bash "$(get_project_dir)/ru" "$@"
+}
+
+_write_recovery_agent_sentinels() {
+    local bin_dir="$1" tool
+    for tool in ntm tmux claude; do
+        printf '%s\n' '#!/usr/bin/env bash' \
+            'printf "UNEXPECTED_AGENT:%s\n" "$0 $*" >> "$GH_LOG"' 'exit 97' > "$bin_dir/$tool"
+        chmod +x "$bin_dir/$tool"
+    done
 }
 
 _write_receipt_mv_failure() {
@@ -358,6 +380,205 @@ test_action_concurrent_claims_mutate_only_once() {
     assert_equals 1 "$(jq -s '[.[] | select(.status == "applying")] | length' "$GH_INTENT_LOG")" "Exactly one durable claim was admitted"
     export PATH="$old_path"
     unset GH_INTENT_LOG GH_WAIT_RELEASE_FILE
+}
+
+test_action_recovery_cli_applied_deduplicates() {
+    local env_root old_path="$PATH" receipt_id before calls code=0
+    env_root=$(create_test_env)
+    export RU_STATE_DIR="$env_root/state/ru" GH_LOG="$env_root/gh.log"
+    : > "$GH_LOG"
+    _write_mock_gh "$env_root/bin" effect_then_timeout
+    _write_recovery_agent_sentinels "$env_root/bin"
+    export PATH="$env_root/bin:$PATH"
+    printf '%s\n' '{"run_id":"recovery-run","gh_actions":[{"op":"comment","target":"issue#42","body":"Verified fix"}]}' > "$env_root/plan.json"
+    assert_exit_code 1 "Timeout leaves an uncertain mutation" execute_gh_actions owner/repo "$env_root/plan.json"
+    assert_equals 1 "$(_gh_mutation_count)" "Only the original attempt contacted the endpoint"
+    before=$(jq -cs . "$(get_gh_actions_log_file)")
+    calls=$(cat "$GH_LOG")
+
+    _run_action_recovery_cli "$env_root" --json review --actions > "$env_root/inspect.json" 2> "$env_root/inspect.err" || code=$?
+    assert_equals 0 "$code" "Native inspection works without authenticating or starting a session"
+    assert_equals 1 "$(jq -r '.data.unresolved_count' "$env_root/inspect.json")" "JSON inspection lists the outstanding attempt"
+    assert_equals unknown "$(jq -r '.data.actions[0].status' "$env_root/inspect.json")" "Inspection preserves the uncertain status"
+    assert_equals 'Verified fix' "$(jq -r '.data.actions[0].action.body' "$env_root/inspect.json")" "Inspection exposes the exact payload"
+    receipt_id=$(jq -r '.data.actions[0].receipt_id' "$env_root/inspect.json")
+    assert_equals "$receipt_id" "$(get_unresolved_gh_actions | jq -r '.[0].receipt_id')" "Receipt ID is stable across repeated inspection"
+
+    code=0
+    _run_action_recovery_cli "$env_root" review --resolve-action="$receipt_id" --outcome=applied \
+        --evidence='Verified expected comment at issue#42 comment 123' --json > "$env_root/resolve.json" 2> "$env_root/resolve.err" || code=$?
+    assert_equals 0 "$code" "Native CLI records an operator-confirmed successful action"
+    assert_equals resolved_applied "$(jq -r '.data.resolution.status' "$env_root/resolve.json")" "Resolution JSON reports the retained terminal state"
+    assert_equals "$receipt_id" "$(jq -r '.data.resolution.resolves' "$env_root/resolve.json")" "Resolution binds the exact inspected receipt"
+    assert_equals 'Verified expected comment at issue#42 comment 123' "$(jq -r '.data.resolution.evidence' "$env_root/resolve.json")" "Operator evidence is retained verbatim"
+    assert_equals "$before" "$(jq -cs '.[0:2]' "$(get_gh_actions_log_file)")" "Reconciliation preserves the original audit records"
+    assert_equals "$calls" "$(cat "$GH_LOG")" "Inspection and resolution call neither GitHub nor agent tools"
+    assert_equals 0 "$(get_unresolved_gh_actions | jq length)" "Confirmed outcome leaves no unresolved action"
+    assert_exit_code 0 "Normal execution skips the confirmed successful payload" execute_gh_actions owner/repo "$env_root/plan.json"
+    assert_equals 1 "$(_gh_mutation_count)" "Applied resolution prevents a duplicate mutation"
+    export PATH="$old_path"
+}
+
+test_action_recovery_not_applied_allows_one_new_attempt() {
+    local env_root old_path="$PATH" original_id latest_id before code=0
+    env_root=$(create_test_env)
+    export RU_STATE_DIR="$env_root/state/ru" GH_LOG="$env_root/gh.log"
+    : > "$GH_LOG"
+    _write_mock_gh "$env_root/bin" fail_close
+    export PATH="$env_root/bin:$PATH"
+    printf '%s\n' '{"run_id":"retry-run","gh_actions":[{"op":"close","target":"issue#42","reason":"completed"}]}' > "$env_root/plan.json"
+    assert_exit_code 1 "Failed close remains unresolved" execute_gh_actions owner/repo "$env_root/plan.json"
+    original_id=$(get_unresolved_gh_actions | jq -r '.[0].receipt_id')
+    assert_exit_code 0 "Separate-value CLI options record a verified absent operation" \
+        _run_action_recovery_cli "$env_root" --resolve-action "$original_id" --outcome not-applied --evidence 'Verified request failed before reaching the remote' review --json
+    assert_equals 1 "$(_gh_mutation_count)" "Resolution alone never retries the remote command"
+    assert_exit_code 1 "A normal retry is allowed and can independently fail" execute_gh_actions owner/repo "$env_root/plan.json"
+    assert_equals 2 "$(_gh_mutation_count)" "Only one new attempt is submitted after explicit reconciliation"
+    latest_id=$(get_unresolved_gh_actions | jq -r '.[0].receipt_id')
+    assert_not_equals "$original_id" "$latest_id" "Repeated payload and plan still produce a distinct exact receipt ID"
+    before=$(cat "$(get_gh_actions_log_file)")
+    assert_exit_code 4 "A stale ID cannot approve a newer uncertain attempt" \
+        _run_action_recovery_cli "$env_root" review --resolve-action="$original_id" --outcome=applied --evidence='Old observation' --json
+    assert_equals "$before" "$(cat "$(get_gh_actions_log_file)")" "Stale resolution leaves all receipts unchanged"
+    assert_exit_code 1 "A second retry remains blocked until the latest attempt is resolved" execute_gh_actions owner/repo "$env_root/plan.json"
+    assert_equals 2 "$(_gh_mutation_count)" "Stale IDs do not bypass duplicate protection"
+    _run_action_recovery_cli "$env_root" review --resolve-action="$latest_id" --outcome=not-applied \
+        --evidence='Verified second request also failed before reaching the remote' > "$env_root/resolution.out" 2> "$env_root/resolution.err" || code=$?
+    assert_equals 0 "$code" "The current unresolved attempt can be resolved independently"
+    assert_equals '' "$(cat "$env_root/resolution.out")" "Human mode keeps structured stdout empty"
+    export GH_FAIL_MODE=""
+    assert_exit_code 0 "Ordinary execution can complete the newly authorized attempt" execute_gh_actions owner/repo "$env_root/plan.json"
+    assert_exit_code 0 "Confirmed retry is subsequently skipped" execute_gh_actions owner/repo "$env_root/plan.json"
+    assert_equals 3 "$(_gh_mutation_count)" "Completion is submitted once after each explicit not-applied resolution"
+    export PATH="$old_path"
+}
+
+test_action_recovery_cli_refuses_conflicts_and_live_review() {
+    local env_root old_path="$PATH" receipt_id digest before option code=0
+    env_root=$(create_test_env)
+    export RU_STATE_DIR="$env_root/state/ru" GH_LOG="$env_root/gh.log"
+    : > "$GH_LOG"
+    _write_mock_gh "$env_root/bin"
+    _write_recovery_agent_sentinels "$env_root/bin"
+    export PATH="$env_root/bin:$PATH"
+    digest=$(printf '%064d' 0)
+    record_gh_action_log owner/repo '{"op":"comment","target":"issue#42","body":"Pending"}' applying '' "$digest" '' original || return 1
+    receipt_id=$(get_unresolved_gh_actions | jq -r '.[0].receipt_id')
+    before=$(cat "$(get_gh_actions_log_file)")
+    for option in --apply --push --resume --status --analytics --dashboard --dry-run --repos=owner; do
+        assert_exit_code 4 "Inspection rejects conflicting option $option" \
+            _run_action_recovery_cli "$env_root" review --actions "$option" --json
+    done
+    assert_exit_code 4 "Reconciliation requires a verified outcome and evidence" \
+        _run_action_recovery_cli "$env_root" review --resolve-action="$receipt_id" --outcome=applied --json
+    assert_exit_code 4 "Resolution refuses conflicting repeated outcomes" \
+        _run_action_recovery_cli "$env_root" review --resolve-action="$receipt_id" --outcome=applied --outcome=not-applied --evidence=verified --json
+    assert_exit_code 4 "Resolution refuses unknown receipt IDs" \
+        _run_action_recovery_cli "$env_root" review --resolve-action="9-${receipt_id#*-}" --outcome=applied --evidence=verified --json
+    assert_exit_code 4 "Receipt resolution cannot be combined with apply" \
+        _run_action_recovery_cli "$env_root" review --resolve-action="$receipt_id" --outcome=applied --evidence=verified --apply --json
+    assert_exit_code 4 "Whitespace is not sufficient operator evidence" \
+        _run_action_recovery_cli "$env_root" review --resolve-action="$receipt_id" --outcome=applied --evidence='   ' --json
+    assert_exit_code 4 "Recovery flags are rejected on unrelated commands" _run_action_recovery_cli "$env_root" sync --actions --json
+    assert_equals "$before" "$(cat "$(get_gh_actions_log_file)")" "Invalid requests do not alter receipt evidence"
+
+    mkdir -p "$RU_STATE_DIR/review.lock.d"
+    printf '%s\n' "$$" > "$RU_STATE_DIR/review.lock.d/owner"
+    jq -nc --argjson pid "$$" '{pid:$pid,run_id:"active",mode:"apply",started_at:"now"}' > "$RU_STATE_DIR/review.lock.info"
+    assert_exit_code 1 "A live review prevents resolution of a possibly running mutation" \
+        _run_action_recovery_cli "$env_root" review --resolve-action="$receipt_id" --outcome=not-applied --evidence=verified --json
+    _run_action_recovery_cli "$env_root" review --actions > "$env_root/human.out" 2> "$env_root/human.err" || code=$?
+    assert_equals 0 "$code" "Read-only inspection remains available during an active review"
+    assert_equals '' "$(cat "$env_root/human.out")" "Human inspection leaves stdout empty"
+    assert_file_contains "$env_root/human.err" "$receipt_id" "Human inspection prints the exact unresolved receipt ID"
+    assert_equals "$before" "$(cat "$(get_gh_actions_log_file)")" "A live review preserves the unresolved receipt unchanged"
+    assert_equals '' "$(cat "$GH_LOG")" "Recovery refusals never call GitHub or start agents"
+    export PATH="$old_path"
+}
+
+test_action_recovery_validates_resolution_history() {
+    local env_root old_path="$PATH" receipt_id baseline filter ledger
+    env_root=$(create_test_env)
+    export RU_STATE_DIR="$env_root/state/ru" GH_LOG="$env_root/gh.log"
+    : > "$GH_LOG"
+    _write_mock_gh "$env_root/bin" effect_then_timeout
+    export PATH="$env_root/bin:$PATH"
+    printf '%s\n' '{"run_id":"validation-run","gh_actions":[{"op":"comment","target":"issue#42","body":"Verified fix"}]}' > "$env_root/plan.json"
+    execute_gh_actions owner/repo "$env_root/plan.json" >/dev/null 2>&1 || true
+    receipt_id=$(get_unresolved_gh_actions | jq -r '.[0].receipt_id')
+    resolve_gh_action_receipt "$receipt_id" applied 'Verified exact comment' >/dev/null || return 1
+    ledger=$(get_gh_actions_log_file)
+    baseline=$(jq -cs . "$ledger")
+    for filter in \
+        '.[-1].evidence = ""' \
+        '.[-1].resolves = (.[-1].resolves | sub(".$"; "x"))' \
+        '.[-1].resolves |= (.[0:-1] + (if endswith("0") then "1" else "0" end))' \
+        '.[-1].resolves_position = 1' \
+        '.[-1].run_id = "unrelated-run"' \
+        '.[-1].status = "retry_allowed"' \
+        '. + [.[-1]]'; do
+        run_with_input "$baseline" jq -c "$filter | .[]" > "$ledger" || return 1
+        assert_exit_code 3 "Malformed or repeated resolution is rejected by native inspection" _run_action_recovery_cli "$env_root" review --actions --json
+        assert_exit_code 1 "Malformed resolution cannot authorize a remote replay" execute_gh_actions owner/repo "$env_root/plan.json"
+    done
+    assert_equals 1 "$(_gh_mutation_count)" "No corrupt resolution adds another remote mutation"
+    run_with_input "$baseline" jq -c '.[]' > "$ledger"
+    assert_exit_code 0 "Untampered resolution history remains readable" read_gh_action_ledger
+    assert_exit_code 0 "Untampered applied resolution suppresses the duplicate" execute_gh_actions owner/repo "$env_root/plan.json"
+    export PATH="$old_path"
+}
+
+test_action_recovery_atomic_failure_keeps_unresolved() {
+    local env_root old_path="$PATH" receipt_id before
+    env_root=$(create_test_env)
+    export RU_STATE_DIR="$env_root/state/ru" GH_LOG="$env_root/gh.log"
+    : > "$GH_LOG"
+    _write_mock_gh "$env_root/bin" effect_then_timeout
+    _write_receipt_mv_failure "$env_root/bin"
+    export PATH="$env_root/bin:$PATH"
+    printf '%s\n' '{"run_id":"recovery-write-run","gh_actions":[{"op":"comment","target":"issue#42","body":"Verified fix"}]}' > "$env_root/plan.json"
+    execute_gh_actions owner/repo "$env_root/plan.json" >/dev/null 2>&1 || true
+    receipt_id=$(get_unresolved_gh_actions | jq -r '.[0].receipt_id')
+    before=$(cat "$(get_gh_actions_log_file)")
+    export GH_RECEIPT_FAIL_STATUS=resolved_not_applied
+    assert_exit_code 3 "Native recovery reports a failed atomic publication" \
+        _run_action_recovery_cli "$env_root" review --resolve-action="$receipt_id" --outcome=not-applied --evidence=verified --json
+    assert_equals "$before" "$(cat "$(get_gh_actions_log_file)")" "Failed reconciliation retains the original unresolved evidence"
+    assert_exit_code 1 "Failed reconciliation cannot permit replay" execute_gh_actions owner/repo "$env_root/plan.json"
+    assert_equals 1 "$(_gh_mutation_count)" "Receipt publication failure does not submit another mutation"
+    assert_file_not_exists "$RU_STATE_DIR/review.lock.info" "Failed reconciliation releases the review lock"
+    assert_exit_code 0 "Failed reconciliation releases the ledger lock" test ! -d "$(get_gh_actions_log_file).lock.d"
+    export PATH="$old_path"
+    unset GH_RECEIPT_FAIL_STATUS GH_REAL_MV
+}
+
+test_action_recovery_without_github_or_agent_binaries() {
+    local env_root old_path="$PATH" digest tool bin receipt_id inspect_code=0 resolve_code=0
+    env_root=$(create_test_env)
+    export RU_STATE_DIR="$env_root/state/ru"
+    digest=$(printf '%064d' 0)
+    record_gh_action_log owner/repo '{"op":"comment","target":"issue#42","body":"Pending"}' applying '' "$digest" '' offline-run || return 1
+    mkdir -p "$env_root/minimal-bin"
+    # Expose native shell/JSON/filesystem tools only. gh, git, ntm, tmux,
+    # claude and all test mutation fixtures are absent from this PATH.
+    for tool in awk basename bash cat chmod cut date dirname env grep head id jq \
+        kill ln mkdir mktemp mv printf pwd rm rmdir sed sha256sum shasum sleep sort tr uname uniq wc; do
+        bin=$(type -P "$tool" 2>/dev/null || true)
+        [[ -z "$bin" ]] || ln -s "$bin" "$env_root/minimal-bin/$tool"
+    done
+    export PATH="$env_root/minimal-bin"
+    assert_exit_code 1 "GitHub CLI is absent from the recovery environment" command -v gh
+    assert_exit_code 1 "NTM is absent from the recovery environment" command -v ntm
+    assert_exit_code 1 "tmux is absent from the recovery environment" command -v tmux
+    assert_exit_code 1 "Claude is absent from the recovery environment" command -v claude
+    _run_action_recovery_cli "$env_root" review --actions --json > "$env_root/offline-inspect.json" 2> "$env_root/offline-inspect.err" || inspect_code=$?
+    receipt_id=$(jq -r '.data.actions[0].receipt_id' "$env_root/offline-inspect.json")
+    _run_action_recovery_cli "$env_root" review --resolve-action="$receipt_id" --outcome=applied \
+        --evidence='Verified the completed operation independently' --json > "$env_root/offline-resolve.json" 2> "$env_root/offline-resolve.err" || resolve_code=$?
+    export PATH="$old_path"
+    assert_equals 0 "$inspect_code" "Native inspection succeeds with no GitHub or agent binaries"
+    assert_equals 0 "$resolve_code" "Native reconciliation succeeds with no GitHub or agent binaries"
+    assert_equals resolved_applied "$(jq -r '.data.resolution.status' "$env_root/offline-resolve.json")" "Dependency-free recovery records the verified outcome"
 }
 
 test_execute_gh_actions_happy_path_and_idempotent() {
@@ -902,6 +1123,12 @@ run_test test_action_equivalent_arguments_keep_unknown_outcome
 run_test test_action_argument_aliases_rejected_before_claim
 run_test test_action_legacy_alias_receipts_block_replay
 run_test test_action_concurrent_claims_mutate_only_once
+run_test test_action_recovery_cli_applied_deduplicates
+run_test test_action_recovery_not_applied_allows_one_new_attempt
+run_test test_action_recovery_cli_refuses_conflicts_and_live_review
+run_test test_action_recovery_validates_resolution_history
+run_test test_action_recovery_atomic_failure_keeps_unresolved
+run_test test_action_recovery_without_github_or_agent_binaries
 run_test test_execute_gh_actions_handles_errors
 
 # parse_gh_action_target tests

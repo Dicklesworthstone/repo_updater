@@ -1821,9 +1821,37 @@ A confirmed action receives an `ok` receipt and is skipped on later applications
 including a new review plan containing the same action. If the command fails or
 the completion receipt cannot be saved, the outcome may already have occurred
 on GitHub. The retained `applying` or `unknown` receipt blocks automatic replay.
-Inspect the remote issue or PR and the retained receipts before resolving that
-uncertainty; changing a run ID, annotation, or equivalent argument spelling does
-not authorize another attempt.
+Inspect outstanding receipts without contacting GitHub or starting an agent:
+
+```bash
+ru review --actions
+ru review --actions --json
+```
+
+Each entry includes its exact payload, original run, plan digest, candidate HEAD,
+and a stable receipt ID. Inspect the remote issue or PR to establish what actually
+happened, then record that verified outcome and supporting evidence:
+
+```bash
+ru review --resolve-action="$receipt_id" --outcome=applied \
+  --evidence="Verified the expected comment at https://github.com/owner/repo/issues/42#issuecomment-123"
+
+ru review --resolve-action="$receipt_id" --outcome=not-applied \
+  --evidence="Verified the request never reached GitHub and the expected change is absent"
+```
+
+These commands append an audited local resolution; they do not contact GitHub or
+execute another action. `applied` preserves duplicate suppression. `not-applied`
+allows a later normal `ru review --apply` to attempt the action after its usual
+approval and quality checks. Use it only after verifying the operation did not
+occur: a failed command alone does not establish that outcome.
+
+The ID binds the exact latest unresolved receipt, so an old ID cannot resolve a
+newer attempt. Resolutions preserve the original records and include the evidence,
+operator, and timestamp. Reconciliation refuses while another review is active,
+or when the ledger is invalid. Keep inspection/reconciliation separate from
+`--apply`, `--push`, `--resume`, and other review modes. Changing a run ID,
+annotation, or equivalent argument spelling does not authorize another attempt.
 
 **Action parsing:**
 

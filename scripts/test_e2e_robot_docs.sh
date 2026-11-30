@@ -486,6 +486,51 @@ PY
     cleanup_structured_conformance
 }
 
+test_actual_review_action_recovery_schemas() {
+    setup_structured_conformance
+    mkdir -p "$RU_STATE_DIR/review"
+    jq -nc --arg digest "$(printf '%064d' 0)" '
+        [42,43][] | {schema_version:1,ts:"2026-01-01T00:00:00Z",repo:"owner/repo",
+          action:({op:"comment",target:("issue#" + tostring),body:"Verified fix"} | tojson),
+          status:"unknown",message:"Remote outcome unconfirmed",run_id:"schema-recovery",
+          plan_digest:$digest,candidate_head:""}
+    ' > "$RU_STATE_DIR/review/gh-actions.jsonl"
+    assert_cli_schema review-action-receipts 0 review review --actions --json
+    local applied_id absent_id
+    applied_id=$(jq -r '.data.actions[0].receipt_id' "$E2E_LOG_DIR/review-action-receipts.stdout")
+    absent_id=$(jq -r '.data.actions[1].receipt_id' "$E2E_LOG_DIR/review-action-receipts.stdout")
+    assert_cli_schema review-action-applied 0 review review --resolve-action="$applied_id" \
+        --outcome=applied --evidence='Verified the exact comment at the remote' --json
+    assert_cli_schema review-action-absent 0 review review --resolve-action="$absent_id" \
+        --outcome=not-applied --evidence='Verified the request never reached the remote' --json
+    assert_cli_schema review-actions-resolved 0 review review --actions --json
+    assert_success "Both verified outcomes leave no unresolved receipts" \
+        jq -e '.data.unresolved_count == 0 and .data.actions == []' "$E2E_LOG_DIR/review-actions-resolved.stdout"
+    assert_file_not_exists "$E2E_LOG_DIR/gh_calls.log" "Schema recovery commands do not contact GitHub"
+
+    if ! check_schema_conformance_prereqs; then
+        fail "Recovery schema negative checks require jsonschema: $SCHEMA_CONFORMANCE_PREREQS_ERROR"
+    elif python3 - "$E2E_LOG_DIR/schema.stdout" "$E2E_LOG_DIR/review-action-receipts.stdout" "$E2E_LOG_DIR/review-action-applied.stdout" <<'PY'
+import copy, json, sys
+from jsonschema import Draft202012Validator, FormatChecker
+schema, inspection, resolution = [json.load(open(path)) for path in sys.argv[1:]]
+validator = Draft202012Validator(schema["data"]["content"], format_checker=FormatChecker())
+mutants = [copy.deepcopy(inspection), copy.deepcopy(inspection), copy.deepcopy(resolution), copy.deepcopy(resolution)]
+del mutants[0]["data"]["actions"][0]["receipt_id"]
+mutants[1]["data"]["actions"][0]["status"] = "ok"
+del mutants[2]["data"]["resolution"]["evidence"]
+mutants[3]["data"]["outcome"] = "not-applied"
+for result in mutants:
+    assert list(validator.iter_errors(result)), result
+PY
+    then
+        pass "Recovery schemas reject missing receipt evidence and contradictory outcomes"
+    else
+        fail "Recovery schemas accepted invalid actual-output mutations"
+    fi
+    cleanup_structured_conformance
+}
+
 # A real fork one commit behind its upstream: each fork command and
 # commit-sweep must validate against its own advertised data schema, and the
 # schema must reject a fork-sync result that drops its per-repo outcomes.
@@ -1115,6 +1160,7 @@ run_test test_version_matches
 run_test test_actual_empty_and_failure_schemas
 run_test test_configured_read_failure_schemas
 run_test test_actual_config_command_schemas
+run_test test_actual_review_action_recovery_schemas
 run_test test_actual_fork_schemas
 run_test test_actual_populated_and_dry_schemas
 run_test test_structured_workflow_source_api

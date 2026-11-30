@@ -9606,6 +9606,10 @@ REVIEW OPTIONS:
     --skip-days=N        Skip repos reviewed within N days (default: 7)
     --dry-run            Discovery only, don'\''t start sessions
     --status             Show review lock/checkpoint status and exit
+    --actions            Inspect unresolved GitHub action receipts and exit
+    --resolve-action=ID  Resolve one exact outstanding receipt locally
+    --outcome=RESULT     Verified outcome: applied or not-applied
+    --evidence=TEXT      Required explanation of the verified remote outcome
     --resume             Resume interrupted review from checkpoint
     --push               Allow pushing changes (with --apply)
     --auto-answer=POLICY Auto-answer policy in non-interactive mode (auto|skip|fail)
@@ -9672,6 +9676,7 @@ EXAMPLES:
     ru import my_repos.txt  Import repos from file (auto-detects visibility)
     ru review --dry-run  Discover issues/PRs without starting reviews
     ru review --status   Show review lock/checkpoint status
+    ru review --actions  Inspect GitHub actions needing reconciliation
     ru review            Start AI-assisted review of issues/PRs
     ru review --apply    Execute approved changes from plan
     ru review --basic    Answer queued review questions
@@ -11927,7 +11932,7 @@ parse_args() {
     local scan_i command_seen=false
     for ((scan_i = 0; scan_i < ${#scan_args[@]}; scan_i++)); do
         case "${scan_args[scan_i]}" in
-            --format|--dir|--timeout|--parallel|-j|--group|--set|--mode|--repos|--skip-days|--priority|--max-repos|--max-runtime|--max-questions|--invalidate-cache|--auto-answer|--org|--user|--limit)
+            --format|--dir|--timeout|--parallel|-j|--group|--set|--mode|--repos|--skip-days|--priority|--max-repos|--max-runtime|--max-questions|--invalidate-cache|--auto-answer|--resolve-action|--outcome|--evidence|--org|--user|--limit)
                 ((scan_i++))
                 ;;
             sync|status|init|add|remove|list|doctor|self-update|config|prune|import|review|agent-sweep|ai-sync|dep-update|robot-docs|fork-status|fork-sync|fork-clean|commit-sweep)
@@ -12286,6 +12291,14 @@ parse_args() {
                     exit 4
                 fi
                 ;;
+            --actions|--resolve-action=*|--outcome=*|--evidence=*)
+                if [[ "$COMMAND" != review ]]; then
+                    log_error "Unknown option for $COMMAND: $1"
+                    exit 4
+                fi
+                ARGS+=("$1")
+                shift
+                ;;
             --plan|--apply|--push|--dashboard|--analytics|--basic|--status|--mode=*|--repos=*|--skip-days=*|--priority=*|--max-repos=*|--max-runtime=*|--max-questions=*|--invalidate-cache=*|--auto-answer=*)
                 if [[ "$COMMAND" == "review" || "$COMMAND" == "agent-sweep" ]]; then
                     ARGS+=("$1")
@@ -12347,7 +12360,7 @@ parse_args() {
                     exit 4
                 fi
                 ;;
-            --mode|--repos|--skip-days|--priority|--max-repos|--max-runtime|--max-questions|--invalidate-cache|--auto-answer)
+            --mode|--repos|--skip-days|--priority|--max-repos|--max-runtime|--max-questions|--invalidate-cache|--auto-answer|--resolve-action|--outcome|--evidence)
                 if [[ "$COMMAND" == "review" ]] || { [[ "$1" == "--repos" ]] && [[ "$COMMAND" == "agent-sweep" || "$COMMAND" == "fork-status" || "$COMMAND" == "fork-sync" || "$COMMAND" == "fork-clean" || "$COMMAND" == "commit-sweep" ]]; }; then
                     if [[ $# -lt 2 ]]; then
                         log_error "$1 requires a value"
@@ -21680,6 +21693,10 @@ parse_review_args() {
     REVIEW_PARALLEL=4            # concurrent sessions
     REVIEW_DRY_RUN="false"       # discovery only
     REVIEW_STATUS="false"        # status only, no discovery/sessions
+    REVIEW_ACTIONS="false"       # inspect unresolved GitHub receipts only
+    REVIEW_RESOLVE_ACTION=""     # exact outstanding receipt ID
+    REVIEW_ACTION_OUTCOME=""     # operator-confirmed applied or not-applied
+    REVIEW_ACTION_EVIDENCE=""    # retained explanation of the verified outcome
     REVIEW_ANALYTICS="false"     # show analytics dashboard
     REVIEW_BASIC_TUI="false"     # basic gum/ANSI TUI for questions
     REVIEW_DASHBOARD="false"     # interactive review dashboard TUI
@@ -21696,7 +21713,21 @@ parse_review_args() {
     REVIEW_NON_INTERACTIVE="${NON_INTERACTIVE:-false}"
     REVIEW_NON_INTERACTIVE_POLICY="auto"
 
+    local -A receipt_options_seen=()
+    local receipt_option receipt_option_count=0
     for arg in "${ARGS[@]}"; do
+        case "$arg" in
+            --actions|--resolve-action=*|--outcome=*|--evidence=*)
+                receipt_option="${arg%%=*}"
+                if [[ -n "${receipt_options_seen[$receipt_option]:-}" ]]; then
+                    log_error "Duplicate action recovery option: $receipt_option"
+                    emit_command_refusal review conflicting_options 4
+                    exit 4
+                fi
+                receipt_options_seen["$receipt_option"]=true
+                receipt_option_count=$((receipt_option_count + 1))
+                ;;
+        esac
         case "$arg" in
             --plan)
                 REVIEW_MODE="plan"
@@ -21765,6 +21796,18 @@ parse_review_args() {
             --status)
                 REVIEW_STATUS="true"
                 ;;
+            --actions)
+                REVIEW_ACTIONS="true"
+                ;;
+            --resolve-action=*)
+                REVIEW_RESOLVE_ACTION="${arg#--resolve-action=}"
+                ;;
+            --outcome=*)
+                REVIEW_ACTION_OUTCOME="${arg#--outcome=}"
+                ;;
+            --evidence=*)
+                REVIEW_ACTION_EVIDENCE="${arg#--evidence=}"
+                ;;
             --resume)
                 # shellcheck disable=SC2034  # Used by later phases
                 REVIEW_RESUME="true"
@@ -21817,6 +21860,29 @@ parse_review_args() {
                 ;;
         esac
     done
+
+    if [[ "$receipt_option_count" -gt 0 ]]; then
+        for arg in "${ARGS[@]}"; do
+            case "$arg" in
+                --actions|--resolve-action=*|--outcome=*|--evidence=*|--json|--verbose|--quiet|-q|--non-interactive) ;;
+                *)
+                    log_error "Action inspection and reconciliation cannot be combined with $arg"
+                    emit_command_refusal review conflicting_options 4
+                    exit 4
+                    ;;
+            esac
+        done
+        if [[ "$REVIEW_RESUME" == true ]] ||
+           { [[ "$REVIEW_ACTIONS" == true ]] && [[ "$receipt_option_count" -ne 1 ]]; } ||
+           { [[ "$REVIEW_ACTIONS" != true ]] &&
+             { [[ ! "$REVIEW_RESOLVE_ACTION" =~ ^[1-9][0-9]*-[0-9a-f]{64}$ ]] ||
+               [[ "$REVIEW_ACTION_OUTCOME" != applied && "$REVIEW_ACTION_OUTCOME" != not-applied ]] ||
+               [[ "$REVIEW_ACTION_EVIDENCE" != *[![:space:]]* ]]; }; }; then
+            log_error "Use --actions alone, or --resolve-action=ID --outcome=applied|not-applied --evidence=TEXT"
+            emit_command_refusal review invalid_action_resolution 4
+            exit 4
+        fi
+    fi
 }
 
 #------------------------------------------------------------------------------
@@ -24657,6 +24723,62 @@ cmd_review_status() {
     return 0
 }
 
+# Receipt inspection and reconciliation are local recovery operations. They
+# remain available with expired GitHub credentials or no agent/session driver.
+cmd_review_actions() {
+    if ! command -v jq &>/dev/null; then
+        log_error "jq is required to inspect or reconcile GitHub action receipts"
+        emit_command_refusal review missing_jq 3
+        return 3
+    fi
+    local log_file data pending count resolution result_code=0
+    log_file=$(get_gh_actions_log_file) || return 3
+    if [[ "$REVIEW_ACTIONS" == true ]]; then
+        if ! pending=$(get_unresolved_gh_actions); then
+            emit_command_refusal review invalid_action_ledger 3
+            return 3
+        fi
+        count=$(run_with_input "$pending" jq 'length') || return 3
+        data=$(jq -nc --arg path "$log_file" --argjson pending "$pending" \
+            '{mode:"actions",ledger_file:$path,unresolved_count:($pending | length),actions:$pending}') || return 3
+        if [[ "$JSON_OUTPUT" == true ]]; then
+            emit_structured "$(build_json_envelope review "$data" '{"exit_code":0}')"
+        else
+            log_step "Unresolved GitHub actions: $count"
+            run_with_input "$pending" jq -r '.[] |
+                "Receipt: \(.receipt_id)\n  Repository: \(.repo)\n  Status: \(.status) at \(.ts)\n  Run: \(.run_id // "legacy")\n  Plan: \(.plan_digest // "unavailable")\n  Candidate: \(.candidate_head // "unavailable")\n  Action: \(.action | tojson)\n"' >&2 || return 3
+            if [[ "$count" -gt 0 ]]; then
+                log_info "Inspect the remote outcome, then use --resolve-action=ID --outcome=applied|not-applied --evidence=TEXT"
+            fi
+        fi
+        return 0
+    fi
+
+    # Review holds this lock throughout remote mutations. Resolving an intent
+    # while its original command is still running could authorize a duplicate.
+    resolution=$(
+        REVIEW_MODE=resolve-action
+        acquire_review_lock || exit 1
+        trap release_review_lock EXIT
+        resolve_gh_action_receipt "$REVIEW_RESOLVE_ACTION" "$REVIEW_ACTION_OUTCOME" "$REVIEW_ACTION_EVIDENCE"
+    ) || result_code=$?
+    if [[ "$result_code" -ne 0 ]]; then
+        emit_command_refusal review action_resolution_refused "$result_code"
+        return "$result_code"
+    fi
+    data=$(run_with_input "$resolution" jq -c --arg path "$log_file" --arg outcome "$REVIEW_ACTION_OUTCOME" \
+        '{mode:"resolve-action",ledger_file:$path,outcome:$outcome,resolution:(. | .action |= fromjson)}') || return 3
+    if [[ "$JSON_OUTPUT" == true ]]; then
+        emit_structured "$(build_json_envelope review "$data" '{"exit_code":0}')"
+    else
+        log_success "Recorded $REVIEW_ACTION_OUTCOME for GitHub action receipt $REVIEW_RESOLVE_ACTION"
+        if [[ "$REVIEW_ACTION_OUTCOME" == not-applied ]]; then
+            log_info "A future normal review --apply may retry this action after its approval and quality checks"
+        fi
+    fi
+    return 0
+}
+
 #------------------------------------------------------------------------------
 # cmd_review: Review GitHub issues and PRs using Claude Code
 #------------------------------------------------------------------------------
@@ -24666,6 +24788,11 @@ cmd_review() {
 
     # Parse review-specific arguments
     parse_review_args
+
+    if [[ "$REVIEW_ACTIONS" == true || -n "$REVIEW_RESOLVE_ACTION" ]]; then
+        cmd_review_actions
+        return $?
+    fi
 
     if [[ "$REVIEW_STATUS" == "true" ]]; then
         cmd_review_status
@@ -28567,48 +28694,208 @@ canonicalize_gh_action() {
     ' 2>/dev/null
 }
 
+# A receipt ID includes its append position, so even two otherwise identical
+# attempts cannot share a resolution. Canonical JSON makes IDs stable across
+# harmless whitespace changes when the ledger is atomically rewritten.
+gh_action_receipt_id() {
+    local position="$1" receipt="$2" content result
+    [[ "$position" =~ ^[1-9][0-9]*$ ]] || return 1
+    content=$(run_with_input "$receipt" jq -ceS --argjson position "$position" \
+        '{position:$position,receipt:.}') || return 1
+    if command -v sha256sum >/dev/null 2>&1; then
+        result=$(printf '%s' "$content" | sha256sum) || return 1
+    elif command -v shasum >/dev/null 2>&1; then
+        result=$(printf '%s' "$content" | shasum -a 256) || return 1
+    else
+        log_error "GitHub action receipt IDs require sha256sum or shasum"
+        return 1
+    fi
+    printf '%s-%s\n' "$position" "${result%% *}"
+}
+
+# Read one immutable ledger snapshot. Every resolution must refer to the latest
+# unresolved receipt for the same effective action, with its exact identity.
+# Both execution and operator recovery use this validator; malformed recovery
+# records must never make an uncertain remote operation eligible for replay.
+read_gh_action_ledger() {
+    local log_file identity_filter receipts resolution position original expected
+    log_file=$(get_gh_actions_log_file) || return 1
+    [[ -e "$log_file" || -L "$log_file" ]] || { printf '[]\n'; return 0; }
+    if [[ ! -f "$log_file" || -L "$log_file" ]]; then
+        log_error "GitHub action ledger is not a regular file: $log_file"
+        return 1
+    fi
+    identity_filter=$(gh_action_identity_filter) || return 1
+    if ! receipts=$(jq -ces "$identity_filter"'
+        def unresolved: IN("applying", "unknown", "failed");
+        def resolution: IN("resolved_applied", "resolved_not_applied");
+        def relevant: unresolved or resolution or . == "ok";
+        if all(.[];
+            type == "object" and
+            (.repo | type == "string" and length > 0) and
+            (.action | type == "string" and (fromjson | type == "object")) and
+            (.ts | type == "string" and length > 0) and
+            (.status | IN("applying", "unknown", "ok", "failed", "skipped", "blocked",
+                          "resolved_applied", "resolved_not_applied")) and
+            (if .status == "applying" or .status == "unknown" then
+                .schema_version == 1 and
+                (.plan_digest | type == "string" and test("^[0-9a-f]{64}$")) and
+                (.run_id | type == "string") and (.candidate_head | type == "string")
+             elif .status | resolution then
+                .schema_version == 1 and
+                (.resolves | type == "string" and test("^[1-9][0-9]*-[0-9a-f]{64}$")) and
+                (.resolves_position | type == "number" and . > 0 and . == floor) and
+                (.evidence | type == "string" and test("\\S") and (contains("\u0000") | not)) and
+                (.resolved_by | type == "string" and test("\\S")) and
+                (.run_id | type == "string") and (.plan_digest | type == "string") and
+                (.candidate_head | type == "string")
+             else true end))
+        then . as $receipts |
+            reduce to_entries[] as $row ({};
+                $row.value as $receipt |
+                ([$receipt.repo, ($receipt.action | fromjson | action_identity)] | tojson) as $key |
+                if $receipt.status | resolution then
+                    .[$key] as $previous |
+                    if $previous == null or ($previous.receipt.status | unresolved | not) or
+                       $receipt.resolves_position != $previous.position or
+                       $receipt.run_id != ($previous.receipt.run_id // "") or
+                       $receipt.plan_digest != ($previous.receipt.plan_digest // "") or
+                       $receipt.candidate_head != ($previous.receipt.candidate_head // "")
+                    then error("Resolution does not match the latest unresolved attempt") else . end
+                else . end |
+                if $receipt.status | relevant then
+                    .[$key] = {position:($row.key + 1),receipt:$receipt}
+                else . end) |
+            $receipts
+        else error("Invalid GitHub action receipt ledger") end
+    ' "$log_file" 2>/dev/null); then
+        log_error "Cannot validate GitHub action receipts: $log_file"
+        return 1
+    fi
+    while IFS= read -r resolution; do
+        position=$(run_with_input "$resolution" jq -r '.resolves_position') || return 1
+        original=$(run_with_input "$receipts" jq -c --argjson position "$position" '.[$position - 1]') || return 1
+        expected=$(gh_action_receipt_id "$position" "$original") || return 1
+        if [[ "$(run_with_input "$resolution" jq -r '.resolves')" != "$expected" ]]; then
+            log_error "GitHub action resolution does not match its retained receipt: $log_file"
+            return 1
+        fi
+    done < <(run_with_input "$receipts" jq -c '.[] | select(.status == "resolved_applied" or .status == "resolved_not_applied")')
+    printf '%s\n' "$receipts"
+}
+
+# Only unresolved latest attempts need operator decisions. Keep their original
+# plan/run/candidate and exact effective payload visible in both output modes.
+get_unresolved_gh_actions() {
+    local receipts="${1:-}" identity_filter pending row position receipt receipt_id result='[]' separator=""
+    [[ -n "$receipts" ]] || receipts=$(read_gh_action_ledger) || return 1
+    identity_filter=$(gh_action_identity_filter) || return 1
+    pending=$(run_with_input "$receipts" jq -c "$identity_filter"'
+        reduce to_entries[] as $row ({};
+            $row.value as $receipt |
+            if $receipt.status | IN("applying", "unknown", "ok", "failed", "resolved_applied", "resolved_not_applied") then
+                ([$receipt.repo, ($receipt.action | fromjson | action_identity)] | tojson) as $key |
+                .[$key] = {position:($row.key + 1),receipt:$receipt}
+            else . end) | [.[] | select(.receipt.status | IN("applying", "unknown", "failed"))] | sort_by(.position)
+    ') || return 1
+    while IFS= read -r row; do
+        position=$(run_with_input "$row" jq -r '.position') || return 1
+        receipt=$(run_with_input "$row" jq -c '.receipt') || return 1
+        receipt_id=$(gh_action_receipt_id "$position" "$receipt") || return 1
+        row=$(run_with_input "$receipt" jq -c --arg id "$receipt_id" --argjson position "$position" \
+            '. + {receipt_id:$id,record_position:$position} | .action |= fromjson') || return 1
+        result="${result%]}$separator$row]"
+        separator=,
+    done < <(run_with_input "$pending" jq -c '.[]')
+    printf '%s\n' "$result"
+}
+
+# Callers hold the ledger lock. Publish a new record without rewriting history
+# in place or exposing a partial append to readers.
+append_gh_action_receipt() {
+    local log_file="$1" entry="$2" tmp_file
+    tmp_file=$(mktemp "${log_file}.XXXXXX") || return 1
+    if [[ -f "$log_file" ]]; then
+        jq -c '.' "$log_file" > "$tmp_file" || return 1
+    fi
+    printf '%s\n' "$entry" >> "$tmp_file" || return 1
+    [[ ! -L "$log_file" && ( ! -e "$log_file" || -f "$log_file" ) ]] || return 1
+    mv -f -- "$tmp_file" "$log_file" || return 1
+    [[ -f "$log_file" && ! -L "$log_file" ]] || return 1
+    jq -e -s --argjson entry "$entry" '.[-1] == $entry' "$log_file" >/dev/null 2>&1
+}
+
+# This records an explicit operator conclusion, never a guess based on a failed
+# gh command. A not-applied resolution permits normal apply to claim a fresh
+# attempt; it neither invokes GitHub nor approves a plan or candidate.
+resolve_gh_action_receipt() {
+    local receipt_id="$1" outcome="$2" evidence="$3"
+    if [[ ! "$receipt_id" =~ ^[1-9][0-9]*-[0-9a-f]{64}$ ||
+          ( "$outcome" != applied && "$outcome" != not-applied ) ]] ||
+       ! run_with_input "$evidence" jq -Rse 'test("\\S") and (contains("\u0000") | not)' >/dev/null; then
+        log_error "Resolution requires an exact receipt ID, applied or not-applied outcome, and evidence"
+        return 4
+    fi
+    (
+        local log_file lock_dir owner_pid receipts pending receipt position actor entry
+        log_file=$(get_gh_actions_log_file) || exit 3
+        ensure_dir "$(dirname "$log_file")" || exit 3
+        lock_dir="${log_file}.lock.d"
+        if [[ -d "$lock_dir" ]] && IFS= read -r owner_pid < "$lock_dir/owner" &&
+           [[ "$owner_pid" =~ ^[1-9][0-9]*$ ]] && ! kill -0 "$owner_pid" 2>/dev/null; then
+            dir_lock_release "$lock_dir" || exit 3
+        fi
+        if ! dir_lock_acquire "$lock_dir" 5; then
+            log_error "Cannot lock GitHub action receipts: $log_file"
+            exit 1
+        fi
+        trap 'dir_lock_release "$lock_dir"' EXIT
+        receipts=$(read_gh_action_ledger) || exit 3
+        pending=$(get_unresolved_gh_actions "$receipts") || exit 3
+        if ! position=$(run_with_input "$pending" jq -er --arg id "$receipt_id" \
+            '.[] | select(.receipt_id == $id) | .record_position'); then
+            log_error "Unknown, stale, or already resolved GitHub action receipt: $receipt_id"
+            exit 4
+        fi
+        receipt=$(run_with_input "$receipts" jq -c --argjson position "$position" '.[$position - 1]') || exit 3
+        actor=$(id -un) || exit 3
+        entry=$(run_with_input "$receipt" jq -ce --arg id "$receipt_id" --argjson position "$position" \
+            --arg outcome "$outcome" --arg evidence "$evidence" --arg actor "$actor" \
+            --arg now "$(date -u +%Y-%m-%dT%H:%M:%SZ)" '
+            if [(.run_id // ""),(.plan_digest // ""),(.candidate_head // "")] | all(type == "string") then
+                {schema_version:1,ts:$now,repo,action,
+                 status:(if $outcome == "applied" then "resolved_applied" else "resolved_not_applied" end),
+                 message:"Operator reconciled remote outcome",run_id:(.run_id // ""),
+                 plan_digest:(.plan_digest // ""),candidate_head:(.candidate_head // ""),
+                 resolves:$id,resolves_position:$position,evidence:$evidence,resolved_by:$actor}
+            else error("Invalid identity metadata in unresolved receipt") end
+        ') || exit 3
+        append_gh_action_receipt "$log_file" "$entry" || exit 3
+        printf '%s\n' "$entry"
+    )
+}
+
 # Returns 0 for confirmed success, 1 for an unattempted action, 2 for an
 # unresolved remote outcome, and 3 when the receipt ledger cannot be trusted.
 # An unresolved payload remains blocked across changes of plan/run identity.
 gh_action_already_executed() {
     local repo_id="$1"
     local action_canon="$2"
-    local log_file action_status identity_filter
-    log_file=$(get_gh_actions_log_file) || return 3
+    local receipts action_status identity_filter
     action_canon=$(canonicalize_gh_action "$action_canon") || return 3
     identity_filter=$(gh_action_identity_filter) || return 3
-
-    [[ -e "$log_file" || -L "$log_file" ]] || return 1
-    if [[ ! -f "$log_file" || -L "$log_file" ]]; then
-        log_error "GitHub action ledger is not a regular file: $log_file"
-        return 3
-    fi
-
-    if ! action_status=$(jq -er -s \
+    receipts=$(read_gh_action_ledger) || return 3
+    if ! action_status=$(run_with_input "$receipts" jq -er \
         --arg repo "$repo_id" \
         --argjson action "$action_canon" \
-        "$identity_filter"'if all(.[];
-            type == "object" and
-            (.repo | type == "string" and length > 0) and
-            (.action | type == "string" and (fromjson | type == "object")) and
-            (.ts | type == "string" and length > 0) and
-            (.status | IN("applying", "unknown", "ok", "failed", "skipped", "blocked")) and
-            (if .status == "applying" or .status == "unknown" then
-                .schema_version == 1 and
-                (.plan_digest | type == "string" and test("^[0-9a-f]{64}$")) and
-                (.run_id | type == "string") and (.candidate_head | type == "string")
-             else true end))
-         then [.[] | select(.repo == $repo and (.action | fromjson | action_identity) == $action) |
-               select(.status | IN("applying", "unknown", "ok", "failed"))] |
-              if length == 0 then "new" else .[-1].status end
-         else error("Invalid GitHub action receipt ledger") end' \
-        "$log_file" 2>/dev/null); then
-        log_error "Cannot validate GitHub action receipts: $log_file"
+        "$identity_filter"'[.[] | select(.repo == $repo and (.action | fromjson | action_identity) == $action) |
+            select(.status | IN("applying", "unknown", "ok", "failed", "resolved_applied", "resolved_not_applied"))] |
+            if length == 0 then "new" else .[-1].status end' 2>/dev/null); then
         return 3
     fi
     case "$action_status" in
-        ok) return 0 ;;
-        new) return 1 ;;
+        ok|resolved_applied) return 0 ;;
+        new|resolved_not_applied) return 1 ;;
         applying|unknown|failed) return 2 ;;
         *) return 3 ;;
     esac
@@ -28634,7 +28921,7 @@ record_gh_action_log() {
     # A subshell confines the lock-release trap to this operation. Remote calls
     # run after the lock is released; a competing caller sees the saved intent.
     (
-        local state_dir log_file lock_dir owner_pid existing=0 entry tmp_file identity_filter
+        local state_dir log_file lock_dir owner_pid existing=0 entry identity_filter
         state_dir=$(get_review_state_dir) || exit 1
         ensure_dir "$state_dir" || exit 1
         log_file=$(get_gh_actions_log_file) || exit 1
@@ -28662,7 +28949,7 @@ record_gh_action_log() {
             jq -e -s --arg repo "$repo_id" --argjson action "$action_canon" \
                 --arg digest "$plan_digest" --arg head "$candidate_head" --arg run "$run_id" "$identity_filter"'
                 [.[] | select(.repo == $repo and (.action | fromjson | action_identity) == $action) |
-                 select(.status | IN("applying", "unknown", "ok", "failed"))] | .[-1] |
+                 select(.status | IN("applying", "unknown", "ok", "failed", "resolved_applied", "resolved_not_applied"))] | .[-1] |
                 .status == "applying" and .plan_digest == $digest and
                 .candidate_head == $head and .run_id == $run
             ' "$log_file" >/dev/null 2>&1 || exit 1
@@ -28674,17 +28961,7 @@ record_gh_action_log() {
             --arg head "$candidate_head" \
             '{schema_version:1,ts:$ts,repo:$repo,action:$action,status:$status,message:$message,
               run_id:$run,plan_digest:$digest,candidate_head:$head}') || exit 1
-        tmp_file=$(mktemp "${log_file}.XXXXXX") || exit 1
-        if [[ -f "$log_file" ]]; then
-            # Re-emit records separately, including an old final line that may
-            # lack a newline, without exposing a partially appended ledger.
-            jq -c '.' "$log_file" > "$tmp_file" || exit 1
-        fi
-        printf '%s\n' "$entry" >> "$tmp_file" || exit 1
-        [[ ! -L "$log_file" && ( ! -e "$log_file" || -f "$log_file" ) ]] || exit 1
-        mv -f -- "$tmp_file" "$log_file" || exit 1
-        [[ -f "$log_file" && ! -L "$log_file" ]] || exit 1
-        jq -e -s --argjson entry "$entry" '.[-1] == $entry' "$log_file" >/dev/null 2>&1
+        append_gh_action_receipt "$log_file" "$entry"
     )
 }
 
@@ -28982,7 +29259,7 @@ execute_gh_actions() {
                 continue
                 ;;
             11)
-                log_error "Unresolved prior GitHub action for $repo_id $op $target; inspect the remote outcome and retained receipts before retrying"
+                log_error "Unresolved prior GitHub action for $repo_id $op $target; use ru review --actions to inspect and reconcile the retained receipt"
                 any_failed=true
                 continue
                 ;;
@@ -30734,6 +31011,10 @@ _robot_docs_commands() {
         {"flag": "--skip-days=N", "description": "Skip recently reviewed repos (default: 7)"},
         {"flag": "--dry-run", "description": "Discovery only"},
         {"flag": "--status", "description": "Show review lock/checkpoint status"},
+        {"flag": "--actions", "description": "Inspect unresolved GitHub action receipts without contacting GitHub or starting agents"},
+        {"flag": "--resolve-action=ID", "description": "Reconcile one exact outstanding receipt locally; requires --outcome and --evidence"},
+        {"flag": "--outcome=RESULT", "description": "Verified remote outcome: applied or not-applied; does not execute an action"},
+        {"flag": "--evidence=TEXT", "description": "Required explanation retained with the operator resolution"},
         {"flag": "--resume", "description": "Resume interrupted review"},
         {"flag": "--push", "description": "Allow pushing changes (with --apply)"},
         {"flag": "--auto-answer=POLICY", "description": "Auto-answer policy in non-interactive mode (auto|skip|fail)"},
@@ -31176,11 +31457,30 @@ _robot_docs_schemas() {
       }
     },
     "review": {
-      "description":"Status, discovery, analytics, orchestration and application payloads",
+      "description":"Status, discovery, analytics, orchestration, application and GitHub action recovery payloads",
       "data_schema":{
         "type":"object",
         "oneOf":[
           {"required":["mode","lock","checkpoint","state"],"properties":{"mode":{"const":"status"},"lock":{"type":"object","required":["supported","held","info_file_exists","info"],"properties":{"supported":{"type":"boolean"},"held":{"type":["boolean","null"]},"info_file_exists":{"type":"boolean"},"info":{"type":"object"}}},"checkpoint":{"type":"object","required":["exists","repos_total","repos_completed","repos_pending","questions_pending"],"properties":{"exists":{"type":"boolean"},"repos_total":{"type":["integer","null"]},"repos_completed":{"type":["integer","null"]},"repos_pending":{"type":["integer","null"]},"questions_pending":{"type":["integer","null"]}}},"state":{"type":"object","required":["exists"],"properties":{"exists":{"type":"boolean"}}}}},
+          {"required":["mode","ledger_file","unresolved_count","actions"],"properties":{
+            "mode":{"const":"actions"},"ledger_file":{"type":"string","minLength":1},"unresolved_count":{"type":"integer","minimum":0},
+            "actions":{"type":"array","items":{"type":"object","required":["receipt_id","record_position","repo","action","status","ts"],"properties":{
+              "receipt_id":{"type":"string","pattern":"^[1-9][0-9]*-[0-9a-f]{64}$"},"record_position":{"type":"integer","minimum":1},
+              "repo":{"type":"string","minLength":1},"action":{"type":"object"},"status":{"enum":["applying","unknown","failed"]},"ts":{"type":"string","minLength":1}
+            }}}
+          }},
+          {"required":["mode","ledger_file","outcome","resolution"],"properties":{
+            "mode":{"const":"resolve-action"},"ledger_file":{"type":"string","minLength":1},"outcome":{"enum":["applied","not-applied"]},
+            "resolution":{"type":"object","required":["schema_version","ts","repo","action","status","run_id","plan_digest","candidate_head","resolves","resolves_position","evidence","resolved_by"],"properties":{
+              "schema_version":{"const":1},"ts":{"type":"string","format":"date-time"},"repo":{"type":"string","minLength":1},"action":{"type":"object"},
+              "status":{"enum":["resolved_applied","resolved_not_applied"]},"run_id":{"type":"string"},"plan_digest":{"type":"string"},"candidate_head":{"type":"string"},
+              "resolves":{"type":"string","pattern":"^[1-9][0-9]*-[0-9a-f]{64}$"},"resolves_position":{"type":"integer","minimum":1},
+              "evidence":{"type":"string","pattern":"\\S"},"resolved_by":{"type":"string","pattern":"\\S"}
+            }}
+          },"oneOf":[
+            {"properties":{"outcome":{"const":"applied"},"resolution":{"properties":{"status":{"const":"resolved_applied"}}}}},
+            {"properties":{"outcome":{"const":"not-applied"},"resolution":{"properties":{"status":{"const":"resolved_not_applied"}}}}}
+          ]},
           {"required":["mode","run_id","summary","items"],"properties":{"mode":{"const":"discovery"},"run_id":{"type":"string"},"summary":{"type":"object","required":["items_found","by_type"],"properties":{"items_found":{"type":"integer","minimum":0},"by_type":{"type":"object"}}},"items":{"type":"array","items":{"type":"object"}}}},
           {"required":["mode","period","metrics"],"properties":{"mode":{"const":"analytics"},"period":{"type":"string"},"metrics":{"type":["object","null"]}}},
           {"required":["mode","run_id","dry_run","summary","results","error"],"properties":{"mode":{"const":"apply"},"run_id":{"type":"string"},"dry_run":{"type":"boolean"},"summary":{"type":"object","required":["total","succeeded","failed"]},"results":{"type":"array"},"error":{"type":["string","null"]}}},
