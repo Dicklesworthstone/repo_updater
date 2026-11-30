@@ -7309,8 +7309,74 @@ filter_sweep_completed_repos() {
 #------------------------------------------------------------------------------
 # AGENT-SWEEP ARTIFACT CAPTURE
 # Functions for capturing debugging artifacts (git state, pane output, etc.)
-# Artifacts are stored under: $RUN_ARTIFACTS_DIR/<repo_name>/
+# Artifacts are stored under: $RUN_ARTIFACTS_DIR/<checkout_key>/<repo_name>/
 #------------------------------------------------------------------------------
+
+# Resolve a configured target to its physical Git worktree root. Git accepts
+# any child directory for -C, but a child must not authorize work on its parent.
+agent_sweep_repo_root() {
+    local repo_path="${1:-}" physical root
+    [[ -n "$repo_path" && -d "$repo_path" ]] || {
+        log_error "Agent-sweep target is not a directory: $repo_path"
+        return 1
+    }
+    physical=$(cd -- "$repo_path" && pwd -P) || return 1
+    root=$(git -C "$physical" rev-parse --show-toplevel 2>/dev/null) || {
+        log_error "Agent-sweep target is not a Git worktree: $repo_path"
+        return 1
+    }
+    if [[ ! "$physical" -ef "$root" ]]; then
+        log_error "Agent-sweep target must be the worktree root: $repo_path (root: $root)"
+        return 1
+    fi
+    printf '%s\n' "$physical"
+}
+
+# Resolve the worktree-specific Git directory, not the shared common directory.
+agent_sweep_repo_git_dir() {
+    local git_dir
+    git_dir=$(git -C "${1:-}" rev-parse --absolute-git-dir) || return 1
+    (cd -- "$git_dir" && pwd -P)
+}
+
+# Git is already required. Hashing stdin without -w adds no object and gives
+# sessions, artifacts, and backup refs the same stable checkout identity.
+agent_sweep_repo_key() {
+    local root git_dir key
+    root=$(agent_sweep_repo_root "${1:-}") || return 1
+    git_dir=$(agent_sweep_repo_git_dir "$root") || return 1
+    key=$(printf '%s\0%s' "$root" "$git_dir" | git -C "$root" hash-object --stdin) || return 1
+    [[ "$key" =~ ^([a-f0-9]{40}|[a-f0-9]{64})$ ]] || return 1
+    printf '%s\n' "$key"
+}
+
+# Reject ambiguous work before agents or a fresh journal can be started.
+# -ef also detects filesystem aliases whose physical path strings differ.
+agent_sweep_validate_targets() {
+    local -n targets_ref=$1
+    local -a roots=() git_dirs=() specs=()
+    local spec path root git_dir prior_root i
+    for spec in ${targets_ref[@]+"${targets_ref[@]}"}; do
+        path=$(repo_spec_to_path "$spec") || return 1
+        # Missing saved targets remain ordinary preflight failures; they
+        # cannot alias an existing worktree's index.
+        [[ -d "$path" ]] || continue
+        root=$(agent_sweep_repo_root "$path") || return 1
+        git_dir=$(agent_sweep_repo_git_dir "$root") || return 1
+        i=0
+        for prior_root in ${roots[@]+"${roots[@]}"}; do
+            if [[ "$root" -ef "$prior_root" || "$git_dir" -ef "${git_dirs[i]}" ]]; then
+                log_error "Agent-sweep targets refer to the same checkout: '${specs[i]}' and '$spec' ($root)"
+                return 1
+            fi
+            i=$((i + 1))
+        done
+        roots+=("$root")
+        git_dirs+=("$git_dir")
+        specs+=("$spec")
+    done
+    return 0
+}
 
 # Set up artifact directory for a specific repo.
 # Usage: setup_repo_artifact_dir repo_path
@@ -7326,12 +7392,13 @@ setup_repo_artifact_dir() {
         return 1
     }
 
-    # Derive repo name from path (last component)
-    local repo_name
-    repo_name=$(basename "$repo_path")
+    local root repo_name repo_key
+    root=$(agent_sweep_repo_root "$repo_path") || return 1
+    repo_name=$(basename "$root")
+    repo_key=$(agent_sweep_repo_key "$root") || return 1
 
-    CURRENT_REPO_ARTIFACT_DIR="${RUN_ARTIFACTS_DIR}/${repo_name}"
-    ensure_dir "$CURRENT_REPO_ARTIFACT_DIR"
+    CURRENT_REPO_ARTIFACT_DIR="${RUN_ARTIFACTS_DIR}/${repo_key}/${repo_name}"
+    ensure_dir "$CURRENT_REPO_ARTIFACT_DIR" || return 1
     echo "$CURRENT_REPO_ARTIFACT_DIR"
 }
 
@@ -28653,6 +28720,15 @@ cmd_agent_sweep() {
     done
     log_verbose "Found ${#dirty_repos[@]} repositories with uncommitted changes"
 
+    # Resume validates all original targets, including completed entries, so
+    # a prior success cannot hide a second alias of the same checkout.
+    local target_set=dirty_repos
+    [[ "$resume" != true ]] || target_set=SWEEP_REPOS
+    if ! agent_sweep_validate_targets "$target_set"; then
+        release_lock
+        return 4
+    fi
+
     # Handle empty case
     if [[ ${#dirty_repos[@]} -eq 0 ]]; then
         if [[ "$restart" == true && "$dry_run" != true && -f "$state_dir/state.json" ]]; then
@@ -28982,7 +29058,7 @@ run_parallel_agent_sweep() {
 
 run_single_agent_workflow() {
     local repo_spec="$1"
-    local rn rp start_time exec_mode with_release
+    local rn rp repo_key start_time exec_mode with_release
     rn=$(get_repo_name "$repo_spec")
     rp=$(repo_spec_to_path "$repo_spec")
     start_time=$(date +%s)
@@ -28998,6 +29074,8 @@ run_single_agent_workflow() {
         write_result "$rn" "preflight" "failed" 0 "repo path not found" "$rp"
         return 1
     fi
+    rp=$(agent_sweep_repo_root "$rp") || return 1
+    repo_key=$(agent_sweep_repo_key "$rp") || return 1
     if [[ "$SWEEP_RESUMING" == true ]] && ! has_uncommitted_changes "$rp"; then
         log_error "Unfinished work for $rn is already clean; inspect its retained commit/release artifacts before restarting"
         write_result "$rn" resume failed 0 "unfinished clean repository requires phase recovery" "$rp"
@@ -29028,9 +29106,23 @@ run_single_agent_workflow() {
     fi
 
     local artifact_dir=""
-    artifact_dir=$(setup_repo_artifact_dir "$rp" 2>/dev/null || true)
-    if [[ -n "$artifact_dir" ]]; then
+    artifact_dir=$(setup_repo_artifact_dir "$rp") || {
+        log_error "Could not initialize checkout artifacts for $rn"
+        return 1
+    }
+    if [[ -n "$artifact_dir" && ! -f "${artifact_dir}/git_before.txt" ]]; then
         capture_git_state "$rp" "${artifact_dir}/git_before.txt" || true
+    fi
+
+    # Linked worktrees share refs. Keep each checkout's original anchor before
+    # hooks or agents can change it, and never move it forward on a retry.
+    local backup_ref="refs/agent-sweep/pre-run-${RUN_ID:-unknown}-${repo_key}"
+    if ! git -C "$rp" show-ref --verify --quiet "$backup_ref"; then
+        if ! git -C "$rp" update-ref -m "agent-sweep backup before run ${RUN_ID:-unknown}" \
+            "$backup_ref" HEAD ""; then
+            log_error "Could not preserve the pre-run anchor for $rn"
+            return 1
+        fi
     fi
 
     # Optional pre-hook
@@ -29051,10 +29143,6 @@ run_single_agent_workflow() {
         fi
     fi
 
-    # Backup ref before any changes
-    git -C "$rp" update-ref -m "agent-sweep backup before run ${RUN_ID:-unknown}" \
-        "refs/agent-sweep/pre-run-${RUN_ID:-unknown}" HEAD 2>/dev/null || true
-
     # Session cleanup helper (honor keep-sessions flags)
     _maybe_kill_session() {
         local session_name="$1"
@@ -29072,8 +29160,9 @@ run_single_agent_workflow() {
     # Spawn session
     agent_sweep_check_cancelled "$rp" || return 1
     progress_update_phase "spawn"
-    local session_name
-    session_name="ru_sweep_$(sanitize_session_name "$rn")_$$"
+    local session_name session_label
+    session_label=$(sanitize_session_name "$rn")
+    session_name="ru_sweep_${session_label:0:24}_${repo_key}_$$"
     local spawn_result spawn_exit
     if spawn_result=$(ntm_spawn_session "$session_name" "$rp"); then
         spawn_exit=0

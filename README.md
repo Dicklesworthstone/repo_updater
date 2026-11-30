@@ -2283,6 +2283,10 @@ Each repository goes through a structured three-phase workflow that separates pl
 
 ### Preflight Checks
 
+Each selected target must be the root of its Git worktree. Targets that share
+the same physical root or per-worktree Git directory are rejected before agents
+start. Linked worktrees with separate indices are allowed.
+
 Before spawning an agent, each repository undergoes preflight validation:
 
 | Check | Reason | Skip Reason |
@@ -2508,6 +2512,12 @@ not implemented; a clean worktree is not accepted as proof of completion.
 `--dry-run`, including a leading global flag, previews the selected repositories
 without starting agents and does not require NTM or tmux.
 
+Sessions, artifacts, and backup refs use a stable checkout key derived from the
+physical worktree root and its Git directory. Repositories with the same name
+keep separate evidence. The initial Git snapshot and
+`refs/agent-sweep/pre-run-<run-id>-<checkout-key>` backup ref are preserved across
+retries.
+
 ```
 ~/.local/state/ru/
 ├── agent-sweep/
@@ -2518,6 +2528,7 @@ without starting agents and does not require NTM or tmux.
 │   │   └── pid               # Lock holder PID
 │   ├── locks/                # Coordination locks
 │   └── runs/<run-id>/        # Per-run artifacts
+│       └── <checkout-key>/<repo>/ # Git snapshots, plans, and session evidence
 └── logs/
     └── YYYY-MM-DD/
         ├── agent_sweep.log   # Main log
@@ -2588,8 +2599,8 @@ rm -rf ~/.local/state/ru/agent-sweep/instance.lock
 # List active sessions
 tmux list-sessions
 
-# Attach to specific session
-tmux attach -t ru-sweep-myrepo
+# Attach using the exact session name from the list above
+tmux attach -t SESSION_NAME
 ```
 
 </details>

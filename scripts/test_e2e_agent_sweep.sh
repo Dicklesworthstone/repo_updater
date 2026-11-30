@@ -427,6 +427,21 @@ test_agent_sweep_resume_retries_only_failed_targets() {
     assert_equals 4 "$exit_code" "resume rejects a changed execution policy"
     assert_equals "$journal_before" "$(cat "$state_dir/results.ndjson")" "a rejected resume leaves the journal unchanged"
 
+    # Completed entries still belong to the original scope. Turning one into
+    # an alias of the pending checkout must be caught before any agent call.
+    mv "$done_repo" "$E2E_TEMP_DIR/completed-checkout"
+    ln -s "$retry_repo" "$done_repo"
+    export NTM_MOCK_ARGS_LOG="$E2E_TEMP_DIR/resume-alias-agent-calls.log"
+    exit_code=0
+    "$E2E_RU_SCRIPT" agent-sweep --resume >/dev/null 2>"$E2E_TEMP_DIR/resume-alias.stderr" || exit_code=$?
+    assert_equals 4 "$exit_code" "resume checks completed targets for newly ambiguous aliases"
+    assert_true "grep -q 'same checkout' \"$E2E_TEMP_DIR/resume-alias.stderr\"" "resume identifies the original scope collision"
+    assert_true "[[ ! -s \"$NTM_MOCK_ARGS_LOG\" ]]" "resume rejects the alias before checking or starting NTM"
+    assert_equals "$journal_before" "$(cat "$state_dir/results.ndjson")" "scope rejection preserves all previous outcomes"
+    unset NTM_MOCK_ARGS_LOG
+    mv "$done_repo" "$E2E_TEMP_DIR/completed-alias"
+    mv "$E2E_TEMP_DIR/completed-checkout" "$done_repo"
+
     # The live config now names a different dirty repo. Resume must use the
     # original saved targets and restore apply/warn without requiring flags.
     unexpected_repo=$(create_dirty_repo unexpected)
@@ -578,6 +593,172 @@ test_agent_sweep_interrupt_drains_parallel_hooks() {
     log_test_pass "$test_name"
 }
 
+test_agent_sweep_parallel_checkout_identities() {
+    local test_name="agent-sweep: parallel sessions and artifacts identify the actual checkout"
+    log_test_start "$test_name"
+    e2e_setup
+    e2e_create_mock_ntm
+    e2e_init_ru
+    "$E2E_RU_SCRIPT" config --set LAYOUT=owner-repo >/dev/null 2>&1
+    local spec repo_dir
+    local -a specs=(alice/shared bob/shared alice/demo-one alice/demo_one)
+    for spec in "${specs[@]}"; do
+        repo_dir=$(create_dirty_repo "$spec")
+        git -C "$repo_dir" commit --quiet --allow-empty -m "fixture $spec"
+        git -C "$repo_dir" push --quiet origin HEAD 2>/dev/null
+        e2e_add_repo "$spec"
+    done
+    export NTM_MOCK_ARGS_LOG="$E2E_TEMP_DIR/ntm-calls.log"
+    local output exit_code=0
+    output=$("$E2E_RU_SCRIPT" agent-sweep -j2 --json 2>"$E2E_TEMP_DIR/identity.stderr") || exit_code=$?
+    assert_equals 0 "$exit_code" "all independent checkouts succeed in parallel"
+    assert_equals 4 "$(printf '%s\n' "$output" | jq '.data.repos | map(.session) | unique | length')" "equal and punctuation-normalized names have distinct sessions"
+    assert_equals 4 "$(sed -n 's/^--robot-spawn=\([^ ]*\).*/\1/p' "$NTM_MOCK_ARGS_LOG" | sort -u | wc -l | tr -d ' ')" "NTM receives four distinct spawn identities"
+    local run_dir before_file after_file artifact_dir session
+    run_dir=$(printf '%s\n' "$output" | jq -r .data.artifacts_dir)
+    assert_equals 4 "$(find "$run_dir" -type f -name git_before.txt | wc -l | tr -d ' ')" "each checkout has its own initial evidence"
+    for spec in "${specs[@]}"; do
+        repo_dir="$RU_PROJECTS_DIR/$spec"
+        before_file=$(find "$run_dir" -type f -name git_before.txt -exec grep -l -F "fixture $spec" {} +)
+        assert_true "[[ -f \"$before_file\" ]]" "$spec retains its own Git history"
+        artifact_dir="${before_file%/git_before.txt}"
+        after_file="$artifact_dir/git_after.txt"
+        assert_true "grep -q '$(git -C "$repo_dir" rev-parse HEAD)' \"$after_file\"" "$spec final evidence matches its own HEAD"
+        assert_equals modified.txt "$(jq -r '.commits[0].files[0]' "$artifact_dir/commit_plan.json")" "$spec has its own saved plan"
+        session=$(printf '%s\n' "$output" | jq -r --arg spec "$spec" '.data.repos[] | select(.name == $spec) | .session')
+        assert_equals "$session" "$(jq -r .session "$artifact_dir/spawn.json")" "$spec artifacts identify its own session"
+        assert_equals dirty "$(git -C "$repo_dir" show HEAD:modified.txt)" "$spec commits only its own requested file"
+    done
+    unset NTM_MOCK_ARGS_LOG
+    e2e_cleanup
+    log_test_pass "$test_name"
+}
+
+test_agent_sweep_refuses_ambiguous_checkout_scope() {
+    local test_name="agent-sweep: aliases, shared indices, and child directories cannot expand scope"
+    log_test_start "$test_name"
+    local mode
+    for mode in flat symlink shared-gitdir nested; do
+        e2e_setup
+        e2e_init_ru
+        stub_agent_tools
+        local repo_dir
+        repo_dir=$(create_dirty_repo real)
+        git -C "$repo_dir" add modified.txt
+        local head_before index_before diagnostic='same checkout'
+        head_before=$(git -C "$repo_dir" rev-parse HEAD)
+        index_before=$(git -C "$repo_dir" ls-files --stage)
+        case "$mode" in
+            flat)
+                printf 'alice/real\nbob/real\n' > "$RU_CONFIG_DIR/repos.d/public.txt"
+                ;;
+            symlink)
+                ln -s "$repo_dir" "$RU_PROJECTS_DIR/alias"
+                printf 'alice/real\nbob/alias\n' > "$RU_CONFIG_DIR/repos.d/public.txt"
+                ;;
+            shared-gitdir)
+                mkdir "$RU_PROJECTS_DIR/alias"
+                printf 'gitdir: %s/.git\n' "$repo_dir" > "$RU_PROJECTS_DIR/alias/.git"
+                printf 'initial\n' > "$RU_PROJECTS_DIR/alias/README.md"
+                printf 'different working bytes\n' > "$RU_PROJECTS_DIR/alias/modified.txt"
+                printf 'alice/real\nbob/alias\n' > "$RU_CONFIG_DIR/repos.d/public.txt"
+                ;;
+            nested)
+                mkdir "$repo_dir/child"
+                printf 'nested changes\n' > "$repo_dir/child/changed.txt"
+                printf 'alice/child in real\n' > "$RU_CONFIG_DIR/repos.d/public.txt"
+                diagnostic='worktree root'
+                ;;
+        esac
+        local output exit_code=0
+        output=$("$E2E_RU_SCRIPT" agent-sweep -j2 2>&1) || exit_code=$?
+        assert_equals 4 "$exit_code" "$mode scope is refused before execution"
+        assert_contains "$output" "$diagnostic" "$mode refusal explains the conflicting checkout"
+        assert_true "[[ ! -s \"$E2E_TEMP_DIR/agent_calls.log\" ]]" "$mode refusal occurs before any agent tool is called"
+        assert_equals "$head_before" "$(git -C "$repo_dir" rev-parse HEAD)" "$mode refusal preserves HEAD"
+        assert_equals "$index_before" "$(git -C "$repo_dir" ls-files --stage)" "$mode refusal preserves the staged index"
+        assert_true "[[ ! -f \"$XDG_STATE_HOME/ru/agent-sweep/results.ndjson\" ]]" "$mode refusal does not initialize a new journal"
+        e2e_cleanup
+    done
+    log_test_pass "$test_name"
+}
+
+test_agent_sweep_linked_worktree_anchors() {
+    local test_name="agent-sweep: linked worktrees keep independent sessions and backup anchors"
+    log_test_start "$test_name"
+    e2e_setup
+    e2e_create_mock_ntm
+    e2e_init_ru
+    "$E2E_RU_SCRIPT" config --set LAYOUT=owner-repo >/dev/null 2>&1
+    local source_repo first="$RU_PROJECTS_DIR/alice/shared" second="$RU_PROJECTS_DIR/bob/shared"
+    source_repo=$(create_dirty_repo source)
+    git -C "$source_repo" add modified.txt
+    git -C "$source_repo" commit --quiet -m 'Linked worktree fixture base'
+    git -C "$source_repo" push --quiet origin HEAD 2>/dev/null
+    local source_branch
+    source_branch=$(git -C "$source_repo" symbolic-ref --short HEAD)
+    mkdir -p "${first%/*}" "${second%/*}"
+    git -C "$source_repo" worktree add --quiet -b first-work "$first" HEAD
+    git -C "$source_repo" worktree add --quiet -b second-work "$second" HEAD
+    git -C "$first" branch --set-upstream-to="origin/$source_branch" >/dev/null
+    git -C "$second" commit --quiet --allow-empty -m 'Second worktree baseline'
+    git -C "$second" push --quiet -u origin HEAD 2>/dev/null
+    local first_head second_head
+    first_head=$(git -C "$first" rev-parse HEAD)
+    second_head=$(git -C "$second" rev-parse HEAD)
+    printf 'first worktree change\n' > "$first/modified.txt"
+    printf 'second worktree change\n' > "$second/modified.txt"
+    e2e_add_repo alice/shared
+    e2e_add_repo bob/shared
+    local output exit_code=0
+    output=$("$E2E_RU_SCRIPT" agent-sweep -j2 --json 2>"$E2E_TEMP_DIR/worktrees.stderr") || exit_code=$?
+    assert_equals 0 "$exit_code" "distinct linked worktree indices are allowed"
+    assert_equals 2 "$(printf '%s\n' "$output" | jq '.data.repos | map(.session) | unique | length')" "linked worktrees receive distinct sessions"
+    local run_id anchors
+    run_id=$(printf '%s\n' "$output" | jq -r .data.run_id)
+    anchors=$(git -C "$source_repo" for-each-ref --format='%(objectname)' "refs/agent-sweep/pre-run-$run_id-*")
+    assert_equals 2 "$(printf '%s\n' "$anchors" | wc -l | tr -d ' ')" "the shared ref store retains two separate anchors"
+    assert_contains "$anchors" "$first_head" "the first worktree keeps its initial HEAD"
+    assert_contains "$anchors" "$second_head" "the second worktree keeps its distinct initial HEAD"
+    assert_equals 'first worktree change' "$(git -C "$first" show HEAD:modified.txt)" "first worktree commits its own bytes"
+    assert_equals 'second worktree change' "$(git -C "$second" show HEAD:modified.txt)" "second worktree commits its own bytes"
+    e2e_cleanup
+    log_test_pass "$test_name"
+}
+
+test_agent_sweep_retry_preserves_initial_anchor() {
+    local test_name="agent-sweep: retry preserves the initial checkout anchor and evidence"
+    log_test_start "$test_name"
+    e2e_setup
+    e2e_create_mock_ntm spawn_fail
+    e2e_init_ru
+    local repo_dir initial_head
+    repo_dir=$(create_dirty_repo testrepo)
+    initial_head=$(git -C "$repo_dir" rev-parse HEAD)
+    e2e_add_repo example/testrepo
+    local state_dir="$XDG_STATE_HOME/ru/agent-sweep" exit_code=0
+    "$E2E_RU_SCRIPT" agent-sweep >/dev/null 2>"$E2E_TEMP_DIR/initial.stderr" || exit_code=$?
+    assert_equals 1 "$exit_code" "the first spawn failure leaves work pending"
+    local run_id before_file before_bytes anchor
+    run_id=$(jq -r .run_id "$state_dir/state.json")
+    before_file=$(find "$state_dir/runs/$run_id" -type f -name git_before.txt)
+    before_bytes=$(cat "$before_file")
+    anchor=$(git -C "$repo_dir" for-each-ref --format='%(refname)' "refs/agent-sweep/pre-run-$run_id-*")
+    assert_equals "$initial_head" "$(git -C "$repo_dir" rev-parse "$anchor")" "the first attempt records the original HEAD"
+    printf 'intervening manual work\n' > "$repo_dir/manual.txt"
+    git -C "$repo_dir" add manual.txt
+    git -C "$repo_dir" commit --quiet -m 'Intervening fixture work'
+    export NTM_MOCK_SCENARIO=ok
+    exit_code=0
+    "$E2E_RU_SCRIPT" agent-sweep --resume >/dev/null 2>"$E2E_TEMP_DIR/retry.stderr" || exit_code=$?
+    assert_equals 0 "$exit_code" "dirty pending work resumes successfully"
+    assert_equals "$initial_head" "$(git -C "$repo_dir" rev-parse "$anchor")" "retry does not advance the backup anchor"
+    assert_equals "$before_bytes" "$(cat "$before_file")" "retry does not overwrite original Git evidence"
+    assert_equals dirty "$(git -C "$repo_dir" show HEAD:modified.txt)" "the pending change is committed"
+    e2e_cleanup
+    log_test_pass "$test_name"
+}
+
 # Run tests
 setup_cleanup_trap
 run_test test_agent_sweep_dry_run_lists_repo
@@ -598,5 +779,9 @@ run_test test_agent_sweep_skipped_target_remains_pending
 run_test test_agent_sweep_clean_pending_requires_recovery
 run_test test_agent_sweep_preview_needs_no_agent_tools
 run_test test_agent_sweep_interrupt_drains_parallel_hooks
+run_test test_agent_sweep_parallel_checkout_identities
+run_test test_agent_sweep_refuses_ambiguous_checkout_scope
+run_test test_agent_sweep_linked_worktree_anchors
+run_test test_agent_sweep_retry_preserves_initial_anchor
 print_results
 exit "$(get_exit_code)"

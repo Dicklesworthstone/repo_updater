@@ -206,6 +206,43 @@ test_setup_repo_artifact_dir_requires_run_artifacts_dir() {
     ! setup_repo_artifact_dir "$TEST_REPO" 2>/dev/null
 }
 
+test_same_basename_artifacts_are_separate() {
+    local other="$TEST_TMP/another/test_repo" first_dir second_dir
+    mkdir -p "$other"
+    git -C "$other" init --quiet
+    first_dir=$(setup_repo_artifact_dir "$TEST_REPO") || return 1
+    second_dir=$(setup_repo_artifact_dir "$other") || return 1
+    [[ "$first_dir" != "$second_dir" ]] || return 1
+    printf 'first\n' > "$first_dir/identity.txt"
+    printf 'second\n' > "$second_dir/identity.txt"
+    assert_equals first "$(cat "$first_dir/identity.txt")" &&
+    assert_equals second "$(cat "$second_dir/identity.txt")"
+}
+
+test_symlink_alias_uses_same_artifacts() {
+    ln -s "$TEST_REPO" "$TEST_TMP/alias"
+    assert_equals "$(agent_sweep_repo_key "$TEST_REPO")" "$(agent_sweep_repo_key "$TEST_TMP/alias")" &&
+    assert_equals "$(setup_repo_artifact_dir "$TEST_REPO")" "$(setup_repo_artifact_dir "$TEST_TMP/alias")"
+}
+
+test_nested_directory_is_not_a_target_root() {
+    mkdir "$TEST_REPO/nested"
+    ! setup_repo_artifact_dir "$TEST_REPO/nested" 2>/dev/null
+}
+
+test_linked_worktrees_have_distinct_stable_keys() {
+    local linked="$TEST_TMP/linked" original_key linked_key
+    git -C "$TEST_REPO" worktree add --quiet --detach "$linked" HEAD || return 1
+    original_key=$(agent_sweep_repo_key "$TEST_REPO") || return 1
+    linked_key=$(agent_sweep_repo_key "$linked") || return 1
+    [[ "$original_key" != "$linked_key" ]] || return 1
+    printf 'changed\n' >> "$linked/file.txt"
+    git -C "$linked" add file.txt
+    git -C "$linked" commit --quiet -m 'Linked fixture change' || return 1
+    assert_equals "$linked_key" "$(agent_sweep_repo_key "$linked")" "Identity stays stable as HEAD changes" &&
+    [[ -d "$(setup_repo_artifact_dir "$linked")" ]]
+}
+
 #------------------------------------------------------------------------------
 # Tests for capture_git_state
 #------------------------------------------------------------------------------
@@ -420,6 +457,10 @@ run_test "returns path with repo name" test_setup_repo_artifact_dir_returns_path
 run_test "sets CURRENT_REPO_ARTIFACT_DIR" test_setup_repo_artifact_dir_sets_global
 run_test "fails with empty path" test_setup_repo_artifact_dir_fails_empty
 run_test "requires RUN_ARTIFACTS_DIR" test_setup_repo_artifact_dir_requires_run_artifacts_dir
+run_test "same basenames keep separate artifact contents" test_same_basename_artifacts_are_separate
+run_test "symlink aliases share canonical artifacts" test_symlink_alias_uses_same_artifacts
+run_test "nested directories cannot target a parent worktree" test_nested_directory_is_not_a_target_root
+run_test "linked worktrees have distinct stable identities" test_linked_worktrees_have_distinct_stable_keys
 
 echo ""
 echo "capture_git_state:"
