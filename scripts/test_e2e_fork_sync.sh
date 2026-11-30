@@ -357,6 +357,180 @@ test_push_failure_is_a_failure() {
     e2e_cleanup
 }
 
+test_nested_config_preserves_enclosing_checkout() {
+    e2e_setup
+    mkdir -p "$E2E_TEMP_DIR/remotes"
+    local UPSTREAM_DIR ORIGIN_DIR LOCAL_DIR
+    setup_fork_env parentrepo
+    mkdir "$LOCAL_DIR/child"
+    add_upstream_commit "$UPSTREAM_DIR" 'must not enter the parent checkout'
+    init_fork_config 'test_owner/child in parentrepo'
+    local before fetched fetch_file origin_before out rc=0
+    before=$(git -C "$LOCAL_DIR" rev-parse HEAD)
+    fetched=$(git -C "$LOCAL_DIR" rev-parse refs/remotes/upstream/main)
+    fetch_file=$(git hash-object "$LOCAL_DIR/.git/FETCH_HEAD")
+    origin_before=$(git -C "$ORIGIN_DIR" rev-parse refs/heads/main)
+
+    out=$("$E2E_RU_SCRIPT" fork-sync --push --json 2> "$E2E_LOG_DIR/nested.stderr") || rc=$?
+    assert_equals 1 "$rc" "A configured ordinary subdirectory is refused"
+    assert_success "Nested path failure identifies checkout ownership" jq -e \
+        '.data.failed == 1 and .data.synced == 0 and .data.repos[0].status == "failed" and (.data.repos[0].message | contains("root of a Git checkout"))' <<< "$out"
+    assert_equals "$before" "$(git -C "$LOCAL_DIR" rev-parse HEAD)" "Enclosing checkout HEAD is unchanged"
+    assert_equals "$fetched" "$(git -C "$LOCAL_DIR" rev-parse refs/remotes/upstream/main)" "Refusal precedes fetching into the parent"
+    assert_equals "$fetch_file" "$(git hash-object "$LOCAL_DIR/.git/FETCH_HEAD")" "Enclosing FETCH_HEAD is untouched"
+    assert_equals "$origin_before" "$(git -C "$ORIGIN_DIR" rev-parse refs/heads/main)" "Enclosing repository is not published"
+    e2e_cleanup
+}
+
+test_detached_work_is_restored_and_retained() {
+    e2e_setup
+    mkdir -p "$E2E_TEMP_DIR/remotes"
+    local UPSTREAM_DIR ORIGIN_DIR LOCAL_DIR
+    setup_fork_env detachedrepo
+    git -C "$LOCAL_DIR" checkout --quiet --detach
+    add_local_commit "$LOCAL_DIR" 'unique detached work'
+    local before upstream out rc=0
+    before=$(git -C "$LOCAL_DIR" rev-parse HEAD)
+    assert_equals '' "$(git -C "$LOCAL_DIR" for-each-ref --contains="$before" --format='%(refname)')" "Fixture detached commit has no retaining ref"
+    add_upstream_commit "$UPSTREAM_DIR" 'upstream update for detached checkout'
+    upstream=$(git -C "$UPSTREAM_DIR" rev-parse refs/heads/main)
+    init_fork_config test_owner/detachedrepo
+
+    out=$("$E2E_RU_SCRIPT" fork-sync --push --json 2> "$E2E_LOG_DIR/detached.stderr") || rc=$?
+    assert_equals 0 "$rc" "Fork synchronization succeeds from detached work"
+    assert_equals "$before" "$(git -C "$LOCAL_DIR" rev-parse HEAD)" "Original detached commit is checked out again"
+    assert_equals '' "$(git -C "$LOCAL_DIR" symbolic-ref --quiet HEAD)" "Checkout remains detached"
+    assert_file_contains "$LOCAL_DIR/local_file.txt" 'unique detached work' "Detached file contents remain available"
+    assert_equals "$upstream" "$(git -C "$LOCAL_DIR" rev-parse refs/heads/main)" "Default branch receives upstream commits"
+    assert_equals "$upstream" "$(git -C "$ORIGIN_DIR" rev-parse refs/heads/main)" "Verified default branch is published"
+    assert_equals "$before" "$(git -C "$LOCAL_DIR" for-each-ref --format='%(objectname)' 'refs/heads/rescue/fork-sync_*')" "Recovery ref retains detached work across interruptions"
+    assert_success "Detached success emits one result without Git output on stdout" jq -e -s \
+        'length == 1 and .[0].data.synced == 1 and .[0]._meta.exit_code == 0' <<< "$out"
+    e2e_cleanup
+}
+
+test_original_branch_identity_survives_shadowing_tag() {
+    e2e_setup
+    mkdir -p "$E2E_TEMP_DIR/remotes"
+    local UPSTREAM_DIR ORIGIN_DIR LOCAL_DIR
+    setup_fork_env branchrepo
+    git -C "$LOCAL_DIR" checkout --quiet -b feature
+    add_local_commit "$LOCAL_DIR" 'feature work'
+    git -C "$LOCAL_DIR" tag feature refs/remotes/upstream/main
+    local before upstream out rc=0
+    before=$(git -C "$LOCAL_DIR" rev-parse HEAD)
+    add_upstream_commit "$UPSTREAM_DIR" 'update while feature is checked out'
+    upstream=$(git -C "$UPSTREAM_DIR" rev-parse refs/heads/main)
+    init_fork_config test_owner/branchrepo
+
+    out=$("$E2E_RU_SCRIPT" fork-sync --json 2> "$E2E_LOG_DIR/branch.stderr") || rc=$?
+    assert_equals 0 "$rc" "Sync succeeds while preserving a same-named branch and tag"
+    assert_equals refs/heads/feature "$(git -C "$LOCAL_DIR" symbolic-ref --quiet HEAD)" "The exact original branch is restored"
+    assert_equals "$before" "$(git -C "$LOCAL_DIR" rev-parse HEAD)" "Original branch commit is unchanged"
+    assert_equals "$upstream" "$(git -C "$LOCAL_DIR" rev-parse refs/heads/main)" "Default branch still advances"
+    assert_success "Restored branch reports successful sync" jq -e '.data.synced == 1 and .data.failed == 0' <<< "$out"
+    e2e_cleanup
+}
+
+test_active_git_operation_is_refused_before_fetch() {
+    local mode
+    for mode in ordinary linked; do
+        e2e_setup
+        mkdir -p "$E2E_TEMP_DIR/remotes"
+        local UPSTREAM_DIR ORIGIN_DIR LOCAL_DIR
+        setup_fork_env "active-$mode"
+        if [[ "$mode" == linked ]]; then
+            local linked_path="$RU_PROJECTS_DIR/linked-checkout"
+            git -C "$LOCAL_DIR" worktree add --quiet --detach "$linked_path" HEAD
+            LOCAL_DIR="$linked_path"
+        fi
+        git -C "$LOCAL_DIR" bisect start >/dev/null
+        add_upstream_commit "$UPSTREAM_DIR" 'must not fetch during bisect'
+        init_fork_config "test_owner/${LOCAL_DIR##*/}"
+        local before git_dir fetched fetch_file out rc=0
+        before=$(git -C "$LOCAL_DIR" rev-parse HEAD)
+        git_dir=$(git -C "$LOCAL_DIR" rev-parse --absolute-git-dir)
+        fetched=$(git -C "$LOCAL_DIR" rev-parse refs/remotes/upstream/main)
+        fetch_file=absent
+        [[ ! -f "$git_dir/FETCH_HEAD" ]] || fetch_file=$(git hash-object "$git_dir/FETCH_HEAD")
+
+        out=$("$E2E_RU_SCRIPT" fork-sync --push --json 2> "$E2E_LOG_DIR/operation.stderr") || rc=$?
+        assert_equals 1 "$rc" "Clean active bisect is refused: $mode"
+        assert_success "Operation ownership is explicit: $mode" jq -e \
+            '.data.failed == 1 and (.data.repos[0].message | contains("Git operation in progress (BISECT_START)"))' <<< "$out"
+        assert_equals "$before" "$(git -C "$LOCAL_DIR" rev-parse HEAD)" "Active checkout is preserved: $mode"
+        assert_file_exists "$git_dir/BISECT_START" "Bisect state remains available: $mode"
+        assert_equals "$fetched" "$(git -C "$LOCAL_DIR" rev-parse refs/remotes/upstream/main)" "Active operation refusal precedes fetch: $mode"
+        if [[ "$fetch_file" == absent ]]; then
+            assert_file_not_exists "$git_dir/FETCH_HEAD" "No fetch metadata created in linked worktree"
+        else
+            assert_equals "$fetch_file" "$(git hash-object "$git_dir/FETCH_HEAD")" "Fetch metadata is unchanged: $mode"
+        fi
+        e2e_cleanup
+    done
+}
+
+test_conflicted_sync_retains_detached_recovery() {
+    e2e_setup
+    mkdir -p "$E2E_TEMP_DIR/remotes"
+    local UPSTREAM_DIR ORIGIN_DIR LOCAL_DIR
+    setup_fork_env conflictrepo
+    printf 'local version\n' > "$LOCAL_DIR/README.md"
+    git -C "$LOCAL_DIR" commit --quiet -am 'local conflict'
+    local main_before detached origin_before out rc=0
+    main_before=$(git -C "$LOCAL_DIR" rev-parse refs/heads/main)
+    origin_before=$(git -C "$ORIGIN_DIR" rev-parse refs/heads/main)
+    git -C "$LOCAL_DIR" checkout --quiet --detach
+    add_local_commit "$LOCAL_DIR" 'unique detached work during conflict'
+    detached=$(git -C "$LOCAL_DIR" rev-parse HEAD)
+    local upstream_clone="$E2E_TEMP_DIR/tmp_clone_conflictrepo"
+    printf 'upstream version\n' > "$upstream_clone/README.md"
+    git -C "$upstream_clone" commit --quiet -am 'upstream conflict'
+    git -C "$upstream_clone" push --quiet origin main
+    init_fork_config test_owner/conflictrepo
+
+    out=$("$E2E_RU_SCRIPT" fork-sync --merge --push --json 2> "$E2E_LOG_DIR/conflict.stderr") || rc=$?
+    assert_equals 1 "$rc" "Conflicted synchronization fails visibly"
+    assert_success "Result explains that original checkout could not be restored" jq -e \
+        '.data.failed == 1 and .data.synced == 0 and (.data.repos[0].message | contains("original checkout could not be restored"))' <<< "$out"
+    assert_equals "$detached" "$(git -C "$LOCAL_DIR" for-each-ref --format='%(objectname)' 'refs/heads/rescue/fork-sync_*')" "Detached commit stays reachable during conflict"
+    assert_equals "$main_before" "$(git -C "$LOCAL_DIR" rev-parse refs/heads/main)" "Local default-branch history is preserved"
+    assert_file_exists "$LOCAL_DIR/.git/MERGE_HEAD" "Conflicted merge is left for explicit resolution"
+    assert_not_equals '' "$(git -C "$LOCAL_DIR" ls-files --unmerged)" "Conflict entries remain in the index"
+    assert_equals "$origin_before" "$(git -C "$ORIGIN_DIR" rev-parse refs/heads/main)" "Conflicted work is not published"
+    e2e_cleanup
+}
+
+test_checkout_hook_changes_are_preserved_without_sync() {
+    e2e_setup
+    mkdir -p "$E2E_TEMP_DIR/remotes"
+    local UPSTREAM_DIR ORIGIN_DIR LOCAL_DIR
+    setup_fork_env hookrepo
+    git -C "$LOCAL_DIR" checkout --quiet -b feature
+    add_local_commit "$LOCAL_DIR" 'independent feature'
+    local before main_before origin_before out rc=0
+    before=$(git -C "$LOCAL_DIR" rev-parse HEAD)
+    main_before=$(git -C "$LOCAL_DIR" rev-parse refs/heads/main)
+    origin_before=$(git -C "$ORIGIN_DIR" rev-parse refs/heads/main)
+    add_upstream_commit "$UPSTREAM_DIR" 'update blocked by new work'
+    printf '%s\n' '#!/usr/bin/env bash' \
+        'if [[ $(git symbolic-ref --quiet HEAD) == refs/heads/main ]]; then printf "peer work\n" > peer.txt; fi' \
+        > "$LOCAL_DIR/.git/hooks/post-checkout"
+    chmod +x "$LOCAL_DIR/.git/hooks/post-checkout"
+    init_fork_config test_owner/hookrepo
+
+    out=$("$E2E_RU_SCRIPT" fork-sync --push --json 2> "$E2E_LOG_DIR/hook.stderr") || rc=$?
+    assert_equals 1 "$rc" "Checkout hook changes block synchronization"
+    assert_equals "$main_before" "$(git -C "$LOCAL_DIR" rev-parse refs/heads/main)" "No merge runs after checkout becomes dirty"
+    assert_equals "$before" "$(git -C "$LOCAL_DIR" rev-parse refs/heads/feature)" "Original feature branch retains its work"
+    assert_file_contains "$LOCAL_DIR/peer.txt" 'peer work' "New work is not reset, stashed, or deleted"
+    assert_equals refs/heads/main "$(git -C "$LOCAL_DIR" symbolic-ref --quiet HEAD)" "Dirty work is not carried into another checkout"
+    assert_equals "$origin_before" "$(git -C "$ORIGIN_DIR" rev-parse refs/heads/main)" "Unverified result is not published"
+    assert_success "Blocked restoration is reported as failure" jq -e \
+        '.data.failed == 1 and (.data.repos[0].message | contains("original checkout could not be restored"))' <<< "$out"
+    e2e_cleanup
+}
+
 #==============================================================================
 # Run Tests
 #==============================================================================
@@ -374,6 +548,12 @@ run_test test_merge_sync
 run_test test_json_reports_each_repo
 run_test test_json_without_repos
 run_test test_push_failure_is_a_failure
+run_test test_nested_config_preserves_enclosing_checkout
+run_test test_detached_work_is_restored_and_retained
+run_test test_original_branch_identity_survives_shadowing_tag
+run_test test_active_git_operation_is_refused_before_fetch
+run_test test_conflicted_sync_retains_detached_recovery
+run_test test_checkout_hook_changes_are_preserved_without_sync
 
 print_results
 exit "$(get_exit_code)"

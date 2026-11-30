@@ -388,6 +388,41 @@ test_verbose_no_upstream() {
     e2e_cleanup
 }
 
+test_fetch_requires_the_configured_checkout_root() {
+    e2e_setup
+    mkdir -p "$E2E_TEMP_DIR/remotes"
+    local UPSTREAM_DIR ORIGIN_DIR LOCAL_DIR
+    setup_fork_env parentrepo
+    mkdir "$LOCAL_DIR/child"
+    add_upstream_commit "$UPSTREAM_DIR" 'upstream update for status'
+    init_fork_config 'test_owner/child in parentrepo'
+    local before fetched fetch_file upstream out rc=0
+    before=$(git -C "$LOCAL_DIR" rev-parse HEAD)
+    fetched=$(git -C "$LOCAL_DIR" rev-parse refs/remotes/upstream/main)
+    fetch_file=$(git hash-object "$LOCAL_DIR/.git/FETCH_HEAD")
+    upstream=$(git -C "$UPSTREAM_DIR" rev-parse refs/heads/main)
+
+    out=$("$E2E_RU_SCRIPT" fork-status --json 2> "$E2E_LOG_DIR/nested.stderr") || rc=$?
+    assert_equals 1 "$rc" "Online status refuses a configured ordinary subdirectory"
+    assert_success "Failed checkout ownership never reports parent status as child status" jq -e \
+        '.data.failed == 1 and .data.repos[0].status == "failed" and .data.repos[0].reason == "checkout_preflight_failed" and .data.repos[0].ahead == null and .data.repos[0].behind == null' <<< "$out"
+    assert_contains "$(cat "$E2E_LOG_DIR/nested.stderr")" 'root of a Git checkout' "Diagnostic identifies the exact checkout problem"
+    assert_equals "$fetched" "$(git -C "$LOCAL_DIR" rev-parse refs/remotes/upstream/main)" "Parent remote-tracking ref is not fetched"
+    assert_equals "$fetch_file" "$(git hash-object "$LOCAL_DIR/.git/FETCH_HEAD")" "Parent FETCH_HEAD remains untouched"
+    assert_equals "$before" "$(git -C "$LOCAL_DIR" rev-parse HEAD)" "Parent checkout and HEAD remain unchanged"
+
+    # Selecting the actual checkout still permits the requested status fetch.
+    printf 'test_owner/parentrepo\n' > "$XDG_CONFIG_HOME/ru/repos.d/public.txt"
+    rc=0
+    out=$("$E2E_RU_SCRIPT" fork-status --json 2> "$E2E_LOG_DIR/root.stderr") || rc=$?
+    assert_equals 0 "$rc" "Online status still fetches the actual configured checkout"
+    assert_success "Positive status uses fresh refs and truthful behind counts" jq -e \
+        '.data.failed == 0 and .data.behind == 1 and .data.fetch_requested == true and .data.repos[0].repo == "test_owner/parentrepo" and .data.repos[0].behind == 1' <<< "$out"
+    assert_equals "$upstream" "$(git -C "$LOCAL_DIR" rev-parse refs/remotes/upstream/main)" "Authorized status fetch updates the actual checkout refs"
+    assert_equals "$before" "$(git -C "$LOCAL_DIR" rev-parse HEAD)" "Status fetch never advances the checked-out branch"
+    e2e_cleanup
+}
+
 #==============================================================================
 # Run Tests
 #==============================================================================
@@ -407,6 +442,7 @@ run_test test_json_without_config_or_repos
 run_test test_verbose_no_upstream
 run_test test_fetch_failure_mixed_with_synced
 run_test test_nested_branch_and_failed_worktree_inspection
+run_test test_fetch_requires_the_configured_checkout_root
 
 print_results
 exit "$(get_exit_code)"

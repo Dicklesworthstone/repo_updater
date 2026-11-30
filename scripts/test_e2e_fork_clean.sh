@@ -417,6 +417,79 @@ test_missing_repository_reports_unknown_counts() {
     e2e_cleanup
 }
 
+test_nested_config_cannot_reset_enclosing_checkout() {
+    e2e_setup
+    mkdir -p "$E2E_TEMP_DIR/remotes"
+    local UPSTREAM_DIR ORIGIN_DIR LOCAL_DIR
+    setup_fork_env parentrepo
+    add_local_commit "$LOCAL_DIR" 'parent work must not be cleaned'
+    mkdir "$LOCAL_DIR/child"
+    local before fetch_file bytes out rc=0
+    before=$(git -C "$LOCAL_DIR" rev-parse HEAD)
+    fetch_file=$(git hash-object "$LOCAL_DIR/.git/FETCH_HEAD")
+    bytes=$(git hash-object "$LOCAL_DIR/local_file.txt")
+    init_fork_config 'test_owner/child in parentrepo'
+
+    out=$("$E2E_RU_SCRIPT" fork-clean --reset --force --json 2> "$E2E_LOG_DIR/nested.stderr") || rc=$?
+    assert_equals 1 "$rc" "Reset cannot target an enclosing repository through a configured child"
+    assert_success "Unsafe checkout has explicit failure and unavailable counts" jq -e \
+        '.data.summary.failed == 1 and .data.summary.cleaned == 0 and .data.results[0].status == "failed" and .data.results[0].counts_available == false and (.data.results[0].message | contains("root of a Git checkout"))' <<< "$out"
+    assert_equals "$before" "$(git -C "$LOCAL_DIR" rev-parse HEAD)" "Parent branch and HEAD are unchanged"
+    assert_equals "$bytes" "$(git hash-object "$LOCAL_DIR/local_file.txt")" "Parent committed file bytes survive"
+    assert_equals "$fetch_file" "$(git hash-object "$LOCAL_DIR/.git/FETCH_HEAD")" "Preflight refuses before fetching into the parent"
+    assert_equals '' "$(git -C "$LOCAL_DIR" for-each-ref --format='%(refname)' refs/heads/rescue/)" "Refusal creates no rescue refs in the unrelated parent"
+    e2e_cleanup
+}
+
+test_active_git_operation_cannot_be_reset() {
+    e2e_setup
+    mkdir -p "$E2E_TEMP_DIR/remotes"
+    local UPSTREAM_DIR ORIGIN_DIR LOCAL_DIR
+    setup_fork_env activerepo
+    add_local_commit "$LOCAL_DIR" 'work owned by active bisect'
+    git -C "$LOCAL_DIR" bisect start >/dev/null
+    local before fetch_file bisect_file out rc=0
+    before=$(git -C "$LOCAL_DIR" rev-parse HEAD)
+    fetch_file=$(git hash-object "$LOCAL_DIR/.git/FETCH_HEAD")
+    bisect_file=$(git hash-object "$LOCAL_DIR/.git/BISECT_START")
+    init_fork_config test_owner/activerepo
+
+    out=$("$E2E_RU_SCRIPT" fork-clean --reset --force --json 2> "$E2E_LOG_DIR/active.stderr") || rc=$?
+    assert_equals 1 "$rc" "Explicit reset still refuses an active Git operation"
+    assert_success "Refusal names the active operation" jq -e \
+        '.data.summary.failed == 1 and (.data.results[0].message | contains("Git operation in progress (BISECT_START)"))' <<< "$out"
+    assert_equals "$before" "$(git -C "$LOCAL_DIR" rev-parse HEAD)" "Bisect checkout remains at the inspected commit"
+    assert_equals "$bisect_file" "$(git hash-object "$LOCAL_DIR/.git/BISECT_START")" "Bisect state is not reset or removed"
+    assert_equals "$fetch_file" "$(git hash-object "$LOCAL_DIR/.git/FETCH_HEAD")" "Refusal precedes all remote work"
+    assert_equals '' "$(git -C "$LOCAL_DIR" for-each-ref --format='%(refname)' refs/heads/rescue/)" "No cleanup refs are created while another operation owns Git"
+    e2e_cleanup
+}
+
+test_linked_checkout_keeps_its_original_identity() {
+    e2e_setup
+    mkdir -p "$E2E_TEMP_DIR/remotes"
+    local UPSTREAM_DIR ORIGIN_DIR LOCAL_DIR
+    setup_fork_env worktreerepo
+    add_local_commit "$LOCAL_DIR" 'work kept by an independent branch'
+    local original upstream primary="$LOCAL_DIR" linked="$RU_PROJECTS_DIR/linkedrepo" out rc=0
+    original=$(git -C "$LOCAL_DIR" rev-parse HEAD)
+    upstream=$(git -C "$UPSTREAM_DIR" rev-parse refs/heads/main)
+    git -C "$LOCAL_DIR" checkout --quiet -b feature
+    git -C "$LOCAL_DIR" worktree add --quiet --detach "$linked" "$original"
+    init_fork_config test_owner/linkedrepo
+
+    out=$("$E2E_RU_SCRIPT" fork-clean --reset --force --no-fetch --json 2> "$E2E_LOG_DIR/linked.stderr") || rc=$?
+    assert_equals 0 "$rc" "Exact-root preflight supports linked worktrees"
+    assert_equals "$upstream" "$(git -C "$linked" rev-parse refs/heads/main)" "Unoccupied default branch is cleaned"
+    assert_equals "$original" "$(git -C "$linked" rev-parse HEAD)" "Linked detached checkout is preserved"
+    assert_equals '' "$(git -C "$linked" symbolic-ref --quiet HEAD)" "Linked checkout stays detached"
+    assert_equals "$original" "$(git -C "$primary" rev-parse HEAD)" "Other worktree commit is preserved"
+    assert_equals refs/heads/feature "$(git -C "$primary" symbolic-ref --quiet HEAD)" "Other worktree branch is preserved"
+    assert_success "Linked checkout reports the verified cleanup" jq -e \
+        '.data.summary.cleaned == 1 and .data.summary.failed == 0 and .data.summary.removed_commits == 1' <<< "$out"
+    e2e_cleanup
+}
+
 log_suite_start "E2E Tests: ru fork-clean"
 
 run_test test_creates_rescue_branch
@@ -432,6 +505,9 @@ run_test test_diverged_default_preserves_history
 run_test test_push_failure_is_not_success
 run_test test_empty_and_uninitialized_json_results
 run_test test_missing_repository_reports_unknown_counts
+run_test test_nested_config_cannot_reset_enclosing_checkout
+run_test test_active_git_operation_cannot_be_reset
+run_test test_linked_checkout_keeps_its_original_identity
 
 print_results
 exit "$(get_exit_code)"

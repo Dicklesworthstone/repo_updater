@@ -26835,7 +26835,7 @@ cmd_fork_status() {
     fi
 
     local up_branch status_line ahead behind fork_status dirty polluted reason status_display notes rc
-    local safe_id safe_path branch_json
+    local safe_id safe_path branch_json checkout_error
     for repo_spec in "${repos[@]}"; do
         resolve_repo_spec "$repo_spec" "$PROJECTS_DIR" "$LAYOUT" url branch custom_name local_path repo_id || continue
         _fork_matches_pattern "$repo_id" "$repos_pattern" || continue
@@ -26850,7 +26850,10 @@ cmd_fork_status() {
         fi
         ((checked+=1))
         up_branch="" reason="" rc=0
-        if [[ "$do_fetch" == true ]] && ! run_network_command git -C "$local_path" fetch --quiet -- "$upstream_remote" 2>/dev/null; then
+        if [[ "$do_fetch" == true ]] && ! checkout_error=$(fork_check_checkout "$local_path"); then
+            reason=checkout_preflight_failed
+            log_warn "Cannot fetch fork status for $repo_id: $checkout_error"
+        elif [[ "$do_fetch" == true ]] && ! run_network_command git -C "$local_path" fetch --quiet -- "$upstream_remote" 2>/dev/null; then
             reason=fetch_failed
         elif ! up_branch=$(get_upstream_default_branch "$local_path" "$upstream_remote"); then
             reason=upstream_branch_unknown
@@ -26919,6 +26922,89 @@ cmd_fork_status() {
 #------------------------------------------------------------------------------
 # cmd_fork_sync: Sync fork default branch with upstream
 #------------------------------------------------------------------------------
+# Verify the configured checkout itself before fork operations can fetch or
+# change refs. Git discovery must never select an enclosing repository, and
+# even a clean checkout can belong to an unfinished bisect/rebase/merge.
+# Optional identity arguments bind later operations to the inspected checkout.
+# Prints a diagnostic on failure; an empty expected ref means detached HEAD.
+fork_check_checkout() {
+    local path="$1" expected_git_dir="${2:-}" expected_head="${3:-}" expected_ref="${4:-}"
+    local require_clean="${5:-false}" variable root git_dir marker head ref changes
+    for variable in GIT_DIR GIT_WORK_TREE GIT_COMMON_DIR GIT_INDEX_FILE \
+        GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES GIT_NAMESPACE; do
+        if [[ "${!variable+x}" == x ]]; then
+            printf 'inherited Git routing override: %s\n' "$variable"
+            return 1
+        fi
+    done
+    if [[ ! -e "$path/.git" ]] ||
+       ! root=$(git -C "$path" rev-parse --show-toplevel 2>/dev/null) || [[ ! "$path" -ef "$root" ]]; then
+        printf 'configured path is not the root of a Git checkout\n'
+        return 1
+    fi
+    if ! git_dir=$(git -C "$path" rev-parse --absolute-git-dir 2>/dev/null) ||
+       { [[ -n "$expected_git_dir" ]] && [[ "$git_dir" != "$expected_git_dir" ]]; }; then
+        printf 'checkout Git directory changed or cannot be inspected\n'
+        return 1
+    fi
+    for marker in MERGE_HEAD CHERRY_PICK_HEAD REVERT_HEAD rebase-merge rebase-apply sequencer BISECT_START; do
+        if [[ -e "$git_dir/$marker" ]]; then
+            printf 'Git operation in progress (%s)\n' "$marker"
+            return 1
+        fi
+    done
+    if ! head=$(git -C "$path" rev-parse --verify 'HEAD^{commit}' 2>/dev/null) ||
+       { [[ -n "$expected_head" ]] && [[ "$head" != "$expected_head" ]]; }; then
+        printf 'checkout HEAD changed or cannot be inspected\n'
+        return 1
+    fi
+    ref=$(git -C "$path" symbolic-ref --quiet HEAD 2>/dev/null) || ref=""
+    if [[ $# -ge 4 && "$ref" != "$expected_ref" ]]; then
+        printf 'checkout branch or detached HEAD changed\n'
+        return 1
+    fi
+    if [[ "$require_clean" == true ]]; then
+        if ! changes=$(GIT_OPTIONAL_LOCKS=0 git -C "$path" status --porcelain=v1 --untracked-files=normal --ignore-submodules=none 2>/dev/null); then
+            printf 'cannot inspect checkout changes\n'
+            return 1
+        elif [[ -n "$changes" ]]; then
+            printf 'checkout has uncommitted changes\n'
+            return 1
+        fi
+    fi
+}
+
+# Restore only from the exact checkout left by our fork operation. Never move
+# conflict state or new work onto the original branch, and never force checkout.
+fork_restore_checkout() {
+    local path="$1" git_dir="$2" original_head="$3" original_ref="$4" operation_head="$5" operation_ref="$6"
+    local reason original_tip
+    if fork_check_checkout "$path" "$git_dir" "$original_head" "$original_ref" true >/dev/null; then
+        return 0
+    fi
+    if ! reason=$(fork_check_checkout "$path" "$git_dir" "$operation_head" "$operation_ref" true); then
+        printf 'original checkout could not be restored: %s (original HEAD %s)\n' "$reason" "$original_head"
+        return 1
+    fi
+    if [[ -n "$original_ref" ]]; then
+        if ! original_tip=$(git -C "$path" rev-parse --verify "$original_ref^{commit}") || [[ "$original_tip" != "$original_head" ]]; then
+            printf 'original branch changed; checkout was not restored (original HEAD %s)\n' "$original_head"
+            return 1
+        fi
+        if ! git -C "$path" checkout --quiet "${original_ref#refs/heads/}" -- >&2; then
+            printf 'original branch checkout failed (original HEAD %s)\n' "$original_head"
+            return 1
+        fi
+    elif ! git -C "$path" checkout --quiet --detach "$original_head" -- >&2; then
+        printf 'original detached checkout failed (original HEAD %s)\n' "$original_head"
+        return 1
+    fi
+    if ! reason=$(fork_check_checkout "$path" "$git_dir" "$original_head" "$original_ref" true); then
+        printf 'original checkout restoration could not be verified: %s (original HEAD %s)\n' "$reason" "$original_head"
+        return 1
+    fi
+}
+
 # Print fork-sync's JSON result: its counts and every repository it recorded.
 # Args: exit_code total checked synced skipped failed [strategy] [upstream_remote]
 emit_fork_sync_json() {
@@ -26984,9 +27070,20 @@ cmd_fork_sync() {
             continue
         fi
 
-        if [[ ! -d "$local_path" ]] || ! is_git_repo "$local_path"; then
+        if [[ ! -d "$local_path" ]]; then
             continue
         fi
+
+        local checkout_error checkout_git_dir checkout_head checkout_ref
+        if ! checkout_error=$(fork_check_checkout "$local_path") ||
+           ! checkout_git_dir=$(git -C "$local_path" rev-parse --absolute-git-dir) ||
+           ! checkout_head=$(git -C "$local_path" rev-parse --verify 'HEAD^{commit}'); then
+            log_error "Cannot sync $repo_id: ${checkout_error:-cannot inspect checkout identity}"
+            failed=$((failed + 1))
+            write_result "$repo_id" "fork-sync" "failed" "0" "${checkout_error:-cannot inspect checkout identity}" "$local_path"
+            continue
+        fi
+        checkout_ref=$(git -C "$local_path" symbolic-ref --quiet HEAD 2>/dev/null) || checkout_ref=""
 
         if ! has_upstream_remote "$local_path" "$upstream_remote"; then
             skipped=$((skipped + 1))
@@ -26998,7 +27095,7 @@ cmd_fork_sync() {
 
         # Fetch upstream
         if [[ "$do_fetch" == "true" ]]; then
-            if ! git -C "$local_path" fetch "$upstream_remote" --quiet 2>/dev/null; then
+            if ! run_network_command git -C "$local_path" fetch --quiet -- "$upstream_remote" 2>/dev/null; then
                 log_warn "Failed to fetch $upstream_remote for $repo_id"
                 failed=$((failed + 1))
                 write_result "$repo_id" "fork-sync" "failed" "0" "fetch failed" "$local_path"
@@ -27011,6 +27108,12 @@ cmd_fork_sync() {
             log_warn "Cannot determine upstream branch for $repo_id"
             failed=$((failed + 1))
             write_result "$repo_id" "fork-sync" "failed" "0" "unknown upstream branch" "$local_path"
+            continue
+        fi
+        if ! checkout_error=$(fork_check_checkout "$local_path" "$checkout_git_dir" "$checkout_head" "$checkout_ref"); then
+            log_error "Cannot sync $repo_id: $checkout_error"
+            failed=$((failed + 1))
+            write_result "$repo_id" "fork-sync" "failed" "0" "$checkout_error" "$local_path"
             continue
         fi
 
@@ -27055,54 +27158,95 @@ cmd_fork_sync() {
             continue
         fi
 
+        # Freeze both branch tips and the publication destination before hooks
+        # or checkout can run. Push only the verified result of this operation.
+        local branch_ref="refs/heads/$up_branch" branch_head upstream_head origin_urls=""
+        if ! branch_head=$(git -C "$local_path" rev-parse --verify "$branch_ref^{commit}") ||
+           ! upstream_head=$(git -C "$local_path" rev-parse --verify "refs/remotes/$upstream_remote/$up_branch^{commit}") ||
+           { [[ "$do_push" == true ]] && ! origin_urls=$(git -C "$local_path" remote get-url --push --all origin); }; then
+            failed=$((failed + 1))
+            write_result "$repo_id" "fork-sync" "failed" "0" "cannot inspect fork branches or publication destination" "$local_path"
+            continue
+        fi
+        if ! checkout_error=$(fork_check_checkout "$local_path" "$checkout_git_dir" "$checkout_head" "$checkout_ref" true); then
+            failed=$((failed + 1))
+            write_result "$repo_id" "fork-sync" "failed" "0" "$checkout_error" "$local_path"
+            continue
+        fi
+
         # Local convergence and publication are independent. A push-only retry
         # must reach the receiver without checking out the branch again.
-        local sync_ok="true"
+        local sync_ok=true sync_head="$branch_head" sync_error="" switched=false
         if [[ "$fork_status" != synced ]]; then
-            sync_ok="false"
-            # Determine current branch
-            local current_branch
-            current_branch=$(git -C "$local_path" symbolic-ref --short HEAD 2>/dev/null || echo "")
-
-            # Switch to default branch if needed
-            if [[ "$current_branch" != "$up_branch" ]]; then
-                if ! git -C "$local_path" checkout "$up_branch" --quiet 2>/dev/null; then
-                    log_warn "Failed to checkout $up_branch for $repo_id"
-                    failed=$((failed + 1))
-                    write_result "$repo_id" "fork-sync" "failed" "0" "checkout failed" "$local_path"
-                    continue
+            sync_ok=false
+            # A detached commit may have no retaining ref. Keep it reachable if
+            # synchronization conflicts or is interrupted before restoration.
+            if [[ -z "$checkout_ref" ]]; then
+                local retaining_ref recovery_ref
+                if ! retaining_ref=$(git -C "$local_path" for-each-ref --count=1 --contains="$checkout_head" \
+                    --format='%(refname)' refs/heads refs/tags refs/remotes); then
+                    sync_error="cannot inspect detached checkout recovery refs"
+                elif [[ -z "$retaining_ref" ]]; then
+                    recovery_ref="refs/heads/rescue/fork-sync_$(date -u +%Y%m%d_%H%M%S)_${BASHPID}_${RANDOM}"
+                    if git -C "$local_path" update-ref "$recovery_ref" "$checkout_head" "" >&2; then
+                        log_info "$repo_id: detached work retained at $recovery_ref"
+                    else
+                        sync_error="cannot retain detached checkout before switching"
+                    fi
                 fi
             fi
 
-            # Apply sync strategy
-            case "$strategy" in
-                ff-only)
-                    if git -C "$local_path" merge --ff-only "refs/remotes/${upstream_remote}/${up_branch}" --quiet 2>/dev/null; then
-                        sync_ok="true"
-                    fi
-                    ;;
-                rebase)
-                    if git -C "$local_path" rebase "refs/remotes/${upstream_remote}/${up_branch}" --quiet 2>/dev/null; then
-                        sync_ok="true"
-                    fi
-                    ;;
-                merge)
-                    if git -C "$local_path" merge "refs/remotes/${upstream_remote}/${up_branch}" --quiet 2>/dev/null; then
-                        sync_ok="true"
-                    fi
-                    ;;
-            esac
+            if [[ -z "$sync_error" ]] &&
+               ! sync_error=$(fork_check_checkout "$local_path" "$checkout_git_dir" "$checkout_head" "$checkout_ref" true); then
+                : # Preserve the unexpected checkout without running another operation.
+            elif [[ -z "$sync_error" && "$checkout_ref" != "$branch_ref" ]]; then
+                switched=true
+                if ! git -C "$local_path" checkout --quiet "$up_branch" -- >&2; then
+                    sync_error="checkout of $up_branch failed"
+                fi
+            fi
 
-            # Restore original branch if we switched
-            if [[ "$current_branch" != "$up_branch" && -n "$current_branch" ]]; then
-                git -C "$local_path" checkout "$current_branch" --quiet 2>/dev/null || true
+            if [[ -z "$sync_error" ]] &&
+               ! sync_error=$(fork_check_checkout "$local_path" "$checkout_git_dir" "$branch_head" "$branch_ref" true); then
+                : # Checkout hooks or another process changed the intended branch.
+            elif [[ -z "$sync_error" ]]; then
+                case "$strategy" in
+                    ff-only) git -C "$local_path" merge --ff-only --quiet "$upstream_head" >&2 && sync_ok=true ;;
+                    rebase) git -C "$local_path" rebase --quiet "$upstream_head" >&2 && sync_ok=true ;;
+                    merge) git -C "$local_path" merge --quiet "$upstream_head" >&2 && sync_ok=true ;;
+                esac
+                [[ "$sync_ok" == true ]] || sync_error="$strategy failed"
+            fi
+
+            sync_head=$(git -C "$local_path" rev-parse --verify "$branch_ref^{commit}") || sync_head=""
+            if [[ "$sync_ok" == true ]]; then
+                if [[ -z "$sync_head" ]] ||
+                   ! checkout_error=$(fork_check_checkout "$local_path" "$checkout_git_dir" "$sync_head" "$branch_ref" true) ||
+                   ! git -C "$local_path" merge-base --is-ancestor "$upstream_head" "$sync_head"; then
+                    sync_ok=false
+                    sync_error="${checkout_error:-cannot verify synchronized branch}"
+                fi
+            fi
+            if [[ "$switched" == true ]] &&
+               ! checkout_error=$(fork_restore_checkout "$local_path" "$checkout_git_dir" "$checkout_head" "$checkout_ref" "$sync_head" "$branch_ref"); then
+                sync_ok=false
+                sync_error="${sync_error:+$sync_error; }$checkout_error"
             fi
         fi
 
         if [[ "$sync_ok" == "true" ]]; then
+            local expected_head="$checkout_head" expected_ref="$checkout_ref"
+            [[ "$checkout_ref" != "$branch_ref" ]] || expected_head="$sync_head"
+            if ! checkout_error=$(fork_check_checkout "$local_path" "$checkout_git_dir" "$expected_head" "$expected_ref" true) ||
+               [[ "$(git -C "$local_path" rev-parse --verify "$branch_ref^{commit}")" != "$sync_head" ]]; then
+                failed=$((failed + 1))
+                write_result "$repo_id" "fork-sync" "failed" "0" "${checkout_error:-synchronized branch changed before completion}" "$local_path"
+                continue
+            fi
             # A requested push that fails leaves the fork unsynced on origin.
             if [[ "$do_push" == "true" ]]; then
-                if ! git -C "$local_path" push --quiet origin "refs/heads/$up_branch:refs/heads/$up_branch" 2>/dev/null; then
+                if [[ "$(git -C "$local_path" remote get-url --push --all origin)" != "$origin_urls" ]] ||
+                   ! run_network_command git -C "$local_path" push --quiet origin "$sync_head:$branch_ref" 2>/dev/null; then
                     log_error "$repo_id synced via $strategy locally, but the push to origin failed"
                     failed=$((failed + 1))
                     write_result "$repo_id" "fork-sync" "failed" "0" "synced via $strategy; push to origin failed" "$local_path"
@@ -27114,9 +27258,9 @@ cmd_fork_sync() {
             synced=$((synced + 1))
             write_result "$repo_id" "fork-sync" "synced" "0" "synced via $strategy" "$local_path"
         else
-            log_error "Failed to sync $repo_id via $strategy"
+            log_error "Failed to sync $repo_id via $strategy: ${sync_error:-operation could not be verified}"
             failed=$((failed + 1))
-            write_result "$repo_id" "fork-sync" "failed" "0" "$strategy failed" "$local_path"
+            write_result "$repo_id" "fork-sync" "failed" "0" "${sync_error:-$strategy failed}" "$local_path"
         fi
     done
 
@@ -27229,11 +27373,24 @@ cmd_fork_clean() {
             continue
         fi
 
-        if [[ ! -d "$local_path" ]] || ! is_git_repo "$local_path"; then
+        if [[ ! -d "$local_path" ]]; then
             skipped=$((skipped + 1))
             record_fork_clean_result "$repo_id" skipped "local repository unavailable" "$local_path"
             continue
         fi
+
+        local checkout_error checkout_git_dir checkout_head checkout_ref
+        if ! checkout_error=$(fork_check_checkout "$local_path") ||
+           ! checkout_git_dir=$(git -C "$local_path" rev-parse --absolute-git-dir) ||
+           ! checkout_head=$(git -C "$local_path" rev-parse --verify 'HEAD^{commit}'); then
+            log_error "Cannot clean $repo_id: ${checkout_error:-cannot inspect checkout identity}"
+            failed=$((failed + 1))
+            counts_complete=false
+            write_result "$repo_id" fork-clean failed 0 "${checkout_error:-cannot inspect checkout identity}" "$local_path" \
+                '{"before_sha":null,"after_sha":null,"removed_commits":null,"retained_commits":null,"counts_available":false}'
+            continue
+        fi
+        checkout_ref=$(git -C "$local_path" symbolic-ref --quiet HEAD 2>/dev/null) || checkout_ref=""
 
         if ! has_upstream_remote "$local_path" "$upstream_remote"; then
             skipped=$((skipped + 1))
@@ -27246,7 +27403,7 @@ cmd_fork_clean() {
 
         # Fetch upstream
         if [[ "$do_fetch" == "true" ]]; then
-            if ! git -C "$local_path" fetch "$upstream_remote" --quiet 2>/dev/null; then
+            if ! run_network_command git -C "$local_path" fetch --quiet -- "$upstream_remote" 2>/dev/null; then
                 log_warn "Failed to fetch $upstream_remote for $repo_id"
                 failed=$((failed + 1))
                 record_fork_clean_result "$repo_id" failed "fetch failed" "$local_path"
@@ -27258,6 +27415,12 @@ cmd_fork_clean() {
             log_warn "Cannot determine upstream branch for $repo_id"
             failed=$((failed + 1))
             record_fork_clean_result "$repo_id" failed "unknown upstream branch" "$local_path"
+            continue
+        fi
+        if ! checkout_error=$(fork_check_checkout "$local_path" "$checkout_git_dir" "$checkout_head" "$checkout_ref"); then
+            log_error "Cannot clean $repo_id: $checkout_error"
+            failed=$((failed + 1))
+            record_fork_clean_result "$repo_id" failed "$checkout_error" "$local_path"
             continue
         fi
         local branch_ref="refs/heads/$up_branch" upstream_ref="refs/remotes/$upstream_remote/$up_branch"
@@ -27295,6 +27458,14 @@ cmd_fork_clean() {
             continue
         fi
 
+        local origin_urls=""
+        if ! checkout_error=$(fork_check_checkout "$local_path" "$checkout_git_dir" "$checkout_head" "$checkout_ref" true) ||
+           { [[ "$do_push" == true ]] && ! origin_urls=$(git -C "$local_path" remote get-url --push --all origin); }; then
+            failed=$((failed + 1))
+            record_fork_clean_result "$repo_id" failed "${checkout_error:-cannot inspect publication destination}" "$local_path"
+            continue
+        fi
+
         # Create rescue branch before any destructive operation
         if [[ "$no_rescue" != "true" ]]; then
             local rescue_branch
@@ -27311,25 +27482,25 @@ cmd_fork_clean() {
 
         # A rescue branch captures the inspected tip. Recheck it before acting.
         local current_tip
-        if ! current_tip=$(git -C "$local_path" rev-parse --verify "$branch_ref^{commit}") ||
+        if ! checkout_error=$(fork_check_checkout "$local_path" "$checkout_git_dir" "$checkout_head" "$checkout_ref" true) ||
+           ! current_tip=$(git -C "$local_path" rev-parse --verify "$branch_ref^{commit}") ||
            [[ "$current_tip" != "$before_sha" ]]; then
             log_error "$repo_id: $up_branch changed during inspection"
             failed=$((failed + 1))
-            record_fork_clean_result "$repo_id" failed "branch changed before cleanup" "$local_path"
+            record_fork_clean_result "$repo_id" failed "${checkout_error:-branch changed before cleanup}" "$local_path"
             continue
         fi
-        local current_ref clean_ok=false
-        current_ref=$(git -C "$local_path" symbolic-ref --quiet HEAD 2>/dev/null) || current_ref=""
+        local current_ref="$checkout_ref" clean_ok=false
         if [[ "$current_ref" == "$branch_ref" ]]; then
             if [[ "$do_reset" == true ]]; then
-                git -C "$local_path" reset --hard --quiet "$upstream_sha" && clean_ok=true
+                git -C "$local_path" reset --hard --quiet "$upstream_sha" >&2 && clean_ok=true
             else
-                git -C "$local_path" merge --ff-only --quiet "$upstream_sha" && clean_ok=true
+                git -C "$local_path" merge --ff-only --quiet "$upstream_sha" >&2 && clean_ok=true
             fi
         elif [[ "$do_reset" == true ]]; then
             # Update the off-checkout branch without touching HEAD or the index.
             # Git also refuses to move a branch checked out in another worktree.
-            git -C "$local_path" branch --force -- "$up_branch" "$upstream_sha" && clean_ok=true
+            git -C "$local_path" branch --force -- "$up_branch" "$upstream_sha" >&2 && clean_ok=true
         else
             # The ahead count is positive. An ff-only merge can succeed only
             # when upstream is already an ancestor, which leaves the tip intact.
@@ -27345,10 +27516,21 @@ cmd_fork_clean() {
                 record_fork_clean_result "$repo_id" failed "cannot verify resulting branch" "$local_path"
                 continue
             fi
+            local expected_head="$checkout_head" expected_branch="$before_sha"
+            [[ "$do_reset" != true ]] || expected_branch="$upstream_sha"
+            [[ "$checkout_ref" != "$branch_ref" ]] || expected_head="$expected_branch"
+            if [[ "$after_sha" != "$expected_branch" ]] ||
+               ! checkout_error=$(fork_check_checkout "$local_path" "$checkout_git_dir" "$expected_head" "$checkout_ref" true); then
+                log_error "$repo_id: cleanup result could not be verified"
+                failed=$((failed + 1))
+                record_fork_clean_result "$repo_id" failed "${checkout_error:-unexpected cleanup branch tip}" "$local_path"
+                continue
+            fi
             if [[ "$do_push" == "true" ]]; then
                 local -a push_options=()
                 [[ "$do_reset" == "true" ]] && push_options+=(--force-with-lease)
-                if ! git -C "$local_path" push --quiet ${push_options[@]+"${push_options[@]}"} origin "$after_sha:$branch_ref"; then
+                if [[ "$(git -C "$local_path" remote get-url --push --all origin)" != "$origin_urls" ]] ||
+                   ! run_network_command git -C "$local_path" push --quiet ${push_options[@]+"${push_options[@]}"} origin "$after_sha:$branch_ref" >&2; then
                     log_warn "Failed to push $repo_id to origin"
                     failed=$((failed + 1))
                     record_fork_clean_result "$repo_id" failed "local operation completed; push failed" "$local_path"
@@ -31061,7 +31243,7 @@ _robot_docs_schemas() {
             "properties":{"repo":{"type":"string"},"path":{"type":"string"}},
             "oneOf":[
               {"properties":{"status":{"enum":["synced","ahead","behind","diverged"]},"upstream_branch":{"type":"string"},"ahead":{"type":"integer","minimum":0},"behind":{"type":"integer","minimum":0},"dirty":{"type":"boolean"},"polluted":{"type":"boolean"}}},
-              {"required":["reason"],"properties":{"status":{"const":"failed"},"reason":{"enum":["fetch_failed","upstream_branch_unknown","comparison_failed","worktree_status_failed"]},"upstream_branch":{"type":["null","string"]},"ahead":{"type":"null"},"behind":{"type":"null"},"dirty":{"type":"null"},"polluted":{"type":"null"}}}
+              {"required":["reason"],"properties":{"status":{"const":"failed"},"reason":{"enum":["checkout_preflight_failed","fetch_failed","upstream_branch_unknown","comparison_failed","worktree_status_failed"]},"upstream_branch":{"type":["null","string"]},"ahead":{"type":"null"},"behind":{"type":"null"},"dirty":{"type":"null"},"polluted":{"type":"null"}}}
             ]
           }}
         }
