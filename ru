@@ -777,7 +777,7 @@ repo_matches_filter() {
 # Print manager<TAB>file on success, return 1 without Node evidence, or print
 # a diagnostic and return 3 if the project inputs disagree or are unreadable.
 _resolve_node_manager() {
-    local repo="$1" declared="" manager="" evidence="" file owner
+    local repo="$1" inherited="${2:-npm}" declared="" manager="" evidence="" file owner
     if [[ -e "$repo/package.json" || -L "$repo/package.json" ]]; then
         if [[ ! -f "$repo/package.json" || -L "$repo/package.json" ]] ||
            ! declared=$(jq -rse '
@@ -823,7 +823,7 @@ _resolve_node_manager() {
         manager="$owner"
     done
     [[ -n "$evidence" ]] || return 1
-    printf '%s\t%s\n' "${manager:-npm}" "$evidence"
+    printf '%s\t%s\n' "${manager:-$inherited}" "$evidence"
 }
 
 # Detect package managers in a repository by checking for manifest/lockfiles.
@@ -1559,6 +1559,98 @@ _dep_scan_error() {
     return 3
 }
 
+# Native recursive outdated JSON keys by dependency name and can overwrite
+# different versions used by workspace members. Enumerate the workspace once,
+# then scan each importer separately and keep its path on every record.
+_dep_scan_pnpm() {
+    local root projects listing member physical relative output rows rc selection
+    local -a batches=() options=()
+    root=$(cd -P -- "$1" && pwd -P) || return 3
+    if ! command -v pnpm &>/dev/null; then
+        _dep_scan_error pnpm missing_tool "pnpm is not installed"
+        return 3
+    fi
+    if [[ -f "$root/pnpm-workspace.yaml" ]]; then
+        if ! listing=$(cd "$root" && pnpm list --recursive --depth=-1 --json); then
+            _dep_scan_error pnpm command_failed "Could not enumerate the pnpm workspace"
+            return 3
+        fi
+        if ! projects=$(printf '%s\n' "$listing" | jq -rse '
+            if length == 1 and (.[0] | type == "array" and length > 0 and
+                all(.[]; (.path | type == "string" and startswith("/") and (test("[[:cntrl:]]") | not))))
+            then .[0] | map(.path) | unique[] else error("Invalid workspace inventory") end'); then
+            _dep_scan_error pnpm invalid_output "Invalid pnpm workspace inventory"
+            return 3
+        fi
+        # pnpm can exclude the root from recursive output via configuration.
+        if [[ -f "$root/package.json" ]]; then
+            projects="$root"$'\n'"$projects"
+        fi
+    elif [[ -f "$root/package.json" ]]; then
+        projects=$root
+        options=(--ignore-workspace)
+    else
+        _dep_scan_error pnpm unsupported_scan "pnpm discovery requires a project manifest or workspace"
+        return 3
+    fi
+
+    local -A seen=()
+    while IFS= read -r member; do
+        if ! physical=$(cd -P -- "$member" && pwd -P) ||
+           [[ "$physical" != "$root" && "$physical" != "$root/"* ]]; then
+            _dep_scan_error pnpm unsupported_scan "Cannot verify a package.json inside this repository for $member"
+            return 3
+        fi
+        # Some workspace inventories include a root with no package of its own.
+        if [[ "$physical" == "$root" && ! -e "$root/package.json" && ! -L "$root/package.json" ]]; then
+            continue
+        fi
+        if [[ ! -f "$physical/package.json" || -L "$physical/package.json" ]]; then
+            _dep_scan_error pnpm unsupported_scan "Cannot verify package.json for $physical"
+            return 3
+        fi
+        [[ -z "${seen[$physical]:-}" ]] || continue
+        seen[$physical]=1
+        if [[ "$physical" != "$root" ]]; then
+            if ! selection=$(_resolve_node_manager "$physical" pnpm) || [[ "${selection%%$'\t'*}" != pnpm ]]; then
+                _dep_scan_error pnpm manager_mismatch "Workspace member $physical has conflicting package manager evidence"
+                return 3
+            fi
+        fi
+        relative=${physical#"$root"/}
+        [[ "$physical" != "$root" ]] || relative=.
+        rc=0
+        output=$(cd "$physical" && pnpm "${options[@]}" outdated --format json) || rc=$?
+        if (( rc > 1 )); then
+            _dep_scan_error pnpm command_failed "pnpm outdated exited $rc for $relative"
+            return 3
+        fi
+        if ! rows=$(printf '%s\n' "$output" | jq -cse --arg project "$relative" '
+            def text: type == "string" and length > 0;
+            if length != 1 or (.[0] | type != "object") then error("Invalid pnpm result") else
+            [.[0] | to_entries[] | .key as $name | .value |
+                if type == "object" and ($name | text) and (.wanted | text) and (.latest | text)
+                    and (.current == null or (.current | text))
+                    and (.dependencyType == "dependencies" or .dependencyType == "optionalDependencies"
+                        or .dependencyType == "devDependencies")
+                then {name:$name,current:(.current // "MISSING"),wanted,latest,dependencyType,project:$project}
+                else error("Incomplete pnpm dependency") end] end'); then
+            _dep_scan_error pnpm invalid_output "pnpm returned invalid dependency data for $relative"
+            return 3
+        fi
+        if [[ ( "$rc" == 1 && "$rows" == '[]' ) || ( "$rc" == 0 && "$rows" != '[]' ) ]]; then
+            _dep_scan_error pnpm command_failed "pnpm exit status disagrees with its outdated set for $relative"
+            return 3
+        fi
+        batches+=("$rows")
+    done < <(printf '%s\n' "$projects")
+    if (( ${#batches[@]} == 0 )); then
+        _dep_scan_error pnpm unsupported_scan "No workspace package manifest found"
+        return 3
+    fi
+    printf '%s\n' "${batches[@]}" | jq -cs '{manager:"pnpm",status:"ok",outdated:(add // [])}'
+}
+
 # Read direct pins from the project. Ask pip's configured indexes about those
 # names without installing anything or treating the host environment as a lock.
 _dep_scan_pip_pins() {
@@ -1704,21 +1796,25 @@ _check_outdated_for_manager() {
     fi
 
     case "$manager" in
-        npm)
+        npm|pnpm)
             # Recheck ownership even for a caller selecting a manager directly.
             local selection selected node_rc=0
             selection=$(_resolve_node_manager "$repo_path") || node_rc=$?
             if [[ "$node_rc" -ne 0 ]]; then
-                _dep_scan_error npm node_manager_unresolved "${selection:-No Node package manifest or lockfile found}"
+                _dep_scan_error "$manager" node_manager_unresolved "${selection:-No Node package manifest or lockfile found}"
                 return 3
             fi
             selected=${selection%%$'\t'*}
-            if [[ "$selected" != npm ]]; then
-                _dep_scan_error npm manager_mismatch "This project selects $selected; npm cannot report its dependency state"
+            if [[ "$selected" != "$manager" ]]; then
+                _dep_scan_error "$manager" manager_mismatch "This project selects $selected; $manager cannot report its dependency state"
                 return 3
             fi
+            if [[ "$manager" == pnpm ]]; then
+                _dep_scan_pnpm "$repo_path"
+                return "$?"
+            fi
             if [[ "$selection" != $'npm\tpackage.json' ]]; then
-                _dep_scan_error npm unsupported_scan "A root package.json is required for npm dependency discovery"
+                _dep_scan_error "$manager" unsupported_scan "A root package.json is required for npm dependency discovery"
                 return 3
             fi
             tool=npm
@@ -1787,7 +1883,7 @@ _check_outdated_for_manager() {
                 then .installed | map({name,current:.version,latest})
                 else error("Invalid Composer result") end'
             ;;
-        yarn|pnpm|bundler|maven|gradle)
+        yarn|bundler|maven|gradle)
             _dep_scan_error "$manager" unsupported_scan "Dependency discovery for $manager is not implemented"
             return 3
             ;;
@@ -4198,17 +4294,17 @@ cmd_dep_update() {
                 .results // [] | .[] |
                 "\(.manager):" as $mgr |
                 .outdated // [] | .[] |
-                "  \($mgr) \(if .crate_name then "[\(.crate_name)] " else "" end)\(.name): \(.current) -> \(.latest)"
+                "  \($mgr) \(if .crate_name or .project then "[\(.crate_name // .project)] " else "" end)\(.name): \(.current) -> \(.latest)"
             ' >&2 || true
             results+=("$(jq -cen --arg repo "$repo_path" --argjson deps "$outdated_json" '{repo:$repo,status:"pending",outdated:$deps}')")
             continue
         fi
 
-        if printf '%s\n' "$outdated_json" | jq -e 'any(.results[]; .manager == "pip" and (.outdated | length > 0))' >/dev/null; then
-            log_error "Python pins can be previewed with --dry-run; automatic updates require verified lockfile support"
+        if printf '%s\n' "$outdated_json" | jq -e 'any(.results[]; (.manager == "pip" or .manager == "pnpm") and (.outdated | length > 0))' >/dev/null; then
+            log_error "This scan includes preview-only dependencies; use --dry-run to inspect them"
             ((failed++))
             results+=("$(jq -cn --arg repo "$repo_path" '{repo:$repo,status:"failed",error_code:"unsupported_update",
-                error:"Python pin discovery is available, but lockfile updates are unsupported"}')")
+                error:"Automatic updates for Python pins and pnpm require verified lockfile support"}')")
             continue
         fi
 
@@ -4339,12 +4435,12 @@ _filter_major_updates() {
     # Filter out packages where major version differs
     local filtered
     filtered=$(echo "$json" | jq '
-        def is_major_update:
+        def is_major_update($manager):
             def major:
                 if type == "string" and test("^v?[0-9]+\\.[0-9]+\\.[0-9]+(-[0-9A-Za-z-]+(\\.[0-9A-Za-z-]+)*)?(\\+[0-9A-Za-z-]+(\\.[0-9A-Za-z-]+)*)?$")
                 then ltrimstr("v") | split(".")[0]
                 else error("Cannot classify non-semver dependency version") end;
-            (.current | major) as $curr_major |
+            (if $manager == "pnpm" and .current == "MISSING" then .wanted else .current end | major) as $curr_major |
             (.latest | major) as $lat_major |
             $curr_major != $lat_major;
 
@@ -4353,7 +4449,7 @@ _filter_major_updates() {
             .outdated = (.outdated // [] | map(select(
                 (if $manager == "pip" then
                     if (.major_update | type) == "boolean" then .major_update else error("Missing PEP 440 classification") end
-                 else is_major_update end) | not)))
+                 else is_major_update($manager) end) | not)))
         )) |
         .total_outdated = ([.results[].outdated | length] | add // 0)
     ') || return 3

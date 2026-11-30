@@ -2670,7 +2670,7 @@ A discovery preview (`--dry-run`) requires jq and the project’s package manage
 ### Supported Package Managers
 
 `ru dep-update` detects these manifests. Automatic discovery currently has
-adapters for npm, Cargo (requires `cargo-outdated`), Go modules, Composer, and
+adapters for npm, pnpm, Cargo (requires `cargo-outdated`), Go modules, Composer, and
 standalone Python requirements files with exact pins.
 
 | Manager | Detection Files | Discovery |
@@ -2679,7 +2679,8 @@ standalone Python requirements files with exact pins.
 | cargo | `Cargo.toml` | `cargo outdated --workspace --root-deps-only --format json` |
 | go | `go.mod` | `go list -m -u -json all` |
 | composer | `composer.json` | `composer outdated --format=json` |
-| yarn/pnpm | `yarn.lock`, `pnpm-lock.yaml` | Explicit unsupported-scan error |
+| pnpm | `packageManager`, `pnpm-lock.yaml`, `pnpm-workspace.yaml` | `pnpm outdated --format json` per project |
+| yarn | `yarn.lock` | Explicit unsupported-scan error |
 | pip/pipenv | `requirements.txt`, `pyproject.toml`, `setup.py`, `Pipfile` | `pip index versions` for a standalone root `requirements.txt` with exact package pins. Other Python manifest forms return an unsupported-scan error. |
 | bundler | `Gemfile` | Explicit unsupported-scan error |
 | maven/gradle | `pom.xml`, `build.gradle`, `build.gradle.kts` | Explicit unsupported-scan error |
@@ -2721,8 +2722,18 @@ Node projects select a manager through `packageManager`, the manager named in
 `devEngines.packageManager`, or root manager files such as `yarn.lock`,
 `pnpm-lock.yaml`, and `package-lock.json`. Conflicting declarations or lockfiles
 produce a failed scan. A standalone `package.json` with no manager declaration
-defaults to npm. Yarn, pnpm, and Bun are detected but cannot yet produce a
+defaults to npm. Yarn and Bun are detected but cannot yet produce a
 verified dependency preview.
+
+For pnpm, `ru dep-update --manager=pnpm --dry-run` discovers direct dependencies
+using the native registry and lockfile configuration. In a workspace, RU lists
+the members and scans each package separately, including a root package.
+JSON records retain the relative `project` path, dependency type, and locked
+`wanted` version. If the package is uninstalled, its `current` value is
+`MISSING` and the default major-version filter uses the locked version.
+A failed member scan fails the repository. Automatic pnpm updates return
+`unsupported_update` until a lockfile verification adapter is available.
+
 For a standalone Python `requirements.txt`, RU reads each `name==version` pin and
 queries the indexes configured for `python3 -m pip`. It compares PEP 440
 versions for the active interpreter and platform without installing packages.

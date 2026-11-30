@@ -56,7 +56,7 @@ extract_function() {
 }
 
 source <(extract_function "detect_package_managers" "$PROJECT_DIR/ru")
-for scan_function in _resolve_node_manager _dep_scan_error _dep_scan_pip_pins _check_outdated_for_manager check_outdated_deps \
+for scan_function in _resolve_node_manager _dep_scan_pnpm _dep_scan_error _dep_scan_pip_pins _check_outdated_for_manager check_outdated_deps \
     cmd_dep_update _dep_update_skipped_json _filter_outdated_deps _filter_major_updates \
     validate_ai_session_result detect_test_command detect_dep_update_test_command run_test_gate; do
     source_ru_function "$scan_function"
@@ -720,13 +720,80 @@ test_dep_scan_other_manager_contracts() {
         assert_dep_scan_result "$result" "$rc" 3 \
             '.results[0].error_code == "invalid_output"' "Go embedded registry error"
 
-        for manager in pip pipenv yarn pnpm bundler maven gradle unknown; do
+        for manager in pip pipenv yarn bundler maven gradle unknown; do
             result=$(check_outdated_deps "$PROJECT_DIR" "$manager"); rc=$?
             assert_dep_scan_result "$result" "$rc" 3 \
                 '.status == "error" and .failed_managers == 1 and (.results[0].error | length > 0)' \
                 "$manager is an explicit limitation"
         done
         [[ "$TF_ASSERTIONS_FAILED" -eq "$scan_failures_before" ]]
+    )
+}
+
+test_dep_scan_pnpm_workspace() {
+    (
+        local before=$TF_ASSERTIONS_FAILED result rc
+        setup_test_env
+        TEMP_DIR=$(cd "$TEMP_DIR" && pwd -P)
+        ntm() { return 98; }
+        claude() { return 98; }
+        local root="$TEMP_DIR/workspace" child="$TEMP_DIR/workspace/packages/member with spaces"
+        mkdir -p "$child"
+        printf '{}\n' > "$root/package.json"
+        printf '{}\n' > "$child/package.json"
+        touch "$root/pnpm-workspace.yaml"
+        local member_payload='{"lib":{"wanted":"2.0.0","latest":"3.1.0","dependencyType":"devDependencies"}}'
+        local member_rc=1
+        pnpm() {
+            case "$*" in
+                'list --recursive --depth=-1 --json') jq -cn --arg p "$child" --arg r "$root" 'if $ENV.RU_PNPM_LIST_ROOT then [{path:$r},{path:$p}] else [{path:$p}] end' ;;
+                'outdated --format json')
+                    if [[ "$PWD" == "$root" ]]; then
+                        printf '%s\n' '{"lib":{"current":"1.0.0","wanted":"1.0.0","latest":"1.1.0","dependencyType":"dependencies"}}'
+                        return 1
+                    fi
+                    [[ "$PWD" == "$child" ]] || return 22
+                    printf '%s\n' "$member_payload"
+                    return "$member_rc"
+                    ;;
+                *) return 22 ;;
+            esac
+        }
+        local JSON_OUTPUT=true ARGS=(--dry-run --major "--repo=$root")
+        result=$(cmd_dep_update); rc=$?
+        assert_dep_scan_result "$result" "$rc" 0 \
+            '.processed == 1 and (.results[0].outdated.results[0].outdated |
+                length == 2 and .[0].project == "." and .[1].project == "packages/member with spaces"
+                and .[1].current == "MISSING" and .[1].wanted == "2.0.0")' "pnpm retains root and workspace versions of the same dependency"
+        ARGS=(--dry-run "--repo=$root")
+        result=$(cmd_dep_update); rc=$?
+        assert_dep_scan_result "$result" "$rc" 0 \
+            '.results[0].outdated.total_outdated == 1 and .results[0].outdated.results[0].outdated[0].project == "."' \
+            "pnpm filters major changes using locked version for a missing install"
+        ARGS=("--repo=$root")
+        result=$(cmd_dep_update); rc=$?
+        assert_dep_scan_result "$result" "$rc" 1 '.results[0].error_code == "unsupported_update"' "pnpm apply is refused before provider setup"
+        member_rc=9
+        result=$(check_outdated_deps "$root" pnpm); rc=$?
+        assert_dep_scan_result "$result" "$rc" 3 '.total_outdated == 0 and .results[0].error_code == "command_failed"' \
+            "a failed workspace package invalidates partial pnpm results"
+        for member_payload in '{}' '{"lib":{"wanted":"1","dependencyType":"dependencies"}}' '[]' '{} {}'; do
+            member_rc=1
+            result=$(check_outdated_deps "$root" pnpm); rc=$?
+            assert_dep_scan_result "$result" "$rc" 3 '.total_outdated == 0 and .failed_managers == 1' "pnpm refuses invalid result $member_payload"
+        done
+        member_payload='{}' member_rc=0
+        result=$(check_outdated_deps "$root" pnpm); rc=$?
+        assert_dep_scan_result "$result" "$rc" 0 '.total_outdated == 1' "a current workspace member contributes no rows"
+        rm "$root/package.json"
+        export RU_PNPM_LIST_ROOT=1
+        result=$(check_outdated_deps "$root" pnpm); rc=$?
+        assert_dep_scan_result "$result" "$rc" 1 '.failed_managers == 0 and .total_outdated == 0' "pnpm checks members under a manifest-less workspace root"
+        touch "$child/yarn.lock"
+        result=$(check_outdated_deps "$root" pnpm); rc=$?
+        assert_dep_scan_result "$result" "$rc" 3 '.results[0].error_code == "manager_mismatch"' "pnpm refuses conflicting workspace ownership"
+        cleanup_test_env
+        [[ "$TF_ASSERTIONS_FAILED" -eq "$before" ]]
     )
 }
 
@@ -787,13 +854,17 @@ test_node_manager_selection() {
         # run in command substitutions.
         npm() { echo called >> "$TEMP_DIR/npm-called"; printf '{}\n'; }
         local JSON_OUTPUT=true ARGS=(--dry-run "--repo=$fixture")
+        pnpm() { return 23; }
+        local expected_error
         for manager in pnpm yarn; do
+            expected_error=unsupported_scan
+            [[ "$manager" != pnpm ]] || expected_error=command_failed
             printf '{"packageManager":"%s@4.0.0"}\n' "$manager" > "$fixture/package.json"
             result=$(detect_package_managers "$fixture"); rc=$?
             assert_dep_scan_result "$result" "$rc" 0 ".managers == [\"$manager\"]" "$manager declaration without lock"
             result=$(cmd_dep_update); rc=$?
             assert_dep_scan_result "$result" "$rc" 1 \
-                ".results[0].scan.results[0] | .manager == \"$manager\" and .error_code == \"unsupported_scan\"" "$manager selects its own scanner"
+                ".results[0].scan.results[0] | .manager == \"$manager\" and .error_code == \"$expected_error\"" "$manager selects its own scanner"
             result=$(check_outdated_deps "$fixture" npm); rc=$?
             assert_dep_scan_result "$result" "$rc" 3 '.results[0].error_code == "manager_mismatch"' "explicit npm scan rejects $manager"
         done
@@ -1382,12 +1453,16 @@ test_dep_scan_npm_lockfile_contract() {
         claude() { return 93; }
         run_dep_update_transactions() { printf 'UNEXPECTED transaction\n' >&2; return 94; }
         local JSON_OUTPUT=true
+        pnpm() { return 23; }
+        local expected_error
         for project_kind in yarn pnpm; do
+            expected_error=unsupported_scan
+            [[ "$project_kind" != pnpm ]] || expected_error=command_failed
             local ARGS=(--dry-run --major "--repo=$fixture_root/$project_kind")
             result=$(cmd_dep_update); rc=$?
             assert_dep_scan_result "$result" "$rc" 1 \
-                '.failed == 1 and .skipped == 0 and .processed == 0
-                 and .results[0].scan.results[0].error_code == "unsupported_scan"' \
+                ".failed == 1 and .skipped == 0 and .processed == 0
+                 and .results[0].scan.results[0].error_code == \"$expected_error\"" \
                 "$project_kind lockfile cannot use npm current result"
         done
         local ARGS=(--dry-run --major "--repo=$fixture_root/npm")
@@ -1540,6 +1615,7 @@ main() {
 
     run_test test_dep_scan_npm_contract
     run_test test_dep_scan_other_manager_contracts
+    run_test test_dep_scan_pnpm_workspace
     run_test test_dep_scan_pip_pins
     run_test test_node_manager_selection
     run_test test_dep_scan_cargo_workspace_contract
