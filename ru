@@ -2714,7 +2714,7 @@ run_ai_session_workflow() {
     local transport=failed transport_exit=2 status=failed result_exit=2 error='spawn failed' cleanup_status=not_started cleanup_exit=0
     local dependency_request="${session_dependency_request:-null}" dependency_before=null dependency_json=null dependency_exit=0
     printf 'preflight\n' > "$artifact_dir/phase"
-    if [[ "$dependency_request" != null ]] && ! dep_update_git_environment_safe; then
+    if [[ "$dependency_request" != null ]] && ! git_routing_environment_safe; then
         run_with_input "$dependency_request" jq -c \
             '. + {status:"unverified",error_code:"unsafe_git_environment",error:"Inherited Git routing overrides prevent repository ownership verification"}' > "$artifact_dir/dependency.json" || return 2
         return 1
@@ -3727,7 +3727,7 @@ Exit Codes:
 # Git routing overrides can select another repository even with an explicit
 # -C path, or publish to a namespace that ordinary receiver refs never observe.
 # Refuse their presence instead of silently changing the caller's selection.
-dep_update_git_environment_safe() {
+git_routing_environment_safe() {
     local variable
     for variable in GIT_DIR GIT_WORK_TREE GIT_COMMON_DIR GIT_INDEX_FILE \
         GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES GIT_NAMESPACE; do
@@ -3747,7 +3747,7 @@ dep_update_go_workspace_safe() {
 
 dep_update_repo_matches() {
     local path="$1" head="$2" ref="$3" expected_npm_lock="${4:-}" root untracked state state_path
-    dep_update_git_environment_safe || return 1
+    git_routing_environment_safe || return 1
     root=$(git -C "$path" rev-parse --show-toplevel) || return 1
     root=$(cd "$root" && pwd -P) || return 1
     [[ "$root" == "$path" ]] || return 1
@@ -3789,7 +3789,7 @@ dep_update_install_command() {
 
 dep_update_clone_attempt() {
     local source="$1" head="$2" ref="$3" destination="$4" identity value
-    dep_update_git_environment_safe || return 1
+    git_routing_environment_safe || return 1
     # Independent objects, index, refs and configuration. Do not share a worktree.
     git -c protocol.file.allow=always clone --quiet --no-hardlinks --no-local --single-branch \
         --branch "${ref#refs/heads/}" -- "$source" "$destination" || return 1
@@ -3849,7 +3849,7 @@ run_dep_update_transactions() {
     evidence=$(mktemp -d "${TMPDIR:-/tmp}/ru-dep-update.XXXXXX") || return 2
     printf '%s\n' "$requests" > "$evidence/requests.json" || return 2
     head=""; ref=""
-    if ! dep_update_git_environment_safe; then
+    if ! git_routing_environment_safe; then
         error='Inherited Git routing overrides prevent repository ownership verification'
         error_code=unsafe_git_environment
     else
@@ -4015,7 +4015,7 @@ run_dep_update_transactions() {
         error='One or more requested dependencies could not be updated and verified; inspect individual receipts'
     fi
     local observed_head="" observed_ref="" final_state_verified=false
-    if dep_update_git_environment_safe; then
+    if git_routing_environment_safe; then
         observed_head=$(git -C "$repo" rev-parse --verify HEAD) || observed_head=""
         observed_ref=$(git -C "$repo" symbolic-ref --quiet HEAD) || observed_ref=""
     fi
@@ -8118,7 +8118,8 @@ sweep_receipt_update() {
 # user owns. repo_preflight_check also inspects linked worktrees and modules.
 sweep_resume_checkout_ok() {
     local path="$1" ref="$2" expected="$3" current actual changes
-    [[ -z "${GIT_INDEX_FILE:-}" && "$expected" =~ ^([0-9a-f]{40}|[0-9a-f]{64})$ && "$ref" == refs/heads/* ]] &&
+    git_routing_environment_safe &&
+        [[ "$expected" =~ ^([0-9a-f]{40}|[0-9a-f]{64})$ && "$ref" == refs/heads/* ]] &&
         current=$(git -C "$path" symbolic-ref --quiet HEAD) && [[ "$current" == "$ref" ]] &&
         actual=$(git -C "$path" rev-parse --verify HEAD) && [[ "$actual" == "$expected" ]] &&
         repo_preflight_check "$path" &&
@@ -30803,6 +30804,13 @@ cmd_agent_sweep() {
     # Resume and restart are mutually exclusive
     if [[ "$resume" == true && "$restart" == true ]]; then
         log_error "Cannot use --resume and --restart together"
+        return 4
+    fi
+
+    # Git -C does not override inherited metadata, object, index or namespace
+    # routing. Verify ownership before discovery can skip work or touch refs.
+    if ! git_routing_environment_safe; then
+        log_error "Inherited Git routing overrides prevent agent-sweep from verifying the configured checkout"
         return 4
     fi
 

@@ -915,6 +915,56 @@ test_agent_sweep_parallel_checkout_identities() {
     log_test_pass "$test_name"
 }
 
+test_agent_sweep_refuses_inherited_git_routing() {
+    local test_name="agent-sweep: Git routing overrides cannot redirect a new or pending sweep"
+    log_test_start "$test_name"
+    e2e_setup
+    e2e_create_mock_ntm spawn_fail
+    e2e_init_ru
+
+    local repo_dir twin="$E2E_TEMP_DIR/unselected" initial_head twin_refs rc=0 output
+    local state_dir="$XDG_STATE_HOME/ru/agent-sweep"
+    repo_dir=$(create_dirty_repo testrepo)
+    e2e_add_repo example/testrepo
+    git clone --quiet "$E2E_TEMP_DIR/remotes/testrepo.git" "$twin"
+    git -C "$twin" config user.email test@test.com
+    git -C "$twin" config user.name "Test User"
+    initial_head=$(git -C "$repo_dir" rev-parse HEAD)
+    twin_refs=$(git -C "$twin" for-each-ref)
+    export NTM_MOCK_ARGS_LOG="$E2E_TEMP_DIR/redirected-fresh.calls"
+    output=$(GIT_DIR="$twin/.git" "$E2E_RU_SCRIPT" agent-sweep 2>&1) || rc=$?
+    assert_equals 4 "$rc" "A different repository's Git directory is refused before discovery"
+    assert_contains "$output" "Git routing" "The error identifies the environment conflict"
+    assert_equals "$twin_refs" "$(git -C "$twin" for-each-ref)" "No backup ref is created in the unselected checkout"
+    assert_equals "$initial_head" "$(git -C "$repo_dir" rev-parse HEAD)" "The selected checkout remains at its original HEAD"
+    assert_true "[[ ! -e \"$state_dir/state.json\" && ! -e \"$state_dir/results.ndjson\" ]]" "The redirected attempt creates no sweep state"
+    assert_true "[[ ! -s \"$NTM_MOCK_ARGS_LOG\" ]]" "No agent receives the redirected checkout"
+
+    # Establish a genuine pending run, then preserve its evidence and target
+    # while an inherited namespace would redirect the receiver's refs.
+    rc=0
+    "$E2E_RU_SCRIPT" agent-sweep --restart >"$E2E_TEMP_DIR/pending.log" 2>&1 || rc=$?
+    assert_equals 1 "$rc" "The controlled spawn failure leaves a pending checkout"
+    cp "$state_dir/state.json" "$E2E_TEMP_DIR/checkpoint"
+    cp "$state_dir/results.ndjson" "$E2E_TEMP_DIR/results"
+    export NTM_MOCK_SCENARIO=ok NTM_MOCK_ARGS_LOG="$E2E_TEMP_DIR/redirected-resume.calls"
+    rc=0
+    output=$(GIT_NAMESPACE=sweep-test "$E2E_RU_SCRIPT" agent-sweep --resume 2>&1) || rc=$?
+    assert_equals 4 "$rc" "A redirected ref namespace is refused on resume"
+    assert_contains "$output" "Git routing" "Resume reports the same environment conflict"
+    assert_true "cmp -s \"$state_dir/state.json\" \"$E2E_TEMP_DIR/checkpoint\"" "Resume leaves the pending checkpoint byte-for-byte intact"
+    assert_true "cmp -s \"$state_dir/results.ndjson\" \"$E2E_TEMP_DIR/results\"" "Resume leaves the results journal intact"
+    assert_true "[[ ! -s \"$NTM_MOCK_ARGS_LOG\" ]]" "Resume does not start an agent under the override"
+    assert_equals "$initial_head" "$(git -C "$repo_dir" rev-parse HEAD)" "The pending checkout remains at its original HEAD"
+    assert_equals dirty "$(cat "$repo_dir/modified.txt")" "The requested working bytes survive"
+    rc=0
+    "$E2E_RU_SCRIPT" agent-sweep --resume >"$E2E_TEMP_DIR/resumed.log" 2>&1 || rc=$?
+    assert_equals 0 "$rc" "The same checkpoint resumes when routing is restored"
+    assert_equals "$initial_head" "$(git -C "$repo_dir" rev-parse HEAD^)" "Recovery creates exactly one work commit"
+    e2e_cleanup
+    log_test_pass "$test_name"
+}
+
 test_agent_sweep_refuses_ambiguous_checkout_scope() {
     local test_name="agent-sweep: aliases, shared indices, and child directories cannot expand scope"
     log_test_start "$test_name"
@@ -1067,6 +1117,7 @@ run_test test_agent_sweep_clean_pending_requires_recovery
 run_test test_agent_sweep_preview_needs_no_agent_tools
 run_test test_agent_sweep_interrupt_drains_parallel_hooks
 run_test test_agent_sweep_parallel_checkout_identities
+run_test test_agent_sweep_refuses_inherited_git_routing
 run_test test_agent_sweep_refuses_ambiguous_checkout_scope
 run_test test_agent_sweep_linked_worktree_anchors
 run_test test_agent_sweep_retry_preserves_initial_anchor

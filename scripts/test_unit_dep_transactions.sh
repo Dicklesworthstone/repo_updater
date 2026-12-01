@@ -364,7 +364,7 @@ test_dep_transaction_git_environment() {
         "$@"
     )
     for variable in GIT_DIR GIT_WORK_TREE GIT_COMMON_DIR GIT_INDEX_FILE GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES GIT_NAMESPACE; do
-        assert_exit_code 1 "$variable is refused before inspecting Git" tx_with_git_environment "$variable" "$twin/.git" dep_update_git_environment_safe
+        assert_exit_code 1 "$variable is refused before inspecting Git" tx_with_git_environment "$variable" "$twin/.git" git_routing_environment_safe
         assert_exit_code 1 "$variable cannot redirect repository ownership" tx_with_git_environment "$variable" "$twin/.git" dep_update_repo_matches "$repo" "$before" refs/heads/main
         assert_exit_code 1 "$variable cannot redirect clone configuration" tx_with_git_environment "$variable" "$twin/.git" dep_update_clone_attempt "$repo" "$before" refs/heads/main "$root/attempt-$variable"
         assert_dir_not_exists "$root/attempt-$variable" "$variable fails before a clone is created"
