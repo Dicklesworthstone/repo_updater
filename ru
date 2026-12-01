@@ -18966,7 +18966,8 @@ handle_session_complete() {
                 if [[ "$identity_ok" != "true" ]]; then
                     log_warn "Session $session_id produced plan failing identity binding"
                     outcome="invalid_identity"
-                elif ! assigned_items=$(printf '%s\n' "${ORCH_REPO_ITEMS[$repo_id]}" | awk -F'|' '{print $2 "#" $3}' | LC_ALL=C sort) ||
+                elif [[ -z "${ORCH_REPO_ITEMS[$repo_id]:-}" ]] ||
+                     ! assigned_items=$(printf '%s\n' "${ORCH_REPO_ITEMS[$repo_id]}" | awk -F'|' '{print $2 "#" $3}' | LC_ALL=C sort) ||
                      ! reviewed_items=$(jq -r '.items[] | "\(.type)#\(.number)"' "$plan_file" | LC_ALL=C sort) ||
                      [[ "$reviewed_items" != "$assigned_items" ]]; then
                     log_error "Final plan does not cover the assigned review items for $repo_id"
@@ -26239,43 +26240,24 @@ count_github_repos() {
 # Build JSON array of items
 # Args: work_items (pipe-separated strings)
 build_review_items_json() {
-    local items=("$@")
-    local item_list=""
+    local item repo_id item_type number title labels created_at updated_at is_draft
+    local score level
 
-    for item in "${items[@]}"; do
+    for item in "$@"; do
         IFS="|" run_with_input "$item" read -r repo_id item_type number title labels created_at updated_at is_draft
         [[ -z "$repo_id" ]] && continue
 
-        local score level number_json labels_json
-        score=$(calculate_item_priority_score "$item_type" "$labels" "$created_at" "$updated_at" "$is_draft" "$repo_id" "$number")
-        level=$(get_priority_level "$score")
+        score=$(calculate_item_priority_score "$item_type" "$labels" "$created_at" "$updated_at" "$is_draft" "$repo_id" "$number") || return 1
+        level=$(get_priority_level "$score") || return 1
 
-        number_json="$number"
-        [[ "$number_json" =~ ^[0-9]+$ ]] || number_json=0
-
-        labels_json="[]"
-        if [[ -n "$labels" ]]; then
-            labels_json=$(printf '%s\n' "$labels" | tr ',' '\n' | jq -R . | jq -s .)
-        fi
-
-        local item_json
-        item_json=$(jq -n \
-            --arg repo "$repo_id" \
-            --arg type "$item_type" \
-            --argjson number "$number_json" \
-            --arg title "$title" \
-            --arg priority "$level" \
-            --argjson score "$score" \
-            --argjson labels "$labels_json" \
-            --arg created_at "$created_at" \
-            --arg updated_at "$updated_at" \
-            '{repo:$repo,type:$type,number:$number,title:$title,priority:$priority,score:$score,labels:$labels,created_at:$created_at,updated_at:$updated_at}')
-
-        [[ -n "$item_list" ]] && item_list+=","
-        item_list+="$item_json"
-    done
-
-    echo "[${item_list}]"
+        [[ "$number" =~ ^[0-9]+$ ]] || number=0
+        # Discovery normalizes pipes and line breaks before forming item rows.
+        printf '%s|%s|%s|%s|%s|%s|%s|%s|%s\n' "$repo_id" "$item_type" "$number" "$title" \
+            "$level" "$score" "$labels" "$created_at" "$updated_at"
+    done | jq -Rn '[inputs | split("|") | {
+        repo:.[0],type:.[1],number:(.[2]|tonumber),title:.[3],priority:.[4],
+        score:(.[5]|tonumber),labels:(.[6]|if . == "" then [] else split(",") end),
+        created_at:.[7],updated_at:.[8]}]'
 }
 
 # Build discovery summary JSON
@@ -26342,30 +26324,24 @@ build_review_discovery_json() {
     timestamp=$(date -u +%Y-%m-%dT%H:%M:%SZ)
 
     local summary_json
-    summary_json=$(build_review_summary_json "$repos_scanned" "${items[@]}")
+    summary_json=$(build_review_summary_json "$repos_scanned" "${items[@]}") || return 1
 
-    local items_json
-    items_json=$(build_review_items_json "${items[@]}")
-
-    jq -n \
+    build_review_items_json "${items[@]}" | jq -e \
         --arg command "review" \
         --arg mode "discovery" \
         --arg run_id "$run_id" \
         --arg timestamp "$timestamp" \
         --argjson summary "$summary_json" \
-        --argjson items "$items_json" \
-        '{command:$command,mode:$mode,run_id:$run_id,timestamp:$timestamp,summary:$summary,items:$items}'
+        '{command:$command,mode:$mode,run_id:$run_id,timestamp:$timestamp,summary:$summary,items:.}'
 }
 
 # Build completion JSON output
-# Args: run_id, mode, start_epoch, exit_code, work_items...
+# Args: run_id, mode, start_epoch, exit_code
 build_review_completion_json() {
     local run_id="$1"
     local mode="$2"
     local start_epoch="$3"
     local exit_code="$4"
-    shift 4
-    local -a items=("$@")
 
     local end_epoch duration_seconds
     end_epoch=$(date +%s)
@@ -26373,16 +26349,6 @@ build_review_completion_json() {
     if [[ "$start_epoch" =~ ^[0-9]+$ ]]; then
         duration_seconds=$((end_epoch - start_epoch))
     fi
-
-    local -A unique_repos=()
-    local item="" repo_id="" idx=0 n_items=${#items[@]}
-    while (( idx < n_items )); do
-        item="${items[$idx]}"
-        repo_id=""
-        IFS="|" run_with_input "$item" read -r repo_id _ _ _ _ _ _ _
-        [[ -n "$repo_id" ]] && unique_repos["$repo_id"]=1
-        idx=$((idx + 1))
-    done
 
     local status="complete"
     if [[ "$exit_code" -eq 5 ]]; then
@@ -26427,12 +26393,6 @@ build_review_completion_json() {
         fi
     fi
 
-    # Fallback when called standalone without state file
-    if [[ "$repos_reviewed" -eq 0 && "$repos_json" == "{}" && "$exit_code" -eq 0 ]]; then
-        repos_reviewed=${#unique_repos[@]}
-        items_processed=${#items[@]}
-    fi
-
     # Accumulate plan counts from worktrees when mapping exists
     if [[ -f "$mapping_file" ]]; then
         local m_repo="" wt_path="" plan_file=""
@@ -26471,15 +26431,14 @@ build_review_completion_json() {
         --argjson duration_seconds "$duration_seconds" \
         "{repos_reviewed:\$repos_reviewed,items_processed:\$items_processed,items_fixed:\$items_fixed,items_skipped:\$items_skipped,items_needs_info:\$items_needs_info,commits_created:\$commits_created,questions_asked:\$questions_asked,duration_seconds:\$duration_seconds}")
 
-    jq -n \
+    run_with_input "$repos_json" jq -e \
         --arg command "review" \
         --arg mode "$mode" \
         --arg run_id "$run_id" \
         --arg status "$status" \
         --argjson exit_code "$exit_code" \
         --argjson summary "$summary_json" \
-        --argjson repos "$repos_json" \
-        "{command:\$command,mode:\$mode,run_id:\$run_id,status:\$status,exit_code:\$exit_code,summary:\$summary,repos:\$repos}"
+        "{command:\$command,mode:\$mode,run_id:\$run_id,status:\$status,exit_code:\$exit_code,summary:\$summary,repos:.}"
 }
 
 #------------------------------------------------------------------------------
@@ -27011,7 +26970,7 @@ cmd_review() {
     if [[ ${#work_items[@]} -eq 0 ]]; then
         log_success "No work items need review"
         if [[ "$JSON_OUTPUT" == "true" ]]; then
-            build_review_discovery_json "$run_id" "$repos_scanned" "${work_items[@]}"
+            build_review_discovery_json "$run_id" "$repos_scanned" "${work_items[@]}" || return 3
         fi
         if [[ "$REVIEW_DRY_RUN" != "true" ]]; then
             clear_review_checkpoint
@@ -27030,7 +26989,7 @@ cmd_review() {
     fi
 
     if [[ "$JSON_OUTPUT" == "true" && "$REVIEW_DRY_RUN" == "true" ]]; then
-        build_review_discovery_json "$run_id" "$repos_scanned" "${work_items[@]}"
+        build_review_discovery_json "$run_id" "$repos_scanned" "${work_items[@]}" || return 3
     fi
 
     # Dry run exit point
@@ -27104,7 +27063,7 @@ cmd_review() {
 
     # Build completion JSON if requested
     if [[ "$JSON_OUTPUT" == "true" ]]; then
-        build_review_completion_json "$run_id" "$REVIEW_MODE" "$review_start_epoch" "$orchestration_code" "${work_items[@]}"
+        build_review_completion_json "$run_id" "$REVIEW_MODE" "$review_start_epoch" "$orchestration_code" || return 3
     fi
 
     finalize_review_exit "$orchestration_code"

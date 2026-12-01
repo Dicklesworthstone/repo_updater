@@ -41,6 +41,8 @@ source_ru_function "record_review_run"
 source_ru_function "get_digest_cache_dir"
 source_ru_function "update_digest_cache"
 source_ru_function "invalidate_digest_cache"
+source_ru_function "build_review_discovery_json"
+source_ru_function "build_review_items_json"
 source_ru_function "build_review_summary_json"
 source_ru_function "build_review_completion_json"
 source_ru_function "cleanup_review_worktrees"
@@ -285,6 +287,13 @@ test_report_structure() {
 
     local items=("owner/repo|issue|1|Test|bug|2025-01-01|2025-01-02|false")
     local completion_json
+    local state_file="$RU_STATE_DIR/review/review-state.json"
+    mkdir -p "$RU_STATE_DIR/review"
+    printf '%s\n' '{"repos":{"owner/repo":{"status":"completed","last_review_run_id":"old-run","issues_reviewed":8}}}' > "$state_file"
+    completion_json=$(build_review_completion_json "run-123" "apply" "$start_epoch" 0 "${items[@]}")
+    assert_equals '[0,0,{}]' "$(jq -c '[.summary.repos_reviewed,.summary.items_processed,.repos]' <<< "$completion_json")" "Stale completion for the same repository earns no credit in a new run"
+
+    printf '%s\n' '{"repos":{"owner/repo":{"status":"completed","last_review_run_id":"run-123","issues_reviewed":1}}}' > "$state_file"
     completion_json=$(build_review_completion_json "run-123" "apply" "$start_epoch" 0 "${items[@]}")
 
     # Verify JSON structure
@@ -303,6 +312,28 @@ test_report_structure() {
     assert_equals "1" "$repos_reviewed" "repos_reviewed should be 1"
 
     log_test_pass "$test_name"
+}
+
+test_large_review_reports() {
+    setup_completion_test
+    local discovery="$TEST_DIR/discovery.json" completion="$TEST_DIR/completion.json"
+    local -a items=()
+    local number title
+    printf -v title '%200s' 'Review the pending change'
+    for ((number=1; number<=512; number++)); do
+        items+=("owner/repo|issue|$number|$title|bug,urgent|2025-01-01|2025-01-02|false")
+    done
+    # Fix the score to isolate serialization from the clock and review history.
+    (
+        calculate_item_priority_score() { echo 55; }
+        build_review_discovery_json run-large 1 "${items[@]}"
+    ) > "$discovery"
+    assert_equals '[512,512,1,512,["bug","urgent"]]' "$(jq -c '[.summary.items_found,(.items|length),.items[0].number,.items[-1].number,.items[-1].labels]' "$discovery")" "Discovery preserves every item and label in the large payload"
+
+    mkdir -p "$RU_STATE_DIR/review"
+    jq -n '{repos: ([range(1; 2001) | {key:("owner/repo" + tostring),value:{status:"completed",last_review_run_id:"run-large",issues_reviewed:1,prs_reviewed:0}}] | from_entries)}' > "$RU_STATE_DIR/review/review-state.json"
+    build_review_completion_json run-large plan "$(date +%s)" 0 > "$completion"
+    assert_equals '[2000,2000,2000]' "$(jq -c '[.summary.repos_reviewed,.summary.items_processed,(.repos|length)]' "$completion")" "Completion preserves every repository and count in the large payload"
 }
 
 test_report_with_exit_code() {
@@ -404,6 +435,7 @@ run_test test_duration_calculation
 
 # Report tests
 run_test test_report_structure
+run_test test_large_review_reports
 run_test test_report_with_exit_code
 
 # Worktree cleanup tests
