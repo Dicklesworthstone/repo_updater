@@ -419,11 +419,19 @@ release_gh_mock() {
     printf '%s\n' "$*" >> "$RELEASE_GH_DIR/calls"
     local arg dir=""
     case "${1:-} ${2:-}" in
+        "repo view") printf 'https://%s\n' "${RELEASE_GH_REPO:-github.com/owner/repo}" ;;
+        "api --hostname")
+            [[ "$3" == github.com && "$4" == "repos/owner/repo/git/ref/tags/v1.2.0" ]] || return 1
+            if [[ -f "$RELEASE_GH_DIR/tag-object" ]]; then cat "$RELEASE_GH_DIR/tag-object"
+            else git -C "$RELEASE_REMOTE" rev-parse --verify refs/tags/v1.2.0; fi
+            ;;
         "release view")
+            [[ " $* " == *' --repo github.com/owner/repo '* ]] || return 98
             [[ -f "$RELEASE_GH_DIR/release-$3" ]] || { printf 'release not found\n' >&2; return 1; }
             jq -cn --arg tag "$3" '{tagName: $tag, url: ("https://github.com/owner/repo/releases/tag/" + $tag)}'
             ;;
         "release create")
+            [[ " $* " == *' --repo github.com/owner/repo '* ]] || return 98
             if [[ -f "$RELEASE_GH_DIR/create-fails" ]]; then
                 rm -f "$RELEASE_GH_DIR/create-fails"
                 printf 'HTTP 502: Bad Gateway\n' >&2
@@ -627,6 +635,12 @@ test_sweep_release_continues_only_its_exact_plan_and_receivers() {
     assert_equals 1 "$rc" "A rejected tag leaves the release resumable"
     assert_equals "$commit" "$(git -C "$RELEASE_REMOTE" rev-parse refs/heads/main)" "The branch was accepted"
     assert_equals "" "$(git -C "$RELEASE_REMOTE" tag -l)" "The rejected tag is absent"
+    git -C "$RELEASE_REPO" config remote.origin.gh-resolved base
+    rc=0
+    execute_release_plan "$plan" "$RELEASE_REPO" "$context" || rc=$?
+    assert_equals 1 "$rc" "Changing the gh CLI default repository invalidates a sweep receipt"
+    assert_equals 1 "$(grep -c '^refs/tags/v1.2.0$' "$RELEASE_REMOTE/calls")" "The changed selection cannot retry the tag"
+    git -C "$RELEASE_REPO" config --unset remote.origin.gh-resolved
     git -C "$RELEASE_REPO" config remote.origin.pushurl "$TEST_DIR/other.git"
     rc=0
     execute_release_plan "$plan" "$RELEASE_REPO" "$context" || rc=$?
@@ -646,6 +660,38 @@ test_sweep_release_continues_only_its_exact_plan_and_receivers() {
     assert_equals 1 "$rc" "Even a clean descendant cannot adopt the release"
     teardown_release_test
     log_test_pass "sweep release continuation verifies its commit, plan and receivers"
+}
+
+test_release_requires_exact_github_tag_and_repository() {
+    log_test_start "release recovery binds the GitHub repository and annotated tag"
+    setup_release_test gh-release
+    local plan rc=0 commit object state calls
+    plan=$(release_plan_json '[]')
+    printf '%s\n' "$RELEASE_BASE" > "$RELEASE_GH_DIR/tag-object"
+    execute_release_plan "$plan" "$RELEASE_REPO" || rc=$?
+    assert_equals 1 "$rc" "A same-named GitHub tag at another object cannot authorize a release"
+    commit=$(git -C "$RELEASE_REPO" rev-parse HEAD)
+    object=$(git -C "$RELEASE_REMOTE" rev-parse refs/tags/v1.2.0)
+    state=$(release_state_file "$RELEASE_REPO" v1.2.0)
+    assert_success "The intended repository and incomplete outcome are durable" jq -e \
+        '.github_repository == "github.com/owner/repo" and .complete == false' "$state"
+    assert_failure "No release was created against the foreign tag" grep -q '^release create' "$RELEASE_GH_DIR/calls"
+
+    printf '%s\n' "$object" > "$RELEASE_GH_DIR/tag-object"
+    calls=$(wc -l < "$RELEASE_GH_DIR/calls")
+    rc=0
+    RELEASE_GH_REPO=github.com/other/repo execute_release_plan "$plan" "$RELEASE_REPO" || rc=$?
+    assert_equals 1 "$rc" "Another repository cannot adopt a pending release"
+    assert_equals 1 "$(( $(wc -l < "$RELEASE_GH_DIR/calls") - calls ))" "Only repository resolution runs for a changed target"
+
+    rc=0
+    execute_release_plan "$plan" "$RELEASE_REPO" || rc=$?
+    assert_equals 0 "$rc" "Restoring the intended repository and tag completes the release"
+    assert_equals 1 "$(grep -c '^release create' "$RELEASE_GH_DIR/calls")" "Exactly one creation request was made"
+    assert_equals "$commit" "$(git -C "$RELEASE_REPO" rev-parse HEAD)" "Recovery reuses the release commit"
+    assert_equals "$object" "$(git -C "$RELEASE_REMOTE" rev-parse refs/tags/v1.2.0)" "Recovery reuses the annotated tag"
+    teardown_release_test
+    log_test_pass "release recovery binds the GitHub repository and annotated tag"
 }
 
 test_sweep_release_preserves_ambiguous_commit_when_receipt_write_fails() {
@@ -1884,6 +1930,7 @@ run_test test_release_plan_tag_only_strategy
 run_test test_release_applies_version_files_changelog_and_publishes
 run_test test_release_failed_check_publishes_nothing_and_retry_continues
 run_test test_release_resumes_after_github_release_failure
+run_test test_release_requires_exact_github_tag_and_repository
 run_test test_sweep_release_continues_only_its_exact_plan_and_receivers
 run_test test_sweep_release_preserves_ambiguous_commit_when_receipt_write_fails
 run_test test_sweep_release_rejects_hook_changes_to_prepared_content

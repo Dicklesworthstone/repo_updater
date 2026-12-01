@@ -6107,6 +6107,14 @@ release_state_resumes() {
     jq -e --arg object "$object" '.tag_object == $object and .complete != true' "$file" >/dev/null 2>&1
 }
 
+# gh repo set-default stores its choice separately from the Git remote URLs.
+# With no selection, emit zero bytes to preserve existing receipt identities.
+release_gh_remote_selection() {
+    local rc=0
+    git -C "$1" config --null --get-regexp '^remote\..*\.gh-resolved$' || rc=$?
+    [[ $rc -eq 0 || $rc -eq 1 ]]
+}
+
 # Hash the effective Git and GitHub destinations without persisting credentials.
 # The commit transport and gh can use different remotes for the same checkout.
 release_checkout_identity() {
@@ -6115,8 +6123,10 @@ release_checkout_identity() {
     ref=$(git -C "$repo_path" symbolic-ref --quiet HEAD) || return 1
     target=$(get_commit_publication_target "$repo_path") || return 1
     remotes=$(git -C "$repo_path" remote -v) || return 1
-    printf '%s\0' "$key" "$ref" "$target" "$remotes" "${GH_REPO:-}" "${GH_HOST:-}" |
-        git -C "$repo_path" hash-object --stdin
+    {
+        printf '%s\0' "$key" "$ref" "$target" "$remotes" "${GH_REPO:-}" "${GH_HOST:-}"
+        release_gh_remote_selection "$repo_path"
+    } | git -C "$repo_path" hash-object --stdin
 }
 
 # Recheck before each publication, including the tag push that follows a
@@ -6641,9 +6651,10 @@ release_publish() {
 # release URL.
 release_publish_github() {
     local repo_path="$1" tag="$2" title="$3" body="$4" plan_json="$5" view output file
-    local sweep_identity="${6:-}" expected_head="${7:-}"
-    local -a gh_args=(release create "$tag" --verify-tag --title "$title")
-    if view=$(cd "$repo_path" && gh release view "$tag" --json tagName,url 2>/dev/null) &&
+    local sweep_identity="${6:-}" expected_head="${7:-}" github_repo="$8" tag_object="$9"
+    local -a gh_args=(release create "$tag" --verify-tag --repo "$github_repo" --title "$title")
+    release_verify_github_tag "$github_repo" "$tag" "$tag_object" || return 1
+    if view=$(cd "$repo_path" && gh release view "$tag" --repo "$github_repo" --json tagName,url 2>/dev/null) &&
        run_with_input "$view" jq -e --arg tag "$tag" '.tagName == $tag' >/dev/null 2>&1; then
         log_info "GitHub release $tag already exists"
     else
@@ -6665,13 +6676,25 @@ release_publish_github() {
             log_error "Failed to create GitHub release: $output"
             return 1
         fi
-        if ! view=$(cd "$repo_path" && gh release view "$tag" --json tagName,url 2>&1) ||
+        if ! view=$(cd "$repo_path" && gh release view "$tag" --repo "$github_repo" --json tagName,url 2>&1) ||
            ! run_with_input "$view" jq -e --arg tag "$tag" '.tagName == $tag' >/dev/null 2>&1; then
             log_error "GitHub does not report a release for $tag after creating it"
             return 1
         fi
     fi
-    run_with_input "$view" jq -r '.url // empty'
+    release_verify_github_tag "$github_repo" "$tag" "$tag_object" || return 1
+    run_with_input "$view" jq -er '.url | select(type == "string" and length > 0)'
+}
+
+# A fork or another GitHub remote may have the same version tag, even on
+# the same commit. --verify-tag alone checks existence, not object identity.
+release_verify_github_tag() {
+    local repo="$1" tag="$2" expected="$3" observed
+    observed=$(gh api --hostname "${repo%%/*}" "repos/${repo#*/}/git/ref/tags/$tag" --jq '.object.sha') &&
+        [[ -n "$expected" && "$observed" == "$expected" ]] || {
+            log_error "GitHub repository $repo does not confirm the published tag object for $tag"
+            return 1
+        }
 }
 
 # Wait until GitHub Actions has finished every run for the release commit.
@@ -6881,7 +6904,7 @@ execute_release_plan() {
         return 1
     fi
 
-    local state_file tag_object="" commit="" output base=""
+    local state_file tag_object="" commit="" output base="" github_repo=""
     state_file=$(release_state_file "$repo_path" "$tag_name") || return 1
     if [[ -f "$state_file" ]]; then
         if [[ -n "$sweep_context" ]]; then
@@ -6968,8 +6991,23 @@ execute_release_plan() {
         if ! command -v gh &>/dev/null; then
             log_warn "gh CLI not available; $tag_name is published but no GitHub release was created"
         else
-            local release_url
-            if ! release_url=$(release_publish_github "$repo_path" "$tag_name" "$title" "$body" "$plan_json" "$sweep_identity" "$commit"); then
+            local release_url repo_url recorded_repo
+            repo_url=$(cd "$repo_path" && gh repo view --json url --jq .url) || {
+                log_error "Cannot resolve the GitHub repository for release $tag_name"
+                return 1
+            }
+            if [[ ! "$repo_url" =~ ^https://([A-Za-z0-9.-]+)/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)/?$ ]]; then
+                log_error "GitHub returned an invalid release repository URL"
+                return 1
+            fi
+            github_repo="${BASH_REMATCH[1]}/${BASH_REMATCH[2]}/${BASH_REMATCH[3]}"
+            recorded_repo=$(jq -r '.github_repository // empty' "$state_file") || return 1
+            if [[ -n "$recorded_repo" && "$recorded_repo" != "$github_repo" ]]; then
+                log_error "The recorded GitHub release repository differs from $github_repo"
+                return 1
+            fi
+            release_state_set "$state_file" '.github_repository = $repo' --arg repo "$github_repo" || return 1
+            if ! release_url=$(release_publish_github "$repo_path" "$tag_name" "$title" "$body" "$plan_json" "$sweep_identity" "$commit" "$github_repo" "$tag_object"); then
                 release_state_set "$state_file" '.steps.github_release = "failed"' || true
                 return 1
             fi
@@ -6979,14 +7017,14 @@ execute_release_plan() {
     fi
 
     if run_with_input "$checks_json" jq -e 'index(["ci"]) != null' >/dev/null; then
-        if ! release_await_ci "$repo_path" "$commit"; then
+        if ! GH_REPO="${github_repo:-${GH_REPO:-}}" release_await_ci "$repo_path" "$commit"; then
             release_state_set "$state_file" '.steps.ci = "failed"' || true
             return 1
         fi
         release_state_set "$state_file" '.steps.ci = "passed"' || return 1
     fi
     if run_with_input "$checks_json" jq -e 'index(["checksums"]) != null' >/dev/null; then
-        if ! release_verify_checksums "$repo_path" "$tag_name"; then
+        if ! GH_REPO="${github_repo:-${GH_REPO:-}}" release_verify_checksums "$repo_path" "$tag_name"; then
             release_state_set "$state_file" '.steps.checksums = "failed"' || true
             return 1
         fi
@@ -7551,6 +7589,7 @@ sweep_publication_identity() {
             push_urls=$(git -C "$path" remote get-url --push --all "$remote") || exit 1
             printf '%s\0' "$remote" "$urls" "$push_urls"
         done < <(printf '%s\n' "$remotes")
+        release_gh_remote_selection "$path"
     ) | git -C "$path" hash-object --stdin
 }
 
