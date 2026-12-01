@@ -177,11 +177,19 @@ test_ntm_review_final_plan_handoff() {
         cat > "$E2E_MOCK_BIN/ntm" <<'NTM'
 #!/usr/bin/env bash
 case "$1" in
+    --robot-spawn=*)
+        output=$("$NTM_BASE_MOCK" "$@") || exit $?
+        printf '%s\n' "$output" | jq '.agents |= map(. + {pane_id:"%101"})'
+        ;;
+    --robot-send=*)
+        [[ " $* " == *' --panes=%101 '* ]] || exit 2
+        exec "$NTM_BASE_MOCK" "$@"
+        ;;
     --robot-activity=*)
         # Return a live, idle Claude pane on every poll. No stream result is
         # emitted by this interactive driver.
-        pane=0.1
-        if [[ -f "$NTM_MOCK_STATE_FILE.final" && "$NTM_HANDOFF_SCENARIO" == replaced ]]; then pane=0.2; fi
+        pane=1
+        if [[ -f "$NTM_MOCK_STATE_FILE.final" && "$NTM_HANDOFF_SCENARIO" == replaced ]]; then pane=2; fi
         if [[ -f "$NTM_MOCK_STATE_FILE.stale" ]]; then
             if [[ -f "$NTM_MOCK_STATE_FILE.first-stale" ]]; then touch "$NTM_MOCK_STATE_FILE.observed-stale"; fi
             touch "$NTM_MOCK_STATE_FILE.first-stale"
@@ -201,7 +209,21 @@ NTM
 case "$1" in
     has-session) [[ -f "$NTM_MOCK_STATE_FILE" && ! -f "$NTM_MOCK_STATE_FILE.stopped" && "${3#=}" == "$(cat "$NTM_MOCK_STATE_FILE")" ]] ;;
     display-message)
+        if [[ "$4" == %101 && "$5" == '#{session_id} #{session_name} #{window_index}.#{pane_index} #{pane_id}' ]]; then
+            printf '$42 %s 0.1 %%101\n' "$(cat "$NTM_MOCK_STATE_FILE")"
+            exit 0
+        fi
         if [[ "$NTM_HANDOFF_SCENARIO" == renamed && -f "$NTM_MOCK_STATE_FILE.final" ]]; then echo '$43'; else echo '$42'; fi ;;
+    list-panes)
+        [[ "$*" == "list-panes -s -t =$(cat "$NTM_MOCK_STATE_FILE") -F #{window_index}.#{pane_index} #{pane_id}" ]] || exit 2
+        if [[ "$NTM_HANDOFF_SCENARIO" == replaced && -f "$NTM_MOCK_STATE_FILE.final" ]]; then
+            printf '%s\n' '0.0 %100' '0.2 %102'
+        else
+            printf '%s\n' '0.0 %100' '0.1 %101'
+        fi ;;
+    capture-pane)
+        [[ "$*" == 'capture-pane -p -t %101 -S -80' ]] || exit 2
+        printf 'Review in progress.\n' ;;
     kill-session)
         [[ "$3" == '$42' ]] || exit 2
         [[ "$NTM_HANDOFF_SCENARIO" != stop-failed ]] || exit 2
@@ -246,6 +268,14 @@ TMUX
                  if has("questions") then .questions[0] += {answered:true,answer:"yes",answered_at:"2026-10-13T10:01:00Z"} else . end |
                  if $mode == "partial" then . else .items += [(.items[0] | .type="pr" | .number=7)] end' \
                 "$plan" > "$plan.next" && mv "$plan.next" "$plan"
+            local token plan_blob candidate_head owned_session
+            token=$(jq -r .completion_token "$wt/.ru/session.state")
+            owned_session=$(jq -r .session_id "$wt/.ru/session.state")
+            plan_blob=$(git -C "$wt" hash-object --no-filters "$plan")
+            candidate_head=$(git -C "$wt" rev-parse HEAD)
+            jq -cn --arg sid "$owned_session" --arg token "$token" --arg blob "$plan_blob" --arg head "$candidate_head" \
+                '{schema_version:1,session_id:$sid,completion_token:$token,plan_blob:$blob,candidate_head:$head}' \
+                > "$wt/.ru/review-complete.json"
         fi
         wait_pid "$pid" 20 || rc=$?
         if [[ "$scenario" == complete ]]; then
@@ -1036,6 +1066,157 @@ test_portable_stat_and_date_capability_detection() {
     log_test_pass "$test_name"
 }
 
+create_interactive_review_fixture() {
+    local bin="$E2E_TEMP_DIR/mock_bin"
+    mkdir -p "$bin" "$NATIVE_REVIEW_ROOT"
+    cat > "$bin/ntm" <<'NTM_REVIEW'
+#!/usr/bin/env bash
+set -uo pipefail
+printf '%s\n' "$*" >> "$NATIVE_REVIEW_ROOT/calls"
+case "${1:-}" in
+    --robot-status) printf '%s\n' '{"success":true,"sessions":[]}' ;;
+    --robot-spawn=*)
+        session=${1#--robot-spawn=}
+        for argument in "$@"; do
+            case "$argument" in --spawn-dir=*) printf '%s' "${argument#--spawn-dir=}" > "$NATIVE_REVIEW_ROOT/worktree" ;; esac
+        done
+        printf '%s' "$session" > "$NATIVE_REVIEW_ROOT/session"
+        jq -n --arg session "$session" '{success:true,session:$session,agents:[{pane:"0.0",pane_id:"%100",type:"user",ready:true},{pane:"0.1",pane_id:"%101",type:"claude",ready:true}]}'
+        ;;
+    --robot-send=*)
+        [[ "$#" -eq 4 && "$2" == --msg-file=- && "$3" == --panes=%101 && "$4" == --type=claude ]] || exit 4
+        cat > "$NATIVE_REVIEW_ROOT/prompt"
+        session=${1#--robot-send=}
+        worktree=$(cat "$NATIVE_REVIEW_ROOT/worktree")
+        mapping_file="$(dirname "$worktree")/mapping.json"
+        mapping=$(jq -c --arg path "$worktree" '.[] | select(.worktree_path == $path)' "$mapping_file")
+        attempt=$(sed -n 's/.*metadata.review_attempt set to "\([^"]*\)".*/\1/p' "$NATIVE_REVIEW_ROOT/prompt")
+        [[ -n "$attempt" ]] || exit 2
+        printf 'native review candidate\n' > "$worktree/fix.txt"
+        git -C "$worktree" add fix.txt && git -C "$worktree" commit -qm 'native review fix' || exit 1
+        head=$(git -C "$worktree" rev-parse HEAD)
+        jq -n --argjson mapping "$mapping" --arg head "$head" --arg mode "$NATIVE_REVIEW_MODE" --arg attempt "$attempt" '{
+            schema_version:1,run_id:$mapping.run_id,
+            repo:(if $mode == "bad-identity" then "other/repo" else $mapping.repo end),
+            worktree_path:$mapping.worktree_path,
+            items:[{type:"issue",number:42,title:"Issue 42",priority:"high",decision:"fix"},
+                   {type:"pr",number:7,title:"PR 7",priority:"high",decision:"fix"}],
+            questions:[],git:{branch:$mapping.branch,base_ref:$mapping.base_ref,base_sha:$mapping.base_sha,commits:[{sha:$head,subject:"native review fix"}]},
+            metadata:{started_at:"2026-11-30T10:00:00Z",completed_at:"2026-11-30T10:01:00Z",model:"controlled",driver:"ntm",review_attempt:$attempt}
+        }' > "$worktree/.ru/review-plan.json"
+        printf '# Verified native review digest\n' > "$worktree/.ru/repo-digest.md"
+        if [[ "$NATIVE_REVIEW_MODE" != question ]]; then
+            token=$(jq -r '.completion_token // "baseline-has-no-token"' "$worktree/.ru/session.state")
+            blob=$(git -C "$worktree" hash-object --no-filters "$worktree/.ru/review-plan.json")
+            jq -n --arg session "$session" --arg token "$token" --arg head "$head" --arg blob "$blob" \
+                '{schema_version:1,session_id:$session,completion_token:$token,candidate_head:$head,plan_blob:$blob}' \
+                > "$worktree/.ru/review-complete.json"
+        fi
+        jq -n --arg session "$session" '{success:true,session:$session,targets:["0.1"],successful:["0.1"],failed:[]}'
+        ;;
+    --robot-activity=*)
+        session=${1#--robot-activity=}
+        printf 'poll\n' >> "$NATIVE_REVIEW_ROOT/polls"
+        state=WAITING
+        # Bound the pre-fix deadlock without synthesizing completion for it.
+        if [[ "$(wc -l < "$NATIVE_REVIEW_ROOT/polls")" -gt 5 ]]; then state=ERROR; fi
+        jq -n --arg session "$session" --arg state "$state" \
+            '{success:true,session:$session,agents:[{pane:"1",agent_type:"claude",state:$state,velocity:0,confidence:1}]}'
+        ;;
+    --robot-health=*) printf '%s\n' '{"success":true,"alerts":[]}' ;;
+    *) exit 4 ;;
+esac
+NTM_REVIEW
+    cat > "$bin/tmux" <<'TMUX_REVIEW'
+#!/usr/bin/env bash
+set -uo pipefail
+printf '%s\n' "$*" >> "$NATIVE_REVIEW_ROOT/tmux-calls"
+case "${1:-}" in
+    has-session)
+        [[ -f "$NATIVE_REVIEW_ROOT/session" && ! -f "$NATIVE_REVIEW_ROOT/stopped" ]] || exit 1
+        [[ "${3#=}" == "$(cat "$NATIVE_REVIEW_ROOT/session")" ]] || exit 1
+        ;;
+    display-message)
+        if [[ "$4" == %101 && "$5" == '#{session_id} #{session_name} #{window_index}.#{pane_index} #{pane_id}' ]]; then
+            printf '$42 %s 0.1 %%101\n' "$(cat "$NATIVE_REVIEW_ROOT/session")"
+        elif [[ "$4" == "=$(cat "$NATIVE_REVIEW_ROOT/session"):" && "$5" == '#{session_id}' ]]; then
+            printf '$42\n'
+        else exit 2; fi
+        ;;
+    capture-pane)
+        [[ "$*" == 'capture-pane -p -t %101 -S -80' ]] || exit 2
+        if [[ "$NATIVE_REVIEW_MODE" == question ]]; then
+            printf 'Should I make the focused fix?\na) Yes\nb) Skip\n'
+        else printf 'Review completed.\n'; fi
+        ;;
+    kill-session)
+        [[ "$#" -eq 3 && "$2" == -t && "$3" == '$42' ]] || exit 2
+        if [[ "$NATIVE_REVIEW_MODE" == stop-mutation ]]; then
+            worktree=$(cat "$NATIVE_REVIEW_ROOT/worktree")
+            jq '.items[0].notes="Edited while the completed session was stopping"' \
+                "$worktree/.ru/review-plan.json" > "$worktree/.ru/late-plan.json"
+            mv "$worktree/.ru/late-plan.json" "$worktree/.ru/review-plan.json"
+        fi
+        printf 'stopped\n' > "$NATIVE_REVIEW_ROOT/stopped"
+        ;;
+    list-panes)
+        [[ "$*" == "list-panes -s -t =$(cat "$NATIVE_REVIEW_ROOT/session") -F #{window_index}.#{pane_index} #{pane_id}" ]] || exit 2
+        printf '%s\n' '0.0 %100' '0.1 %101'
+        ;;
+    list-sessions) exit 0 ;;
+    -V) printf 'tmux 3.4\n' ;;
+    *) exit 2 ;;
+esac
+TMUX_REVIEW
+    chmod +x "$bin/ntm" "$bin/tmux"
+}
+
+test_native_interactive_review_completion_and_questions() {
+    log_test_start "e2e: native interactive review completion, identity, stop race and questions"
+    require_review_tools || return 0
+    local mode rc expected worktree run_id
+    local NATIVE_REVIEW_ROOT NATIVE_REVIEW_MODE
+    export NATIVE_REVIEW_ROOT NATIVE_REVIEW_MODE
+    for mode in complete bad-identity stop-mutation question; do
+        setup_review_env 1
+        NATIVE_REVIEW_ROOT="$E2E_TEMP_DIR/native-review" NATIVE_REVIEW_MODE="$mode"
+        create_interactive_review_fixture
+        local out="$E2E_LOG_DIR/native.stdout" err="$E2E_LOG_DIR/native.stderr"
+        rc=0 expected=1
+        case "$mode" in complete) expected=0 ;; question) expected=3 ;; esac
+        "$E2E_RU_SCRIPT" review --mode=ntm --parallel=1 --plan --json --non-interactive --auto-answer=fail > "$out" 2> "$err" || rc=$?
+        assert_equals "$expected" "$rc" "$mode has the actual expected CLI exit code"
+        assert_success "$mode emits one structured completion result" jq -e -s 'length == 1 and (.[0] | .data.repos | type == "object")' "$out"
+        assert_file_exists "$NATIVE_REVIEW_ROOT/stopped" "$mode stops the owned interactive session"
+        assert_file_contains "$NATIVE_REVIEW_ROOT/tmux-calls" 'kill-session -t $42' "$mode stops the stable owned session ID"
+        worktree=$(cat "$NATIVE_REVIEW_ROOT/worktree")
+        run_id=$(jq -r .run_id "$worktree/.ru/review-plan.json")
+        assert_equals 2 "$(git -C "$worktree" rev-list --count HEAD)" "$mode preserves the real candidate commit in its isolated worktree"
+        assert_equals 1 "$(git -C "$RU_PROJECTS_DIR/repo0" rev-list --count HEAD)" "$mode never applies the candidate to main during planning"
+        assert_equals 1 "$(git --git-dir="$E2E_TEMP_DIR/remotes/repo0.git" rev-list --count main)" "$mode never publishes while planning"
+        assert_equals 1 "$(grep -c '^--robot-send=' "$NATIVE_REVIEW_ROOT/calls")" "$mode sends exactly one complete initial prompt"
+        if [[ "$mode" == complete ]]; then
+            assert_equals completed "$(jq -r '.data.repos["owner/repo0"].status' "$out")" "Idle native completion passes the existing plan and Git identity validators"
+            assert_file_not_exists "$RU_STATE_DIR/review/review-checkpoint.json" "Successful native completion clears the checkpoint"
+            assert_file_exists "$RU_STATE_DIR/repo-digests/owner_repo0.md" "Only validated completion updates the digest cache"
+            assert_contains "$(cat "$NATIVE_REVIEW_ROOT/prompt")" 'INTERACTIVE REVIEW COMPLETION:' "The actual CLI delivers the completion protocol to the agent"
+        else
+            assert_file_exists "$RU_STATE_DIR/review/review-checkpoint.json" "$mode retains unfinished work for recovery"
+            assert_success "$mode is never checkpointed as completed" jq -e '.completed_repos == [] and .pending_repos == ["owner/repo0"]' \
+                "$RU_STATE_DIR/review/review-checkpoint.json"
+            assert_file_not_exists "$RU_STATE_DIR/repo-digests/owner_repo0.md" "$mode cannot update the digest cache"
+        fi
+        if [[ "$mode" == stop-mutation ]]; then
+            assert_contains "$(cat "$err")" 'invalid_completion' "Plan edits during shutdown are rechecked before success"
+            assert_contains "$(cat "$worktree/.ru/review-plan.json")" 'Edited while' "The racing edit remains available for inspection"
+        fi
+        if [[ "$mode" == question ]]; then
+            assert_contains "$(cat "$err")" 'Question requires human input' "The captured native question follows the shared non-interactive policy"
+        fi
+        e2e_cleanup
+    done
+}
+
 #------------------------------------------------------------------------------
 # Run Tests
 #------------------------------------------------------------------------------
@@ -1051,6 +1232,7 @@ run_test test_dashboard_non_tty_and_conflicting_flag_refusals
 run_test test_dashboard_pty_pause_resume_controls_scheduler
 run_test test_dashboard_pty_apply_and_bulk_apply_use_shared_engine
 run_test test_portable_stat_and_date_capability_detection
+run_test test_native_interactive_review_completion_and_questions
 
 print_results
 exit "$(get_exit_code)"

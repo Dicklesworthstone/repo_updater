@@ -682,6 +682,28 @@ ru sync owner/repo1 owner/repo2 https://github.com/owner/repo3
 | `--agent=TYPE` | Agent type: `claude` (default), `codex`, `gemini`, `antigravity` |
 | `--timeout=SEC` | Per-repo timeout in seconds (default: 900) |
 
+### Retrying Fork Cleanup Publication
+
+When `ru fork-clean --push` finishes local cleanup but a receiver rejects the
+push, rerun the same command with the same flags. ru checks each configured
+push destination and retries only publication that remains unfinished. It does
+not repeat the reset, change the current checkout, or replace the original
+rescue branches. A receiver already at the intended commit needs no repeated
+push or push-hook execution.
+
+Before a destructive publication, ru requires displaced receiver history to be
+preserved by the intended target, the inspected local branch, or another local
+branch or tag. A fetched remote-tracking ref alone is insufficient. Unknown or
+unpreserved receiver history is refused before local cleanup; fetch and preserve
+that work on a local branch or tag before retrying. `--no-rescue` waives backup
+of the inspected local branch, so a later recovery can require explicitly
+retaining the old receiver tip. Each push uses the exact inspected receiver tip
+as its lease and verifies the result afterward.
+
+JSON reports confirmed publication separately in `data.summary.published`.
+A publication-only retry reports `published` for the repository and leaves the
+`cleaned`, `rescued`, and `removed_commits` counts at zero.
+
 ---
 
 ## ⚙️ Configuration
@@ -1626,6 +1648,21 @@ make another pane's idle state look like review completion. Long initial prompts
 and replies are sent once, with their exact bytes preserved. A refused or
 unconfirmed send does not trigger a second submission through tmux.
 NTM's native message limit still applies: prompts larger than 10 MiB are refused.
+
+Interactive reviews use a fresh attempt marker in the final plan and a
+`.ru/review-complete.json` receipt for each prompt or reply. The receipt binds
+the current request to the exact final plan bytes and candidate Git commit.
+The agent writes it only after the review and all questions are finished.
+An idle pane, an old receipt, or an old event log cannot finish a review.
+Activity and replies must belong to the captured tmux session and stable pane
+identity, including sessions whose activity reports a bare pane index.
+
+ru stops the owned session once, then rechecks the final receipt, repository
+identity, and assigned review items before accepting the plan. Normal approval
+and application quality gates still apply. Questions appear in ordinary
+interactive review as well as the dashboard. Answers, templates, and skips are
+recorded only after delivery is confirmed; a refused send leaves the question
+pending so it can be retried.
 
 **Fallback Behavior:**
 

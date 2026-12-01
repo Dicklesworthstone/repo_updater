@@ -1024,6 +1024,37 @@ test_help_robot_docs_readme_parity_and_denylist_schema() {
     cleanup_structured_conformance
 }
 
+prepare_readme_agent_sweep_fixture() {
+    local config_dir="$1" state_dir="$2" projects_dir="$3" seed_repo="$4" resumable="$5"
+    mkdir -p "$config_dir/repos.d" "$projects_dir" || return 1
+    printf 'test_owner/myproject\n' > "$config_dir/repos.d/public.txt" || return 1
+    git clone --quiet -- "$seed_repo" "$projects_dir/myproject" || return 1
+
+    if [[ "$resumable" == true ]]; then
+        (
+            # Use the production state writers for a completed repository in
+            # an interrupted run. This is CLI acceptance, so no agent is needed.
+            # shellcheck source=/dev/null
+            source "$E2E_RU_SCRIPT" || exit 1
+            # Sourcing ru installs its general temporary-results cleanup;
+            # keep the fixture's durable journal for the following CLI process.
+            trap - EXIT
+            RU_CONFIG_DIR="$config_dir"
+            RU_STATE_DIR="$state_dir"
+            RU_PROJECTS_DIR="$projects_dir"
+            PROJECTS_DIR="$projects_dir"
+            LAYOUT=flat
+            setup_agent_sweep_results || exit 1
+            SWEEP_REPOS=(test_owner/myproject)
+            SWEEP_WITH_RELEASE=false
+            SWEEP_OPTIONS=$(jq -cn --arg dir "$projects_dir" \
+                '{projects_dir:$dir,layout:"flat",execution_mode:"agent",secret_scan:"warn",max_file_mb:"",repos_filter:""}') || exit 1
+            record_repo_result test_owner/myproject success "README fixture completed repository" || exit 1
+            save_agent_sweep_state interrupted || exit 1
+        ) || return 1
+    fi
+}
+
 test_readme_examples_full_cli_acceptance() {
     if ! command -v python3 >/dev/null 2>&1; then
         skip_test "Full-CLI README example acceptance requires python3"
@@ -1104,12 +1135,26 @@ for n, raw in enumerate(open(sys.argv[1], encoding="utf-8").read().split("\n"), 
         examples=$((examples + 1))
         rc=0
         local err_file="$E2E_TEMP_DIR/err-$lineno.log"
+        local example_config="$E2E_TEMP_DIR/cfg-$lineno"
+        local example_state="$E2E_TEMP_DIR/state-$lineno"
+        local example_projects="$E2E_TEMP_DIR/proj-$lineno"
+        if [[ "${args[0]}" == agent-sweep ]]; then
+            local resumable=false example_arg
+            for example_arg in "${args[@]}"; do
+                [[ "$example_arg" != --resume ]] || resumable=true
+            done
+            if ! prepare_readme_agent_sweep_fixture "$example_config" "$example_state" \
+                "$example_projects" "$demo_repo" "$resumable" > "$E2E_TEMP_DIR/fixture-$lineno.log" 2>&1; then
+                rejected+=" README:$lineno(fixture setup failed: ru ${args[*]})"
+                continue
+            fi
+        fi
         (
             cd "$E2E_TEMP_DIR" || exit 99
             PATH="$E2E_TEMP_DIR/readme-bin:$PATH" \
-            RU_CONFIG_DIR="$E2E_TEMP_DIR/cfg-$lineno" \
-            RU_STATE_DIR="$E2E_TEMP_DIR/state-$lineno" \
-            RU_PROJECTS_DIR="$E2E_TEMP_DIR/proj-$lineno" \
+            RU_CONFIG_DIR="$example_config" \
+            RU_STATE_DIR="$example_state" \
+            RU_PROJECTS_DIR="$example_projects" \
             RU_NON_INTERACTIVE=true \
             timeout 10 "$E2E_RU_SCRIPT" "${args[@]}" >/dev/null 2>"$err_file"
         ) || rc=$?

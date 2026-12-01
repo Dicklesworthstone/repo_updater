@@ -17021,6 +17021,32 @@ get_session_log_path() {
     return 1
 }
 
+# Read interactive review questions only from the recorded live pane.
+get_session_recent_output() {
+    local session_id="$1" wt_path="" state_file pane_id pane_uid log_file
+    local driver_name="${LOADED_DRIVER:-${REVIEW_DRIVER:-}}"
+    wt_path=$(get_worktree_for_session "$session_id" 2>/dev/null || true)
+    state_file="$wt_path/.ru/session.state"
+    if [[ "$driver_name" != ntm && -n "$wt_path" && -f "$state_file" &&
+          ! -L "$wt_path/.ru" && ! -L "$state_file" ]]; then
+        driver_name=$(jq -r '.driver // empty' "$state_file" 2>/dev/null || true)
+    fi
+    if [[ "$driver_name" == ntm ]]; then
+        [[ -n "$wt_path" && -f "$state_file" && ! -L "$wt_path/.ru" && ! -L "$state_file" ]] || return 1
+        pane_id=$(jq -er --arg sid "$session_id" --arg wt "$wt_path" '
+            select(type == "object" and .driver == "ntm" and .session_id == $sid and .worktree == $wt) |
+            .pane_id | select(type == "string" and test("^[0-9]+\\.[0-9]+$"))
+        ' "$state_file" 2>/dev/null) || return 1
+        pane_uid=$(jq -er '.pane_uid | select(type == "string" and test("^%[0-9]+$"))' "$state_file" 2>/dev/null) || return 1
+        ntm_review_resolve_activity_pane "$session_id" "$pane_id" >/dev/null || return 1
+        tmux capture-pane -p -t "$pane_uid" -S -80 2>/dev/null
+        return $?
+    fi
+    log_file=$(get_session_log_path "$session_id" 2>/dev/null || true)
+    [[ -n "$log_file" && -f "$log_file" ]] || return 1
+    tail -c 2000 "$log_file" 2>/dev/null
+}
+
 # Calculate output velocity (characters per second) for a session
 # Args:
 #   $1 - Session ID
@@ -17258,35 +17284,25 @@ session_has_error() {
 detect_session_state_raw() {
     local session_id="$1"
 
-    # Interactive NTM agents stay at a prompt after the last turn. Their
-    # terminal log may even belong to a previous attempt in this worktree.
-    if [[ "${LOADED_DRIVER:-}" == ntm ]] && declare -p ORCH_NTM_ATTEMPTS >/dev/null 2>&1 &&
-       [[ -n "${ORCH_NTM_ATTEMPTS[$session_id]:-}" ]]; then
-        local observation state pane plan
-        observation=$(driver_get_session_state "$session_id") || { echo thinking; return; }
-        state=$(run_with_input "$observation" jq -r '.state // "unknown"')
-        pane=$(run_with_input "$observation" jq -r '.pane_id // empty')
-        if [[ -n "$pane" && "$pane" != "${ORCH_NTM_PANES[$session_id]}" ]]; then
-            echo lost
-            return
-        fi
-        case "$state" in
-            waiting|idle)
-                plan="${ORCH_NTM_WORKTREES[$session_id]}/.ru/review-plan.json"
-                if [[ -f "$plan" ]] && jq -e --arg attempt "${ORCH_NTM_ATTEMPTS[$session_id]}" \
-                    '.metadata.review_attempt == $attempt and .metadata.driver == "ntm" and all(.questions[]?; .answered == true)' "$plan" >/dev/null 2>&1; then
-                    echo complete
-                else
-                    echo waiting
-                fi ;;
-            dead) echo lost ;;
-            generating|stalled|error) echo "$state" ;;
-            *) echo thinking ;;
+    local state_json driver_state driver_name
+    state_json=$(driver_get_session_state "$session_id" 2>/dev/null) || state_json=""
+    driver_name=$(printf '%s' "$state_json" | jq -r '.driver // empty' 2>/dev/null || true)
+
+    # NTM uses a live interactive pane and an explicit completion artifact.
+    # Its native observation is authoritative even when an old stream log is
+    # present. An unavailable observation must not authorize stall recovery,
+    # answers, or completion from that unrelated log.
+    if [[ "$driver_name" == ntm || "${LOADED_DRIVER:-${REVIEW_DRIVER:-}}" == ntm ]]; then
+        driver_state=$(printf '%s' "$state_json" | jq -r '.state // "unknown"' 2>/dev/null || true)
+        case "$driver_state" in
+            generating|thinking|stalled|error|complete) echo "$driver_state" ;;
+            waiting|idle) echo "waiting" ;;
+            dead) echo "lost" ;;
+            *) echo "unknown" ;;
         esac
-        return
+        return 0
     fi
 
-    # Check for completion first (highest priority)
     if session_has_result "$session_id"; then
         echo "complete"
         return 0
@@ -17300,8 +17316,6 @@ detect_session_state_raw() {
     fi
 
     # Consult driver state for waiting/complete/error when available
-    local state_json driver_state
-    state_json=$(driver_get_session_state "$session_id" 2>/dev/null || echo "")
     if [[ -n "$state_json" ]]; then
         if command -v jq &>/dev/null; then
             driver_state=$(echo "$state_json" | jq -r '.state // empty' 2>/dev/null)
@@ -17443,12 +17457,8 @@ handle_waiting_session() {
     fi
 
     # Get wait reason
-    local pipe_log
-    pipe_log=$(get_session_log_path "$session_id" 2>/dev/null || true)
     local recent_output=""
-    if [[ -n "$pipe_log" && -f "$pipe_log" ]]; then
-        recent_output=$(tail -c 2000 "$pipe_log" 2>/dev/null || true)
-    fi
+    recent_output=$(get_session_recent_output "$session_id" 2>/dev/null || true)
 
     local wait_info reason jq_reason
     jq_reason=".reason // \"unknown\""
@@ -17571,15 +17581,24 @@ handle_session_complete() {
     # Freeze a live interactive result before validating the artifact. Keep
     # the repository pending if the driver cannot confirm shutdown.
     local ntm_attempt=""
-    if [[ "${LOADED_DRIVER:-}" == ntm ]] && declare -p ORCH_NTM_ATTEMPTS >/dev/null 2>&1; then
-        ntm_attempt="${ORCH_NTM_ATTEMPTS[$session_id]:-}"
-    fi
-    if [[ -n "$ntm_attempt" ]]; then
+    if [[ "${LOADED_DRIVER:-${REVIEW_DRIVER:-}}" == ntm ]]; then
+        if declare -p ORCH_NTM_ATTEMPTS &>/dev/null; then
+            ntm_attempt="${ORCH_NTM_ATTEMPTS[$session_id]:-}"
+        fi
         if ! driver_stop_session "$session_id"; then
             HANDLE_SESSION_LAST_OUTCOME="stop_failed"
             log_error "Could not stop the completed NTM review session $session_id"
             return 1
         fi
+        local pane_id=""
+        pane_id=$(jq -r '.pane_id // empty' "$wt_path/.ru/session.state" 2>/dev/null || true)
+        if [[ -z "$wt_path" ]] || ! ntm_review_completion_status "$session_id" "$pane_id"; then
+            log_error "Review artifact changed before the completed session stopped: $session_id"
+            HANDLE_SESSION_LAST_OUTCOME="invalid_completion"
+            return 1
+        fi
+    fi
+    if [[ -n "$ntm_attempt" ]]; then
         local final_plan="${ORCH_NTM_WORKTREES[$session_id]}/.ru/review-plan.json"
         if [[ -z "$wt_path" || "$wt_path/.ru/review-plan.json" != "$final_plan" ]] ||
            ! jq -e --arg attempt "$ntm_attempt" \
@@ -18398,11 +18417,8 @@ review_orchestration_tick() {
 
         case "$confirmed_state" in
             waiting)
-                local pipe_log wait_info reason recent_output="" wait_rc=0
-                pipe_log=$(get_session_log_path "$session_id" 2>/dev/null || true)
-                if [[ -n "$pipe_log" && -f "$pipe_log" ]]; then
-                    recent_output=$(tail -c 2000 "$pipe_log" 2>/dev/null || true)
-                fi
+                local wait_info reason recent_output="" wait_rc=0
+                recent_output=$(get_session_recent_output "$session_id" 2>/dev/null || true)
                 wait_info=$(detect_wait_reason "$session_id" "$recent_output" "$recent_output")
                 reason=$(echo "$wait_info" | jq -r ".reason // \"unknown\"" 2>/dev/null || echo "unknown")
                 [[ -z "$reason" ]] && reason="unknown"
@@ -19045,14 +19061,24 @@ ntm_spawn_session() {
 ntm_send_prompt() {
     local session="${1:-}"
     local prompt="${2:-}"
+    local pane_uid="${3:-}"
     local output
 
     [[ -z "$session" ]] && { echo '{"success":false,"error":"session name required"}'; return 1; }
     [[ -z "$prompt" ]] && { echo '{"success":false,"error":"prompt required"}'; return 1; }
 
+    local -a target_args=(--type=claude)
+    if [[ -n "$pane_uid" ]]; then
+        [[ "$pane_uid" =~ ^%[0-9]+$ ]] || {
+            printf '%s\n' '{"success":false,"error":"invalid pane identity"}'
+            return 1
+        }
+        target_args=(--panes="$pane_uid" --type=claude)
+    fi
+
     if output=$(ntm --robot-send="$session" \
         --msg-file=- \
-        --type=claude < <(printf '%s' "$prompt")); then
+        "${target_args[@]}" < <(printf '%s' "$prompt")); then
         if ntm_robot_response_ok "$output" send "$session"; then
             printf '%s\n' "$output"
             return 0
@@ -19298,6 +19324,120 @@ ntm_get_activity() {
     ntm --robot-activity="$session" 2>/dev/null
 }
 
+# Resolve native activity selectors against the exact session topology and the
+# stable pane identity returned by spawn. Single-window activity uses a bare
+# pane index; multi-window activity uses window.pane. A reused slot cannot
+# inherit a review, and ambiguous or stale observations remain unconfirmed.
+ntm_review_resolve_activity_pane() {
+    local session_id="$1" selector="$2" wt_path state_file owned pane_id pane_uid owned_session observed_session
+    [[ "$selector" =~ ^[0-9]+([.][0-9]+)?$ ]] || return 1
+    wt_path=$(get_worktree_for_session "$session_id" 2>/dev/null || true)
+    state_file="$wt_path/.ru/session.state"
+    [[ -n "$wt_path" && -f "$state_file" && ! -L "$wt_path/.ru" && ! -L "$state_file" ]] || return 1
+    owned=$(jq -ce --arg sid "$session_id" --arg wt "$wt_path" '
+        select(type == "object" and .driver == "ntm" and .session_id == $sid and .worktree == $wt and
+               (.pane_id | type == "string" and test("^[0-9]+\\.[0-9]+$")) and
+               (.pane_uid | type == "string" and test("^%[0-9]+$")) and
+               (.tmux_session_id | type == "string")) |
+        {pane_id,pane_uid,tmux_session_id}
+    ' "$state_file" 2>/dev/null) || return 1
+    pane_id=$(run_with_input "$owned" jq -r .pane_id) || return 1
+    pane_uid=$(run_with_input "$owned" jq -r .pane_uid) || return 1
+    owned_session=$(run_with_input "$owned" jq -r .tmux_session_id) || return 1
+    [[ "$owned_session" =~ ^\$[0-9]+$ ]] || return 1
+    if declare -p ORCH_NTM_SESSION_IDS &>/dev/null; then
+        [[ "${ORCH_NTM_SESSION_IDS[$session_id]:-$owned_session}" == "$owned_session" ]] || return 2
+    fi
+    observed_session=$(tmux display-message -p -t "=$session_id:" '#{session_id}' 2>/dev/null) || return 1
+    [[ "$observed_session" =~ ^\$[0-9]+$ ]] || return 1
+    [[ "$observed_session" == "$owned_session" ]] || return 2
+
+    local inventory row physical stable window first_window="" selected="" selected_uid="" matches=0
+    local row_pattern='^([0-9]+[.][0-9]+) (%[0-9]+)$'
+    local -A seen_panes=() seen_ids=()
+    inventory=$(tmux list-panes -s -t "=$session_id" -F '#{window_index}.#{pane_index} #{pane_id}' 2>/dev/null) || return 1
+    [[ -n "$inventory" ]] || return 1
+    while IFS= read -r row; do
+        [[ "$row" =~ $row_pattern ]] || return 1
+        physical="${BASH_REMATCH[1]}" stable="${BASH_REMATCH[2]}"
+        [[ -z "${seen_panes[$physical]:-}" && -z "${seen_ids[$stable]:-}" ]] || return 1
+        seen_panes["$physical"]=1
+        seen_ids["$stable"]=1
+        window="${physical%%.*}"
+        if [[ -z "$first_window" ]]; then first_window="$window"; fi
+        if [[ "$selector" != *.* && "$window" != "$first_window" ]]; then
+            return 1
+        fi
+        if [[ "$physical" == "$selector" || ( "$selector" != *.* && "${physical#*.}" == "$selector" ) ]]; then
+            selected="$physical" selected_uid="$stable"
+            matches=$((matches + 1))
+        fi
+    done < <(printf '%s\n' "$inventory")
+    [[ "$matches" -eq 1 && "$selected" == "$pane_id" && "$selected_uid" == "$pane_uid" ]] || return 2
+    printf '%s\n' "$selected"
+}
+
+# NTM runs an interactive agent: WAITING can mean a question, the initial
+# prompt, or completed work. Require a fresh explicit final-artifact receipt.
+# The receipt is evidence of completion only; schema/identity/approval and
+# quality gates still validate the plan before anything can be applied.
+ntm_review_prompt_with_completion() {
+    local prompt="$1" session_id="$2" token="$3" template
+    template=$(jq -cn --arg sid "$session_id" --arg token "$token" \
+        '{schema_version:1,session_id:$sid,completion_token:$token,plan_blob:"<git hash-object --no-filters .ru/review-plan.json>",candidate_head:"<git rev-parse HEAD>"}') || return 1
+    printf '%s\n\n%s\n%s\n%s\n%s\n' "$prompt" \
+        'INTERACTIVE REVIEW COMPLETION:' \
+        'Only after all work and maintainer questions are finished, write .ru/review-complete.json atomically as your final action. Do not create this receipt while waiting for an answer.' \
+        'Use this exact session/token and replace plan_blob and candidate_head with the outputs of the indicated Git commands. Do not change the plan or repository after writing the receipt. Then return to your idle prompt.' \
+        "$template"
+}
+
+# Check an explicitly finished NTM request against its exact artifact bytes
+# and current Git HEAD. Return 1 for no current receipt, 2 for an invalid one.
+ntm_review_completion_status() {
+    local session_id="$1" pane_id="$2" wt_path state_file token plan_blob head_sha
+    wt_path=$(get_worktree_for_session "$session_id" 2>/dev/null || true)
+    [[ -n "$wt_path" ]] || return 1
+    state_file="$wt_path/.ru/session.state"
+    [[ ! -L "$wt_path/.ru" && ! -L "$state_file" ]] || return 2
+    token=$(jq -er --arg sid "$session_id" --arg pane "$pane_id" --arg wt "$wt_path" '
+        select(.driver == "ntm" and .session_id == $sid and .pane_id == $pane and
+               (.pane_uid | type == "string" and test("^%[0-9]+$")) and
+               .worktree == $wt and .request_delivered == true) |
+        .completion_token | select(type == "string" and length > 0)' "$state_file" 2>/dev/null) || return 1
+    local receipt="$wt_path/.ru/review-complete.json" plan="$wt_path/.ru/review-plan.json"
+    [[ ! -L "$receipt" && ! -L "$plan" ]] || return 2
+    # Old attempts remain available for inspection but cannot finish a new turn.
+    jq -e -s --arg sid "$session_id" --arg token "$token" '
+        length == 1 and (.[0] | type == "object" and .session_id == $sid and .completion_token == $token)
+    ' "$receipt" >/dev/null 2>&1 || return 1
+    head_sha=$(git -C "$wt_path" rev-parse --verify HEAD 2>/dev/null) || return 2
+    plan_blob=$(git -C "$wt_path" hash-object --no-filters "$plan" 2>/dev/null) || return 2
+    jq -e --arg head "$head_sha" --arg blob "$plan_blob" '
+        .schema_version == 1 and .candidate_head == $head and .plan_blob == $blob
+    ' "$receipt" >/dev/null 2>&1 || return 2
+    jq -e -s 'length == 1 and (.[0] | type == "object" and
+        ((.questions // []) | type == "array"))' "$plan" >/dev/null 2>&1 || return 2
+    # The run-level attempt binds the assigned review; the receipt binds the
+    # current answer turn and final artifact bytes within that attempt.
+    local attempt=""
+    if declare -p ORCH_NTM_ATTEMPTS &>/dev/null; then
+        attempt="${ORCH_NTM_ATTEMPTS[$session_id]:-}"
+    fi
+    if [[ -n "$attempt" ]]; then
+        declare -p ORCH_NTM_WORKTREES ORCH_NTM_PANES &>/dev/null || return 2
+        [[ "${ORCH_NTM_WORKTREES[$session_id]:-}" == "$wt_path" &&
+           "${ORCH_NTM_PANES[$session_id]:-}" == "$pane_id" ]] || return 2
+        jq -e --arg attempt "$attempt" '
+            .metadata.review_attempt == $attempt and .metadata.driver == "ntm"
+        ' "$plan" >/dev/null 2>&1 || return 1
+    fi
+    # Unanswered questions are still waiting, even if an agent wrote a receipt.
+    jq -e '(.questions // []) | type == "array" and all(.answered == true)' "$plan" >/dev/null 2>&1 || return 1
+    return 0
+}
+
+
 # ntm driver: Start a new Claude Code session
 ntm_driver_start_session() {
     local wt_path="$1"
@@ -19325,14 +19465,23 @@ ntm_driver_start_session() {
 
     # Create .ru directory for session artifacts
     local ru_dir="$wt_path/.ru"
+    if [[ -L "$ru_dir" || -L "$ru_dir/session.state" || -d "$ru_dir/session.state" ]]; then
+        log_error "Unsafe NTM review artifact directory or session state: $ru_dir"
+        return 1
+    fi
     ensure_dir "$ru_dir" || return 1
 
     local state_file="$ru_dir/session.state"
     local log_file="$ru_dir/session.log"
+    local state_tmp completion_token
+    state_tmp=$(mktemp "$ru_dir/session.state.XXXXXXXX") || return 1
+    completion_token="${state_tmp##*/}"
 
     # Initialize state file
     jq -n --arg session "$session_name" --arg started "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
-        '{session_id:$session,state:"starting",driver:"ntm",started_at:$started}' > "$state_file" || return 1
+        --arg token "$completion_token" \
+        '{session_id:$session,state:"starting",driver:"ntm",started_at:$started,completion_token:$token,request_delivered:false}' \
+        > "$state_tmp" && mv "$state_tmp" "$state_file" || return 1
 
     # Confirm readiness before delivering the initial prompt exactly once.
     local spawn_result operation_exit
@@ -19345,38 +19494,52 @@ ntm_driver_start_session() {
     fi
 
     # The native spawn envelope lists the user pane as well as the agent.
-    local pane_id
-    if ! pane_id=$(run_with_input "$spawn_result" jq -er \
-        '[.agents[] | select(.type == "claude")] | select(length == 1) | .[0].pane | select(type == "string" and length > 0)'); then
+    local pane_id pane_uid agent_identity
+    if ! agent_identity=$(run_with_input "$spawn_result" jq -cer '
+        [.agents[] | select(.type == "claude")] | select(length == 1) | .[0] |
+        select((.pane | type == "string" and test("^[0-9]+\\.[0-9]+$")) and
+               (.pane_id | type == "string" and test("^%[0-9]+$")))
+    '); then
         log_error "NTM did not identify the requested agent pane"
-        ntm_kill_session "$session_name"
+        return 1
+    fi
+    pane_id=$(run_with_input "$agent_identity" jq -r .pane) || return 1
+    pane_uid=$(run_with_input "$agent_identity" jq -r .pane_id) || return 1
+
+    # Bind through the stable pane returned by spawn. Looking up the name
+    # alone could adopt a replacement created before ownership was captured.
+    local tmux_id binding
+    if ! binding=$(tmux display-message -p -t "$pane_uid" \
+        '#{session_id} #{session_name} #{window_index}.#{pane_index} #{pane_id}'); then
+        log_error "Could not identify the spawned pane for $session_name"
+        return 1
+    fi
+    tmux_id="${binding%% *}"
+    if [[ ! "$tmux_id" =~ ^\$[0-9]+$ || "$binding" != "$tmux_id $session_name $pane_id $pane_uid" ]]; then
+        log_error "The spawned pane no longer belongs to NTM review session $session_name"
         return 1
     fi
 
-    # NTM activity addresses sessions by name. Retain the tmux server's ID
-    # so replacing a session at that name cannot transfer ownership.
-    local tmux_id
-    if ! tmux_id=$(tmux display-message -p -t "=$session_name:" '#{session_id}') ||
-       [[ ! "$tmux_id" =~ ^\$[0-9]+$ ]]; then
-        log_error "Could not identify the new tmux session for $session_name"
+    local send_result delivered_prompt
+    if ! delivered_prompt=$(ntm_review_prompt_with_completion "$prompt" "$session_name" "$completion_token"); then
+        local_driver_stop_session "$session_name" "$tmux_id"
         return 1
     fi
-    local send_result
-    if send_result=$(ntm_send_prompt "$session_name" "$prompt"); then
+    if send_result=$(ntm_send_prompt "$session_name" "$delivered_prompt" "$pane_uid"); then
         operation_exit=0
     else
         operation_exit=$?
         log_error "NTM initial prompt was not confirmed: $send_result"
-        ntm_kill_session "$session_name"
+        local_driver_stop_session "$session_name" "$tmux_id"
         return "$operation_exit"
     fi
 
     # Update state to running
     if ! jq -n --arg session "$session_name" --arg pane "$pane_id" --arg worktree "$wt_path" \
-        --arg log "$log_file" --arg started "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
-        '{session_id:$session,pane_id:$pane,state:"generating",driver:"ntm",worktree:$worktree,log_file:$log,started_at:$started}' \
-        > "$state_file"; then
-        ntm_kill_session "$session_name"
+        --arg uid "$pane_uid" --arg tmux_id "$tmux_id" --arg log "$log_file" --arg started "$(date -u +%Y-%m-%dT%H:%M:%SZ)" --arg token "$completion_token" \
+        '{session_id:$session,pane_id:$pane,pane_uid:$uid,tmux_session_id:$tmux_id,state:"generating",driver:"ntm",worktree:$worktree,log_file:$log,started_at:$started,completion_token:$token,request_delivered:true}' \
+        > "$state_tmp" || [[ -d "$state_file" || -L "$state_file" ]] || ! mv "$state_tmp" "$state_file"; then
+        local_driver_stop_session "$session_name" "$tmux_id"
         return 1
     fi
 
@@ -19389,11 +19552,65 @@ ntm_driver_start_session() {
 
 # ntm driver: Send a message to an existing session
 ntm_driver_send_to_session() {
-    local session_id="$1"
-    local message="$2"
+    (
+        local session_id="$1" message="$2"
+        local wt_path state_file state_tmp token payload pane_id pane_uid tmux_id reply_lock
+        wt_path=$(get_worktree_for_session "$session_id" 2>/dev/null || true)
+        [[ -n "$wt_path" && -d "$wt_path/.ru" && ! -L "$wt_path/.ru" ]] || return 1
+        state_file="$wt_path/.ru/session.state"
+        reply_lock="$wt_path/.ru/session.reply.lock"
+        [[ ! -L "$reply_lock" && ! -L "$reply_lock/owner" ]] || return 1
 
-    # A rejected or ambiguous send cannot authorize a second submission.
-    ntm_send_prompt "$session_id" "$message" >/dev/null
+        # Dashboard and standalone TUI answers may arrive concurrently. Keep
+        # token rotation, delivery and confirmation in one owned transaction.
+        if ! dir_lock_try_acquire "$reply_lock"; then
+            if ! dir_lock_release "$reply_lock" >/dev/null 2>&1 ||
+               ! dir_lock_try_acquire "$reply_lock"; then
+                log_error "Another reply is being delivered to NTM review session: $session_id"
+                return 1
+            fi
+        fi
+        trap 'dir_lock_release "$reply_lock" >/dev/null 2>&1' EXIT
+
+        if [[ ! -f "$state_file" || -L "$state_file" ]] ||
+           ! jq -e --arg sid "$session_id" --arg wt "$wt_path" '
+                type == "object" and .driver == "ntm" and .session_id == $sid and .worktree == $wt and
+                (.pane_id | type == "string" and test("^[0-9]+\\.[0-9]+$")) and
+                (.pane_uid | type == "string" and test("^%[0-9]+$")) and
+                (.completion_token | type == "string" and length > 0) and
+                (.request_delivered | type == "boolean")
+            ' "$state_file" >/dev/null 2>&1; then
+            log_error "Cannot identify the owned NTM review state for reply: $session_id"
+            return 1
+        fi
+
+        pane_id=$(jq -r .pane_id "$state_file") || return 1
+        pane_uid=$(jq -r .pane_uid "$state_file") || return 1
+        tmux_id=$(jq -r .tmux_session_id "$state_file") || return 1
+        if ! ntm_review_resolve_activity_pane "$session_id" "$pane_id" >/dev/null; then
+            log_error "The owned NTM review pane changed before the reply: $session_id"
+            return 1
+        fi
+
+        state_tmp=$(mktemp "$wt_path/.ru/session.state.XXXXXXXX") || return 1
+        token="${state_tmp##*/}"
+        jq --arg token "$token" '.completion_token=$token | .request_delivered=false' "$state_file" > "$state_tmp" &&
+            mv "$state_tmp" "$state_file" || return 1
+        payload=$(ntm_review_prompt_with_completion "$message" "$session_id" "$token") || return 1
+        ntm_send_prompt "$session_id" "$payload" "$pane_uid" >/dev/null || return $?
+        state_tmp=$(mktemp "$wt_path/.ru/session.state.XXXXXXXX") || return 1
+        if jq -e --arg token "$token" --arg sid "$session_id" --arg wt "$wt_path" \
+            --arg pane "$pane_id" --arg uid "$pane_uid" --arg tmux_id "$tmux_id" '
+            select(.completion_token == $token and .session_id == $sid and .driver == "ntm" and
+                   .worktree == $wt and .pane_id == $pane and .pane_uid == $uid and .tmux_session_id == $tmux_id) |
+            .request_delivered=true
+        ' "$state_file" > "$state_tmp" &&
+            [[ ! -d "$state_file" && ! -L "$state_file" ]] && mv "$state_tmp" "$state_file"; then
+            return 0
+        fi
+        log_error "Cannot confirm delivery to the current NTM review turn: $session_id"
+        return 1
+    )
 }
 
 # Map ntm activity state to unified state
@@ -19422,8 +19639,9 @@ ntm_driver_get_session_state() {
             '{session_id:$session,state:$state,driver:"ntm",reason:$reason}'
         return 0
     fi
+
     local owned_id="" observed_id
-    if declare -p ORCH_NTM_SESSION_IDS >/dev/null 2>&1; then
+    if declare -p ORCH_NTM_SESSION_IDS &>/dev/null; then
         owned_id="${ORCH_NTM_SESSION_IDS[$session_id]:-}"
     fi
     if [[ -n "$owned_id" ]]; then
@@ -19440,21 +19658,40 @@ ntm_driver_get_session_state() {
 
     # Activity is session-scoped. This driver creates exactly one Claude pane;
     # never adopt a user pane or another agent's idle state as its completion.
-    local activity_json observation ntm_state unified_state
+    local activity_json observation ntm_state unified_state pane_id
     if activity_json=$(ntm --robot-activity="$session_id" 2>/dev/null) &&
        observation=$(run_with_input "$activity_json" jq -ces --arg session "$session_id" '
             select(length == 1) | .[0] |
             select(type == "object" and .success == true and .session == $session and
-                   (.error // "") == "" and (.error_code // "") == "" and (.agents | type == "array")) |
+                   (.error // "") == "" and (.error_code // "") == "" and
+                   (.dry_run // false) == false and (.blocked // false) == false and
+                   (.timed_out // false) == false and (.agents | type == "array")) |
             [.agents[] | select(.agent_type == "claude")] | select(length == 1) | .[0] |
             select((.pane | type == "string" and length > 0) and (.state | type == "string") and
                    (.velocity | type == "number" and . >= 0) and
                    (.confidence | type == "number" and . >= 0 and . <= 1) and
                    (.capture_provenance // "live") == "live")' 2>/dev/null); then
+        local pane_rc=0
+        pane_id=$(ntm_review_resolve_activity_pane "$session_id" "$(run_with_input "$observation" jq -r .pane)") || pane_rc=$?
+        if [[ "$pane_rc" -ne 0 ]]; then
+            local state=unknown reason="review pane identity unavailable"
+            if [[ "$pane_rc" -eq 2 ]]; then state=dead; reason="review pane replaced"; fi
+            jq -n --arg session "$session_id" --arg state "$state" --arg reason "$reason" \
+                '{session_id:$session,state:$state,driver:"ntm",reason:$reason}'
+            return 0
+        fi
         ntm_state=$(run_with_input "$observation" jq -r .state) || return 1
         unified_state=$(ntm_map_state "$ntm_state")
-        run_with_input "$observation" jq --arg session "$session_id" --arg state "$unified_state" \
-            '{session_id:$session,pane_id:.pane,state:$state,driver:"ntm",ntm_state:.state,velocity:.velocity,confidence:.confidence}'
+        if [[ "$unified_state" == waiting || "$unified_state" == idle ]]; then
+            local completion_rc=0
+            ntm_review_completion_status "$session_id" "$pane_id" || completion_rc=$?
+            case "$completion_rc" in
+                0) unified_state=complete ;;
+                2) unified_state=error ;;
+            esac
+        fi
+        run_with_input "$observation" jq --arg session "$session_id" --arg state "$unified_state" --arg pane "$pane_id" \
+            '{session_id:$session,pane_id:$pane,state:$state,driver:"ntm",ntm_state:.state,velocity:.velocity,confidence:.confidence}'
     else
         jq -n --arg session "$session_id" \
             '{session_id:$session,state:"unknown",driver:"ntm",reason:"NTM did not confirm the review agent activity"}'
@@ -19463,11 +19700,21 @@ ntm_driver_get_session_state() {
 
 # ntm driver: Stop a session
 ntm_driver_stop_session() {
-    local session_id="${1:-}" owned_id=""
+    local session_id="${1:-}" owned_id="" wt_path state_file
     [[ -n "$session_id" ]] || return 1
-    if declare -p ORCH_NTM_SESSION_IDS >/dev/null 2>&1; then
+    if declare -p ORCH_NTM_SESSION_IDS &>/dev/null; then
         owned_id="${ORCH_NTM_SESSION_IDS[$session_id]:-}"
     fi
+    if [[ -z "$owned_id" ]]; then
+        wt_path=$(get_worktree_for_session "$session_id" 2>/dev/null || true)
+        state_file="$wt_path/.ru/session.state"
+        [[ -n "$wt_path" && -f "$state_file" && ! -L "$wt_path/.ru" && ! -L "$state_file" ]] || return 1
+        owned_id=$(jq -er --arg sid "$session_id" --arg wt "$wt_path" '
+            select(.driver == "ntm" and .session_id == $sid and .worktree == $wt) | .tmux_session_id
+        ' "$state_file" 2>/dev/null) || return 1
+    fi
+    [[ "$owned_id" =~ ^\$[0-9]+$ ]] || return 1
+    # A replaced name must never transfer ownership of the old session.
     local_driver_stop_session "$session_id" "$owned_id"
 }
 
@@ -19483,30 +19730,46 @@ ntm_driver_stream_events() {
     local poll_interval="${3:-2}"
     local last_state=""
 
+    if ! declare -F "$callback" >/dev/null 2>&1; then
+        log_error "ntm_driver_stream_events: callback '$callback' is not a function"
+        return 1
+    fi
+
     while true; do
         local state_json current_state event_json
         state_json=$(ntm_driver_get_session_state "$session_id") || return 1
         current_state=$(run_with_input "$state_json" jq -er .state) || return 1
         if [[ "$current_state" == dead ]]; then
-            $callback "session_end" '{"reason": "session terminated"}'
-            break
+            "$callback" "session_end" '{"reason": "session terminated"}'
+            return $?
         fi
 
         if [[ "$current_state" != "$last_state" ]]; then
             event_json=$(run_with_input "$state_json" jq -c '{state,ntm_state}') || return 1
-            $callback "state_change" "$event_json"
+            "$callback" "state_change" "$event_json" || return $?
             if [[ "$current_state" == waiting ]]; then
-                $callback "waiting" "$state_json"
+                "$callback" "waiting" "$state_json" || return $?
             fi
             last_state="$current_state"
         fi
+
+        case "$current_state" in
+            complete)
+                "$callback" "complete" "$state_json"
+                return $?
+                ;;
+            error)
+                "$callback" "error" "$state_json" || return $?
+                return 1
+                ;;
+        esac
 
         local health_json
         if health_json=$(ntm --robot-health="$session_id" 2>/dev/null); then
             local alert_count
             alert_count=$(echo "$health_json" | jq '.alerts | length' 2>/dev/null || echo "0")
             if [[ "$alert_count" -gt 0 ]]; then
-                $callback "health_alert" "$(echo "$health_json" | jq -c '.alerts')"
+                "$callback" "health_alert" "$(echo "$health_json" | jq -c '.alerts')" || return $?
             fi
         fi
 
@@ -22231,18 +22494,18 @@ handle_question_non_interactive() {
             log_warn "[non-interactive] Skipping question"
             log_skipped_question "$question_info" "skip"
             driver_send_to_session "$session_id" "skip"
-            return 0
+            return $?
             ;;
         auto)
             if [[ "$reason" == "ask_user_question" && -n "$recommended" ]]; then
                 log_info "[non-interactive] Auto-selecting: $recommended"
                 driver_send_to_session "$session_id" "$recommended"
-                return 0
+                return $?
             fi
             log_warn "[non-interactive] No recommended option, skipping"
             log_skipped_question "$question_info" "skip"
             driver_send_to_session "$session_id" "skip"
-            return 0
+            return $?
             ;;
         *)
             log_error "[non-interactive] Invalid policy: $REVIEW_NON_INTERACTIVE_POLICY"
