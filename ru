@@ -7156,6 +7156,47 @@ get_release_strategy() {
     fi
 }
 
+# Query an immutable policy document. Both yq implementations and jq support
+# these field operations. Python-only installations use the standard JSON
+# decoder on the snapshot produced by json.load or yaml.safe_load below.
+agent_sweep_policy_field() {
+    local parser="$1" document="$2" field="$3" operation="$4" selector=.
+    if [[ "$parser" == python3 ]]; then
+        run_with_input "$document" python3 -c '
+import json, sys
+value = json.load(sys.stdin)
+field, operation = sys.argv[1:]
+for key in field.split(".") if field else []:
+    value = value.get(key) if isinstance(value, dict) else None
+def kind(item):
+    return {dict:"object", list:"array", str:"string", bool:"boolean",
+            int:"number", float:"number", type(None):"null"}[type(item)]
+if operation == "type":
+    print(kind(value))
+elif operation == "keys":
+    for key in value:
+        print(key)
+elif operation == "item_types":
+    for item in value:
+        print(kind(item))
+elif operation == "items":
+    for item in value:
+        print(item)
+else:
+    print(value)' "$field" "$operation"
+        return
+    fi
+    [[ -z "$field" ]] || selector=".$field"
+    case "$operation" in
+        type) selector+=" | type" ;;
+        keys) selector+=" | keys | .[]" ;;
+        item_types) selector+="[] | type" ;;
+        items) selector+="[]" ;;
+    esac
+    run_with_input "$document" "$parser" -r "$selector"
+}
+
+
 # Load per-repo agent-sweep configuration.
 # Usage: load_repo_agent_config /path/to/repo
 # Returns: 0 on success (uses defaults if no config found), 1 on invalid args
@@ -7175,144 +7216,134 @@ load_repo_agent_config() {
     AGENT_SWEEP_DENYLIST_EXTRA_LOCAL=()
 
     # Find config file (YAML preferred, then JSON)
-    local config_file=""
+    local config_file="" cfg
     for cfg in "$repo_path/.ru-agent.yml" "$repo_path/.ru-agent.yaml" "$repo_path/.ru-agent.json"; do
-        [[ -f "$cfg" ]] && { config_file="$cfg"; break; }
+        [[ -e "$cfg" || -L "$cfg" ]] || continue
+        [[ -f "$cfg" && -r "$cfg" ]] || { log_error "Cannot read configuration: $cfg"; return 1; }
+        config_file="$cfg"
+        break
     done
     if [[ -z "$config_file" ]]; then
         apply_agent_sweep_max_file_override
         return 0  # No config = use defaults + CLI override
     fi
 
-    # Parse config with layered fallbacks: yq > python3 > jq (JSON only)
-    local is_yaml=false
-    [[ "$config_file" == *.yml || "$config_file" == *.yaml ]] && is_yaml=true
-
-    # Helper: normalize truthy/falsy values to "true"/"false"
-    _normalize_bool() {
-        case "${1,,}" in  # ${1,,} lowercases the value (Bash 4.0+)
-            true|yes|1|on) echo "true" ;;
-            false|no|0|off|"") echo "false" ;;
-            *) echo "true" ;;  # Default to true for unknown values
-        esac
-    }
-
-    # shellcheck disable=SC2034  # AGENT_SWEEP_* vars are used by other functions
-    if $is_yaml && command -v yq &>/dev/null; then
-        # yq for YAML (preferred)
-        local raw_enabled
-        raw_enabled=$(yq -r '.agent_sweep.enabled' "$config_file" 2>/dev/null || echo "true")
-        [[ "$raw_enabled" != null ]] || raw_enabled=true
-        AGENT_SWEEP_ENABLED=$(_normalize_bool "$raw_enabled")
-        local raw_max_mb raw_max_bytes
-        raw_max_mb=$(yq -r '.agent_sweep.max_file_mb // ""' "$config_file" 2>/dev/null || echo "")
-        raw_max_bytes=$(yq -r '.agent_sweep.max_file_size // ""' "$config_file" 2>/dev/null || echo "")
-        apply_agent_sweep_max_file_limit "$raw_max_mb" "$raw_max_bytes"
-        AGENT_SWEEP_EXTRA_CONTEXT=$(yq -r '.agent_sweep.extra_context // ""' "$config_file" 2>/dev/null || echo "")
-        AGENT_SWEEP_PRE_HOOK=$(yq -r '.agent_sweep.pre_hook // ""' "$config_file" 2>/dev/null || echo "")
-        AGENT_SWEEP_POST_HOOK=$(yq -r '.agent_sweep.post_hook // ""' "$config_file" 2>/dev/null || echo "")
-        # Use direct array element extraction (each element on separate line)
-        mapfile -t AGENT_SWEEP_SKIP_PHASES < <(yq -r '.agent_sweep.skip_phases // [] | .[]' "$config_file" 2>/dev/null)
-        mapfile -t AGENT_SWEEP_DENYLIST_EXTRA_LOCAL < <(yq -r '.agent_sweep.denylist_extra // [] | .[]' "$config_file" 2>/dev/null)
-    elif $is_yaml && command -v python3 &>/dev/null; then
-        # python3 fallback for YAML
-        local py_output
-        py_output=$(python3 -c "
-import sys, yaml, json
-try:
-    with open(sys.argv[1]) as f:
-        data = yaml.safe_load(f) or {}
-    cfg = data.get('agent_sweep', {})
-    print(json.dumps({
-        'enabled': str(cfg.get('enabled', True)).lower(),
-        'max_file_mb': cfg.get('max_file_mb', None),
-        'max_file_size': cfg.get('max_file_size', 5242880),
-        'extra_context': cfg.get('extra_context', ''),
-        'pre_hook': cfg.get('pre_hook', ''),
-        'post_hook': cfg.get('post_hook', ''),
-        'skip_phases': cfg.get('skip_phases', []),
-        'denylist_extra': cfg.get('denylist_extra', [])
-    }))
-except Exception as e:
-    print('{\"error\": \"' + str(e) + '\"}', file=sys.stderr)
-    sys.exit(1)
-" "$config_file" 2>/dev/null)
-        if [[ $? -eq 0 && -n "$py_output" ]]; then
-            local raw_enabled
-            raw_enabled=$(json_get_field "$py_output" "enabled" || echo "true")
-            AGENT_SWEEP_ENABLED=$(_normalize_bool "$raw_enabled")
-            local raw_max_mb raw_max_bytes
-            raw_max_mb=$(json_get_field "$py_output" "max_file_mb" || echo "")
-            raw_max_bytes=$(json_get_field "$py_output" "max_file_size" || echo "")
-            apply_agent_sweep_max_file_limit "$raw_max_mb" "$raw_max_bytes"
-            AGENT_SWEEP_EXTRA_CONTEXT=$(json_get_field "$py_output" "extra_context" || echo "")
-            AGENT_SWEEP_PRE_HOOK=$(json_get_field "$py_output" "pre_hook" || echo "")
-            AGENT_SWEEP_POST_HOOK=$(json_get_field "$py_output" "post_hook" || echo "")
-            local skip_arr deny_arr
-            skip_arr=$(echo "$py_output" | python3 -c "import sys,json; d=json.load(sys.stdin); print('\n'.join(d.get('skip_phases',[])))" 2>/dev/null)
-            deny_arr=$(echo "$py_output" | python3 -c "import sys,json; d=json.load(sys.stdin); print('\n'.join(d.get('denylist_extra',[])))" 2>/dev/null)
-            [[ -n "$skip_arr" ]] && run_with_input "$skip_arr" mapfile -t AGENT_SWEEP_SKIP_PHASES
-            [[ -n "$deny_arr" ]] && run_with_input "$deny_arr" mapfile -t AGENT_SWEEP_DENYLIST_EXTRA_LOCAL
-        fi
-    elif ! $is_yaml && command -v jq &>/dev/null; then
-        # jq for JSON
-        local raw_enabled
-        raw_enabled=$(jq -r '.agent_sweep.enabled' "$config_file" 2>/dev/null || echo "true")
-        [[ "$raw_enabled" != null ]] || raw_enabled=true
-        AGENT_SWEEP_ENABLED=$(_normalize_bool "$raw_enabled")
-        local raw_max_mb raw_max_bytes
-        raw_max_mb=$(jq -r '.agent_sweep.max_file_mb // empty' "$config_file" 2>/dev/null || echo "")
-        raw_max_bytes=$(jq -r '.agent_sweep.max_file_size // empty' "$config_file" 2>/dev/null || echo "")
-        apply_agent_sweep_max_file_limit "$raw_max_mb" "$raw_max_bytes"
-        AGENT_SWEEP_EXTRA_CONTEXT=$(jq -r '.agent_sweep.extra_context // ""' "$config_file" 2>/dev/null || echo "")
-        AGENT_SWEEP_PRE_HOOK=$(jq -r '.agent_sweep.pre_hook // ""' "$config_file" 2>/dev/null || echo "")
-        AGENT_SWEEP_POST_HOOK=$(jq -r '.agent_sweep.post_hook // ""' "$config_file" 2>/dev/null || echo "")
-        mapfile -t AGENT_SWEEP_SKIP_PHASES < <(jq -r '.agent_sweep.skip_phases // [] | .[]' "$config_file" 2>/dev/null)
-        mapfile -t AGENT_SWEEP_DENYLIST_EXTRA_LOCAL < <(jq -r '.agent_sweep.denylist_extra // [] | .[]' "$config_file" 2>/dev/null)
-    elif ! $is_yaml && command -v python3 &>/dev/null; then
-        # python3 fallback for JSON
-        local py_output
-        py_output=$(python3 -c "
-import sys, json
-try:
-    with open(sys.argv[1]) as f:
-        data = json.load(f)
-    cfg = data.get('agent_sweep', {})
-    print(json.dumps({
-        'enabled': str(cfg.get('enabled', True)).lower(),
-        'max_file_mb': cfg.get('max_file_mb', None),
-        'max_file_size': cfg.get('max_file_size', 5242880),
-        'extra_context': cfg.get('extra_context', ''),
-        'pre_hook': cfg.get('pre_hook', ''),
-        'post_hook': cfg.get('post_hook', ''),
-        'skip_phases': cfg.get('skip_phases', []),
-        'denylist_extra': cfg.get('denylist_extra', [])
-    }))
-except Exception as e:
-    print('{\"error\": \"' + str(e) + '\"}', file=sys.stderr)
-    sys.exit(1)
-" "$config_file" 2>/dev/null)
-        if [[ $? -eq 0 && -n "$py_output" ]]; then
-            local raw_enabled
-            raw_enabled=$(json_get_field "$py_output" "enabled" || echo "true")
-            AGENT_SWEEP_ENABLED=$(_normalize_bool "$raw_enabled")
-            local raw_max_mb raw_max_bytes
-            raw_max_mb=$(json_get_field "$py_output" "max_file_mb" || echo "")
-            raw_max_bytes=$(json_get_field "$py_output" "max_file_size" || echo "")
-            apply_agent_sweep_max_file_limit "$raw_max_mb" "$raw_max_bytes"
-            AGENT_SWEEP_EXTRA_CONTEXT=$(json_get_field "$py_output" "extra_context" || echo "")
-            AGENT_SWEEP_PRE_HOOK=$(json_get_field "$py_output" "pre_hook" || echo "")
-            AGENT_SWEEP_POST_HOOK=$(json_get_field "$py_output" "post_hook" || echo "")
-            local skip_arr deny_arr
-            skip_arr=$(echo "$py_output" | python3 -c "import sys,json; d=json.load(sys.stdin); print('\n'.join(d.get('skip_phases',[])))" 2>/dev/null)
-            deny_arr=$(echo "$py_output" | python3 -c "import sys,json; d=json.load(sys.stdin); print('\n'.join(d.get('denylist_extra',[])))" 2>/dev/null)
-            [[ -n "$skip_arr" ]] && run_with_input "$skip_arr" mapfile -t AGENT_SWEEP_SKIP_PHASES
-            [[ -n "$deny_arr" ]] && run_with_input "$deny_arr" mapfile -t AGENT_SWEEP_DENYLIST_EXTRA_LOCAL
-        fi
+    local parser document
+    if [[ "$config_file" == *.json ]] && command -v jq >/dev/null; then
+        parser=jq
+        document=$(jq -ces 'select(length == 1) | .[0]' "$config_file") || {
+            log_error "Invalid JSON sweep configuration: $config_file"; return 1
+        }
+    elif [[ "$config_file" != *.json ]] && command -v yq >/dev/null; then
+        parser=yq
+        # Mike Farah's native yq and the jq-backed yq spell JSON output
+        # differently. Keep the decoded strings escaped until validation.
+        document=$(yq -o=json -I=0 '.' "$config_file" 2>/dev/null) ||
+            document=$(yq -c '.' "$config_file") || { log_error "Invalid YAML sweep configuration: $config_file"; return 1; }
+    elif command -v python3 >/dev/null; then
+        parser=python3
+        document=$(python3 -c 'import json, sys
+with open(sys.argv[1]) as source:
+    if sys.argv[1].endswith(".json"):
+        data = json.load(source)
+    else:
+        import yaml
+        data = yaml.safe_load(source)
+    print(json.dumps(data))' "$config_file") || {
+            log_error "Cannot decode sweep configuration: $config_file"; return 1
+        }
+        # Preserve the established Python reader default for configured repos.
+        # An explicit byte or MB limit below still overrides it.
+        set_agent_sweep_max_file_bytes 5242880 || return 1
+        command -v jq >/dev/null && parser=jq
+    else
+        log_error "No parser is available for sweep configuration: $config_file"
+        return 1
     fi
-    # Apply CLI override (if provided)
+
+    # Bash drops NUL in command substitution. Check the serialized JSON
+    # before extracting any field; paired backslashes encode literal text.
+    local nul_escape='(^|[^\\])(\\\\)*\\u0000'
+    if [[ "$document" =~ $nul_escape ]]; then
+        log_error "NUL is not supported in sweep configuration: $config_file"
+        return 1
+    fi
+    local field kind value keys item_types item_kind count raw_mb="" raw_bytes=""
+    local -a items=()
+    kind=$(agent_sweep_policy_field "$parser" "$document" "" type) || return 1
+    [[ "$kind" == object || "$kind" == '!!map' ]] || { log_error "Expected one configuration object: $config_file"; return 1; }
+    keys=$(agent_sweep_policy_field "$parser" "$document" "" keys) || return 1
+    if [[ $'\n'"$keys"$'\n' != *$'\nagent_sweep\n'* ]]; then
+        apply_agent_sweep_max_file_override
+        return 0
+    fi
+    kind=$(agent_sweep_policy_field "$parser" "$document" agent_sweep type) || return 1
+    [[ "$kind" == object || "$kind" == '!!map' ]] || { log_error "Expected agent_sweep to be an object: $config_file"; return 1; }
+    keys=$(agent_sweep_policy_field "$parser" "$document" agent_sweep keys) || return 1
+    for field in enabled max_file_mb max_file_size pre_hook post_hook extra_context skip_phases denylist_extra; do
+        [[ $'\n'"$keys"$'\n' == *$'\n'"$field"$'\n'* ]] || continue
+        field="agent_sweep.$field"
+        kind=$(agent_sweep_policy_field "$parser" "$document" "$field" type) || return 1
+        # yq v4 reports YAML tags; jq, Python and jq-based yq report JSON types.
+        case "$kind" in
+            '!!map') kind=object ;; '!!seq') kind=array ;; '!!str') kind=string ;;
+            '!!bool') kind=boolean ;; '!!int'|'!!float') kind=number ;; '!!null') kind=null ;;
+        esac
+        case "$field:$kind" in
+            agent_sweep.enabled:boolean|agent_sweep.enabled:string|agent_sweep.enabled:number)
+                value=$(agent_sweep_policy_field "$parser" "$document" "$field" value) || return 1
+                case "${value,,}" in
+                    yes|true|on|1) AGENT_SWEEP_ENABLED=true ;;
+                    no|false|off|0|"") AGENT_SWEEP_ENABLED=false ;;
+                    *) log_error "Invalid enabled setting in $config_file"; return 1 ;;
+                esac ;;
+            agent_sweep.max_file_mb:number|agent_sweep.max_file_mb:string|agent_sweep.max_file_size:number|agent_sweep.max_file_size:string)
+                value=$(agent_sweep_policy_field "$parser" "$document" "$field" value) || return 1
+                if [[ ! "$value" =~ ^[1-9][0-9]*$ || ${#value} -gt 19 ||
+                      ( ${#value} -eq 19 && "$value" > 9223372036853727232 ) ]]; then
+                    log_error "Invalid positive file-size limit in $config_file"; return 1
+                fi
+                if [[ "$field" == agent_sweep.max_file_mb ]]; then
+                    ((value <= 8796093022207)) || { log_error "MB limit too large in $config_file"; return 1; }
+                    raw_mb="$value"
+                else
+                    raw_bytes="$value"
+                fi ;;
+            agent_sweep.pre_hook:string|agent_sweep.post_hook:string|agent_sweep.extra_context:string)
+                value=$(agent_sweep_policy_field "$parser" "$document" "$field" value) || return 1
+                case "$field" in
+                    *.pre_hook) AGENT_SWEEP_PRE_HOOK="$value" ;;
+                    *.post_hook) AGENT_SWEEP_POST_HOOK="$value" ;;
+                    *.extra_context) AGENT_SWEEP_EXTRA_CONTEXT="$value" ;;
+                esac ;;
+            agent_sweep.skip_phases:array|agent_sweep.denylist_extra:array)
+                item_types=$(agent_sweep_policy_field "$parser" "$document" "$field" item_types) || return 1
+                [[ -n "$item_types" ]] || continue
+                count=0
+                while IFS= read -r item_kind; do
+                    [[ "$item_kind" == string || "$item_kind" == '!!str' ]] || {
+                        log_error "Expected only strings in $field in $config_file"; return 1
+                    }
+                    count=$((count+1))
+                done < <(printf '%s\n' "$item_types")
+                # Retain trailing line breaks until we can verify one output
+                # line per element. Splitting a multiline deny pattern would
+                # silently enforce a different policy.
+                value=$(agent_sweep_policy_field "$parser" "$document" "$field" items && printf .) || return 1
+                run_with_input "${value%$'\n.'}" mapfile -t items
+                if ((${#items[@]} != count)); then
+                    log_error "Multiline list entries in $field cannot be used in $config_file"; return 1
+                fi
+                if [[ "$field" == agent_sweep.skip_phases ]]; then
+                    AGENT_SWEEP_SKIP_PHASES=("${items[@]}")
+                else
+                    AGENT_SWEEP_DENYLIST_EXTRA_LOCAL=("${items[@]}")
+                fi ;;
+            *) log_error "Unexpected type for ${field:-document} in $config_file"; return 1 ;;
+        esac
+    done
+    apply_agent_sweep_max_file_limit "$raw_mb" "$raw_bytes"
     apply_agent_sweep_max_file_override
-    # If no parser available, stay with defaults (already set)
     return 0
 }
 

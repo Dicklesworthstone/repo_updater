@@ -1422,6 +1422,88 @@ test_commit_sweep_cli_dry_run_overrides_execution() {
     assert_equals "$worktree_blob" "$(git hash-object "$repo_path/README.md")" "Positive control retains unstaged work"
 }
 
+test_commit_sweep_cli_requires_readable_repo_policy() {
+    local env_root repo_path before staged rc policy
+    env_root=$(create_test_env)
+    repo_path=$(create_commit_sweep_cli_fixture "$env_root")
+    printf '%s\n' '.ru-agent.*' >> "$repo_path/.git/info/exclude"
+    printf 'local-only\n' > "$repo_path/private.rs"
+    printf 'peer edit\n' >> "$repo_path/README.md"
+    git -C "$repo_path" add README.md
+    staged=$(git -C "$repo_path" rev-parse :README.md)
+    before=$(git -C "$repo_path" rev-parse HEAD)
+    for policy in '{broken' '{"agent_sweep":{"denylist_extra":"private.rs"}}' \
+        '{"agent_sweep":null}' '{"agent_sweep":{"enabled":"maybe"}}' \
+        '{"agent_sweep":{"denylist_extra":["private.rs\n"]}}' '{"agent_sweep":{"post_hook":"bad\u0000hook"}}' \
+        '{"agent_sweep":{"denylist_extra":["private\u0000.rs"]}}' '{} {}'; do
+        printf '%s\n' "$policy" > "$repo_path/.ru-agent.json"
+        rc=0
+        run_commit_sweep_cli_fixture "$env_root" invalid-policy || rc=$?
+        assert_equals 1 "$rc" "Malformed policy stops commit-sweep: $policy"
+        assert_equals "$before" "$(git -C "$repo_path" rev-parse HEAD)" "No content is committed under a default policy"
+        assert_equals "$staged" "$(git -C "$repo_path" rev-parse :README.md)" "Peer staging survives policy rejection"
+        assert_equals local-only "$(cat "$repo_path/private.rs")" "Private working bytes remain in place"
+    done
+    printf '%s\n' '{"agent_sweep":{"denylist_extra":["private.rs"]}}' > "$repo_path/.ru-agent.json"
+    printf 'ready\n' > "$repo_path/public.rs"
+    rc=0
+    run_commit_sweep_cli_fixture "$env_root" fixed-policy || rc=$?
+    assert_equals 0 "$rc" "Repairing the policy restores normal operation"
+    assert_equals public.rs "$(git -C "$repo_path" diff --name-only "$before" HEAD)" "The repaired denylist protects the private file"
+}
+
+test_config_parser_only_installations() {
+    local env_root config bin tool real file
+    env_root=$(create_test_env)
+    for tool in jq python3; do
+        real=$(type -P "$tool") || continue
+        bin="$env_root/$tool-bin"
+        config="$env_root/$tool-repo"
+        mkdir "$bin" "$config"
+        ln -s "$real" "$bin/$tool"
+        file="$config/.ru-agent.json"
+        printf '%s\n' '{"agent_sweep":{"enabled":false,"max_file_size":128,"skip_phases":["release"],"denylist_extra":["private work/*"]}}' > "$file"
+        (
+            PATH="$bin"
+            load_repo_agent_config "$config" && [[ "$AGENT_SWEEP_ENABLED" == false &&
+                "$AGENT_SWEEP_MAX_FILE_SIZE" == 128 && "${AGENT_SWEEP_SKIP_PHASES[0]}" == release &&
+                "${AGENT_SWEEP_DENYLIST_EXTRA_LOCAL[0]}" == 'private work/*' ]]
+        )
+        assert_equals 0 "$?" "A standalone $tool parser retains typed policy and literal patterns"
+        printf '%s\n' '{"agent_sweep":{"extra_context":"literal \\u0000 text"}}' > "$file"
+        (PATH="$bin"; load_repo_agent_config "$config" && [[ "$AGENT_SWEEP_EXTRA_CONTEXT" == 'literal \u0000 text' ]])
+        assert_equals 0 "$?" "A literal backslash-u spelling remains normal text"
+        printf '%s\n' '{broken' > "$file"
+        (PATH="$bin"; load_repo_agent_config "$config")
+        assert_not_equals 0 "$?" "A standalone $tool parser reports invalid policy"
+        if [[ "$tool" == python3 ]] && python3 -c 'import yaml' 2>/dev/null; then
+            printf '%s\n' 'agent_sweep:' '  enabled: false' '  denylist_extra: ["private work/*"]' > "$config/.ru-agent.yaml"
+            (PATH="$bin"; load_repo_agent_config "$config" && [[ "$AGENT_SWEEP_ENABLED" == false &&
+                "${AGENT_SWEEP_DENYLIST_EXTRA_LOCAL[0]}" == 'private work/*' ]])
+            assert_equals 0 "$?" "A valid YAML policy takes precedence over the malformed JSON file"
+            printf '%s\n' 'agent_sweep: [' > "$config/.ru-agent.yaml"
+            (PATH="$bin"; load_repo_agent_config "$config")
+            assert_not_equals 0 "$?" "A malformed YAML policy is reported by the Python fallback"
+        fi
+    done
+    mkdir "$env_root/no-parser" "$env_root/unconfigured"
+    (PATH="$env_root/no-parser"; load_repo_agent_config "$config")
+    assert_not_equals 0 "$?" "Configured policy requires an available reader"
+    (PATH="$env_root/no-parser"; load_repo_agent_config "$env_root/unconfigured")
+    assert_equals 0 "$?" "Unconfigured repositories use defaults without a parser"
+    if command -v yq >/dev/null 2>&1; then
+        config="$env_root/yq-repo"
+        mkdir "$config"
+        printf '%s\n' 'agent_sweep:' '  enabled: false' '  denylist_extra: ["private work/*"]' > "$config/.ru-agent.yaml"
+        (load_repo_agent_config "$config" && [[ "$AGENT_SWEEP_ENABLED" == false &&
+            "${AGENT_SWEEP_DENYLIST_EXTRA_LOCAL[0]}" == 'private work/*' ]])
+        assert_equals 0 "$?" "Installed yq decodes the complete YAML policy"
+        printf '%s\n' 'agent_sweep: {post_hook: "bad\0hook"}' > "$config/.ru-agent.yaml"
+        (load_repo_agent_config "$config")
+        assert_not_equals 0 "$?" "Installed yq refuses a NUL before Bash extracts the hook"
+    fi
+}
+
 test_commit_sweep_cli_preserves_denied_peer_staging() {
     local env_root repo_path denied_blob denied_bytes before rc=0
     env_root=$(create_test_env)
@@ -1898,6 +1980,8 @@ run_test test_real_remote_push_failure_preserves_local_candidate
 run_test test_index_source_commits_exact_staged_blob
 run_test test_index_source_rejects_invalid_source_types
 run_test test_commit_sweep_cli_dry_run_overrides_execution
+run_test test_commit_sweep_cli_requires_readable_repo_policy
+run_test test_config_parser_only_installations
 run_test test_commit_sweep_cli_preserves_denied_peer_staging
 run_test test_commit_sweep_cli_respect_staging_selects_original_bytes
 run_test test_commit_sweep_cli_preserves_all_unusual_names

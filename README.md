@@ -2486,6 +2486,12 @@ AI output often includes explanatory text before/after the JSON. The marker-base
 
 Customize agent-sweep behavior per repository:
 
+When a repository has a configuration file, both `agent-sweep` and
+`commit-sweep` require it to be readable and valid before acting on that
+repository. A malformed file, an unavailable parser, or an invalid setting
+stops the operation for that checkout. Repositories without a configuration
+file use the defaults.
+
 **Option 1: YAML config (`.ru-agent.yml`)** — Recommended:
 ```yaml
 # ~/.../your-repo/.ru-agent.yml
