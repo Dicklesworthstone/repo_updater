@@ -12591,11 +12591,11 @@ checkout_requested_ref() {
         fi
     fi
     if git -C "$repo_path" show-ref --verify --quiet "refs/heads/$requested"; then
-        git -C "$repo_path" checkout "$requested" -- || return $?
+        git -C "$repo_path" checkout --no-overwrite-ignore "$requested" -- || return $?
     elif git -C "$repo_path" show-ref --verify --quiet "refs/remotes/origin/$requested"; then
-        git -C "$repo_path" checkout -b "$requested" --track "refs/remotes/origin/$requested" -- || return $?
+        git -C "$repo_path" checkout --no-overwrite-ignore -b "$requested" --track "refs/remotes/origin/$requested" -- || return $?
     elif git -C "$repo_path" show-ref --verify --quiet "refs/tags/$requested"; then
-        git -C "$repo_path" checkout --detach "refs/tags/$requested" -- || return $?
+        git -C "$repo_path" checkout --no-overwrite-ignore --detach "refs/tags/$requested" -- || return $?
     else
         printf 'Requested branch/tag not found: %s\n' "$requested" >&2
         return 1
@@ -12845,8 +12845,25 @@ do_pull() {
     local old_head
     old_head=$(git -C "$repo_path" rev-parse HEAD 2>/dev/null || echo "")
 
+    # Pull does not forward --no-overwrite-ignore to merge. Apply it to the
+    # native fast-forward, retaining the user's branch-specific merge options.
+    local -a git_options=()
+    local pull_ref merge_key merge_options
+    if [[ "$strategy" == ff-only ]] && pull_ref=$(git -C "$repo_path" symbolic-ref --quiet HEAD); then
+        merge_key="branch.${pull_ref#refs/heads/}.mergeOptions"
+        merge_options=$(git -C "$repo_path" config --get "$merge_key") || merge_options=""
+        merge_options="${merge_options:+$merge_options }--no-overwrite-ignore"
+        if [[ "$merge_key" == *=* ]]; then
+            # --config-env parses its last '=' as the separator (git -c uses the first).
+            local -x RU_PULL_MERGE_OPTIONS="$merge_options"
+            git_options+=("--config-env=$merge_key=RU_PULL_MERGE_OPTIONS")
+        else
+            git_options+=(-c "$merge_key=$merge_options")
+        fi
+    fi
+
     local output
-    if output=$(run_network_command git -C "$repo_path" pull "${pull_args[@]}" 2>&1); then
+    if output=$(run_network_command git -C "$repo_path" "${git_options[@]+"${git_options[@]}"}" pull "${pull_args[@]}" 2>&1); then
         local duration=$(($(date +%s) - start_time))
         local new_head
         new_head=$(git -C "$repo_path" rev-parse HEAD 2>/dev/null || echo "")

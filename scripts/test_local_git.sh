@@ -434,6 +434,53 @@ test_requested_pin_never_restores_a_tracked_path() {
     cleanup_test_env
 }
 
+test_ignored_file_survives_sync_updates() {
+    setup_test_env
+    local remote dev="$TEMP_DIR/dev" repo="$PROJECTS_DIR/ignored" before target pin
+    remote=$(create_remote_repo ignored)
+    init_repo_with_commit "$remote" "$dev"
+    git clone -q "$remote" "$repo"
+    before=$(git -C "$repo" rev-parse HEAD)
+    printf 'remote version\n' > "$dev/settings.local"
+    git -C "$dev" add settings.local
+    git -C "$dev" commit -qm 'Track new settings file'
+    git -C "$dev" push -q origin main
+    target=$(git -C "$dev" rev-parse HEAD)
+    git -C "$remote" branch remote-pin "$target"
+    git -C "$remote" tag tag-pin "$target"
+    git -C "$repo" fetch -q origin
+    git -C "$repo" branch local-pin "$target"
+    printf '%s\n' settings.local >> "$repo/.git/info/exclude"
+    printf 'local settings\n' > "$repo/settings.local"
+
+    for pin in local-pin remote-pin tag-pin; do
+        if checkout_requested_ref "$repo" "$pin"; then
+            fail "Pin $pin overwrote an ignored file"
+        else
+            pass "Pin $pin refuses to overwrite ignored settings"
+        fi
+        assert_equals main "$(git -C "$repo" symbolic-ref --short HEAD)" "Pin refusal keeps the active branch"
+        assert_equals 'local settings' "$(cat "$repo/settings.local")" "Pin refusal preserves local settings"
+    done
+    for pin in main 'topic=recovery'; do
+        [[ "$pin" == main ]] || git -C "$repo" branch -m "$pin"
+        git -C "$repo" config "branch.$pin.mergeOptions" '--stat'
+        if do_pull "$repo" ignored ff-only false; then
+            fail "Fast-forward overwrote an ignored file on $pin"
+        else
+            pass "Fast-forward refuses to overwrite ignored settings on $pin"
+        fi
+        assert_equals "$before" "$(git -C "$repo" rev-parse HEAD)" "Refused pull preserves HEAD"
+        assert_equals 'local settings' "$(cat "$repo/settings.local")" "Refused pull preserves file content"
+        assert_equals '--stat' "$(git -C "$repo" config "branch.$pin.mergeOptions")" "Pull preserves existing merge configuration"
+    done
+    mv "$repo/settings.local" "$TEMP_DIR/saved-settings"
+    do_pull "$repo" ignored ff-only false
+    assert_equals "$target" "$(git -C "$repo" rev-parse HEAD)" "Pull succeeds after moving the colliding file"
+    assert_equals 'remote version' "$(cat "$repo/settings.local")" "Retry installs the incoming tracked version"
+    cleanup_test_env
+}
+
 test_pin_worker_routes_and_propagates_pull_failure() {
     # Controlled dispatch coverage complements the real-Git full CLI matrix.
     # Run doubles in a subshell so later integration tests retain real helpers.
@@ -1206,6 +1253,7 @@ test_do_pull
 echo ""
 
 test_requested_pin_never_restores_a_tracked_path
+test_ignored_file_survives_sync_updates
 test_pin_worker_routes_and_propagates_pull_failure
 echo ""
 
