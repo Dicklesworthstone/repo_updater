@@ -920,6 +920,341 @@ exit 9'
     [[ -z "$(sweep_hook_identity "$TEST_REPO" "$hook" | tr '\0' ':')" ]]
 )
 
+# Create a real committed-phase receipt. The caller owns workflow_receipt and
+# workflow_state, just as the production worker does.
+create_declared_hook_receipt() {
+    local label="$1" fixture_key fixture_head fixture_tree fixture_dir
+    fixture_key=$(agent_sweep_repo_key "$TEST_REPO") || return 1
+    fixture_head=$(git -C "$TEST_REPO" rev-parse HEAD) || return 1
+    fixture_tree=$(git -C "$TEST_REPO" rev-parse 'HEAD^{tree}') || return 1
+    RUN_ID="declared-hook-$label"
+    RUN_ARTIFACTS_DIR="$TEST_TMP/$RUN_ID"
+    mkdir -p "$RUN_ARTIFACTS_DIR" || return 1
+    git -C "$TEST_REPO" update-ref "refs/agent-sweep/pre-run-$RUN_ID-$fixture_key" "$fixture_head" || return 1
+    fixture_dir=$(setup_repo_artifact_dir "$TEST_REPO") || return 1
+    workflow_receipt="$fixture_dir/workflow.json"
+    sweep_receipt_open "$workflow_receipt" demo/example "$TEST_REPO" "$fixture_key" || return 1
+    sweep_receipt_update '.phase="commit_done" | .commit_head=$head | .commit_tree=$tree' \
+        --arg head "$fixture_head" --arg tree "$fixture_tree" || return 1
+    sweep_receipt_require_clean "$TEST_REPO" "$fixture_head"
+}
+
+assert_declared_hook_receipt_refuses() {
+    local label="$1" expected_head="$2" expected_receipt="$3" receiver="$4" expected_refs="$5" fixture_key
+    fixture_key=$(agent_sweep_repo_key "$TEST_REPO") || return 1
+    # Check the in-memory guard first: a failed open intentionally clears it.
+    if sweep_receipt_require_clean "$TEST_REPO" "$expected_head"; then
+        printf '%s still authorized another workflow mutation\n' "$label"
+        return 1
+    fi
+    if sweep_receipt_open "$workflow_receipt" demo/example "$TEST_REPO" "$fixture_key"; then
+        printf '%s still reopened the saved workflow\n' "$label"
+        return 1
+    fi
+    assert_equals "$expected_receipt" "$(git hash-object --no-filters "$workflow_receipt")" "$label preserves receipt bytes" || return 1
+    assert_equals "$expected_head" "$(git -C "$TEST_REPO" rev-parse HEAD)" "$label creates no commit" || return 1
+    assert_equals '' "$(GIT_OPTIONAL_LOCKS=0 git -C "$TEST_REPO" status --porcelain=v1 --untracked-files=all)" "$label preserves the clean candidate" || return 1
+    assert_equals "$expected_refs" "$(git --git-dir="$receiver" for-each-ref --format='%(refname) %(objectname)')" "$label publishes nothing"
+}
+
+test_workflow_receipt_declared_hook_inputs() (
+    # shellcheck disable=SC1090
+    source "$RU_SCRIPT"
+    local AGENT_SWEEP_PUSH_STRATEGY=none AGENT_SWEEP_SECRET_SCAN=warn
+    local relative='.git/recovery dependency;$input.sh' script wrapper hook setting quoted
+    local key head receiver="$TEST_TMP/receiver.git" receiver_refs recorded marker_bytes
+    local workflow_receipt workflow_state case_number=0
+    local RU_HOOK_DEPENDENCY="$relative" RU_HOOK_TEST_MARKER="$TEST_TMP/hook-runs"
+    export RU_HOOK_DEPENDENCY RU_HOOK_TEST_MARKER
+    script="$TEST_REPO/$relative"
+    wrapper="$TEST_REPO/.git/recovery-wrapper.sh"
+    printf '%s\n' '.ru-agent.json' >> "$TEST_REPO/.git/info/exclude" || return 1
+    printf '%s\n' '#!/usr/bin/env bash' '. "$RU_HOOK_DEPENDENCY"' > "$wrapper" || return 1
+    printf -v quoted '%q' "$relative"
+    git init --bare --quiet "$receiver" || return 1
+    git -C "$TEST_REPO" remote add origin "$receiver" || return 1
+    git -C "$TEST_REPO" push --quiet origin HEAD:refs/heads/recovery || return 1
+    receiver_refs=$(git --git-dir="$receiver" for-each-ref --format='%(refname) %(objectname)') || return 1
+    key=$(agent_sweep_repo_key "$TEST_REPO") || return 1
+    head=$(git -C "$TEST_REPO" rev-parse HEAD) || return 1
+
+    # All four commands run the dependency in a real shell, but a parser of the
+    # first literal command cannot discover every file they execute or source.
+    for setting in pre_hook post_hook; do
+        for hook in 'bash "$RU_HOOK_DEPENDENCY"' "printf '' && bash $quoted" \
+            "printf '' | bash $quoted" 'bash .git/recovery-wrapper.sh'; do
+            case_number=$((case_number + 1))
+            jq -n --arg setting "$setting" --arg hook "$hook" --arg input "$relative" \
+                '{agent_sweep:{hook_inputs:[$input],($setting):$hook}}' > "$TEST_REPO/.ru-agent.json" || return 1
+            printf '%s\n' '#!/usr/bin/env bash' 'printf "hook-v1\n"' \
+                'printf "hook-run\n" >> "$RU_HOOK_TEST_MARKER"' > "$script" || return 1
+            [[ ! -x "$script" ]] || return 1
+            load_repo_agent_config "$TEST_REPO" || return 1
+            assert_equals hook-v1 "$(cd "$TEST_REPO" && eval "$hook")" "The original hook really runs" || return 1
+            marker_bytes=$(git hash-object "$RU_HOOK_TEST_MARKER") || return 1
+            create_declared_hook_receipt "inputs-$case_number" || return 1
+            assert_equals "$marker_bytes" "$(git hash-object "$RU_HOOK_TEST_MARKER")" "Receipt inspection does not run hooks" || return 1
+            recorded=$(git hash-object --no-filters "$workflow_receipt") || return 1
+
+            printf '%s\n' '#!/usr/bin/env bash' 'printf "hook-v2\n"' \
+                'printf "hook-run\n" >> "$RU_HOOK_TEST_MARKER"' > "$script" || return 1
+            assert_equals hook-v2 "$(cd "$TEST_REPO" && eval "$hook")" "Only the declared dependency changes behavior" || return 1
+            marker_bytes=$(git hash-object "$RU_HOOK_TEST_MARKER") || return 1
+            assert_declared_hook_receipt_refuses "$setting: $hook" "$head" "$recorded" "$receiver" "$receiver_refs" || return 1
+            assert_equals "$marker_bytes" "$(git hash-object "$RU_HOOK_TEST_MARKER")" "Refusal never executes changed code" || return 1
+            grep -Fq 'hook-v2' "$script" || return 1
+
+            printf '%s\n' '#!/usr/bin/env bash' 'printf "hook-v1\n"' \
+                'printf "hook-run\n" >> "$RU_HOOK_TEST_MARKER"' > "$script" || return 1
+            sweep_receipt_open "$workflow_receipt" demo/example "$TEST_REPO" "$key" || return 1
+            sweep_receipt_require_clean "$TEST_REPO" "$head" || return 1
+            assert_equals "$recorded" "$(git hash-object --no-filters "$workflow_receipt")" "Restoring input bytes reuses the receipt" || return 1
+        done
+    done
+)
+
+test_workflow_receipt_hook_input_resolution() (
+    # shellcheck disable=SC1090
+    source "$RU_SCRIPT"
+    local AGENT_SWEEP_PUSH_STRATEGY=none AGENT_SWEEP_SECRET_SCAN=warn
+    local key head receiver="$TEST_TMP/receiver.git" receiver_refs recorded kind marker rc
+    local input="$TEST_REPO/.git/declared-input" target="$TEST_TMP/external input" alternate="$TEST_TMP/alternate input"
+    local workflow_receipt workflow_state
+    printf '%s\n' '.ru-agent.json' >> "$TEST_REPO/.git/info/exclude" || return 1
+    printf 'original dependency\n' > "$target" || return 1
+    cp "$target" "$alternate" || return 1
+    ln -s "$target" "$input" || return 1
+    printf '%s\n' '{"agent_sweep":{"hook_inputs":[".git/declared-input"]}}' > "$TEST_REPO/.ru-agent.json" || return 1
+    load_repo_agent_config "$TEST_REPO" || return 1
+    git init --bare --quiet "$receiver" || return 1
+    git -C "$TEST_REPO" remote add origin "$receiver" || return 1
+    git -C "$TEST_REPO" push --quiet origin HEAD:refs/heads/recovery || return 1
+    receiver_refs=$(git --git-dir="$receiver" for-each-ref --format='%(refname) %(objectname)') || return 1
+    key=$(agent_sweep_repo_key "$TEST_REPO") || return 1
+    head=$(git -C "$TEST_REPO" rev-parse HEAD) || return 1
+    create_declared_hook_receipt resolution || return 1
+    recorded=$(git hash-object --no-filters "$workflow_receipt") || return 1
+
+    # A different external target is a new dependency even with equal bytes.
+    mv "$input" "$input.original" || return 1
+    ln -s "$alternate" "$input" || return 1
+    assert_declared_hook_receipt_refuses 'same-byte symlink retarget' "$head" "$recorded" "$receiver" "$receiver_refs" || return 1
+    mv "$input" "$input.retargeted" || return 1
+    mv "$input.original" "$input" || return 1
+    sweep_receipt_open "$workflow_receipt" demo/example "$TEST_REPO" "$key" || return 1
+    sweep_receipt_require_clean "$TEST_REPO" "$head" || return 1
+
+    for kind in missing directory executable; do
+        case "$kind" in
+            missing) mv "$target" "$target.saved" || return 1 ;;
+            directory) mv "$target" "$target.saved" && mkdir "$target" || return 1 ;;
+            executable) chmod +x "$target" || return 1 ;;
+        esac
+        assert_declared_hook_receipt_refuses "$kind input" "$head" "$recorded" "$receiver" "$receiver_refs" || return 1
+        case "$kind" in
+            missing) mv "$target.saved" "$target" || return 1 ;;
+            directory) mv "$target" "$target.directory" && mv "$target.saved" "$target" || return 1 ;;
+            executable) chmod -x "$target" || return 1 ;;
+        esac
+        sweep_receipt_open "$workflow_receipt" demo/example "$TEST_REPO" "$key" || return 1
+        sweep_receipt_require_clean "$TEST_REPO" "$head" || return 1
+    done
+
+    # Initial invalid inputs must not mint a receipt or a checkout marker.
+    RUN_ID=invalid-declared-input
+    RUN_ARTIFACTS_DIR="$TEST_TMP/$RUN_ID"
+    mkdir -p "$RUN_ARTIFACTS_DIR" || return 1
+    git -C "$TEST_REPO" update-ref "refs/agent-sweep/pre-run-$RUN_ID-$key" "$head" || return 1
+    workflow_receipt="$RUN_ARTIFACTS_DIR/workflow.json"
+    marker=$(sweep_receipt_spec_file demo/example) || return 1
+    mv "$target" "$target.missing" || return 1
+    if sweep_receipt_open "$workflow_receipt" demo/example "$TEST_REPO" "$key"; then return 1; fi
+    [[ ! -e "$workflow_receipt" && ! -e "$marker" ]] || return 1
+    mv "$target.missing" "$target" || return 1
+    sweep_receipt_open "$workflow_receipt" demo/example "$TEST_REPO" "$key" || return 1
+
+    # A FIFO must be rejected without opening it and waiting for a writer.
+    mv "$target" "$target.before-fifo" || return 1
+    mkfifo "$target" || return 1
+    rc=0
+    timeout 10 bash -c 'source "$1"; trap - EXIT; load_repo_agent_config "$2" && sweep_policy_identity "$2" >/dev/null' \
+        hook-input-fifo "$RU_SCRIPT" "$TEST_REPO" || rc=$?
+    assert_equals 1 "$rc" "A nonregular input is refused promptly, not read or ignored" || return 1
+    mv "$target" "$target.fifo" || return 1
+    mv "$target.before-fifo" "$target" || return 1
+    sweep_receipt_open "$workflow_receipt" demo/example "$TEST_REPO" "$key" || return 1
+    sweep_receipt_require_clean "$TEST_REPO" "$head" || return 1
+
+    jq -n --arg input "$target" '{agent_sweep:{hook_inputs:[$input]}}' > "$TEST_REPO/.ru-agent.json" || return 1
+    load_repo_agent_config "$TEST_REPO" || return 1
+    create_declared_hook_receipt absolute-input || return 1
+    recorded=$(git hash-object --no-filters "$workflow_receipt") || return 1
+    printf 'changed external dependency\n' > "$target" || return 1
+    assert_declared_hook_receipt_refuses 'absolute external input bytes' "$head" "$recorded" "$receiver" "$receiver_refs" || return 1
+    printf 'original dependency\n' > "$target" || return 1
+    sweep_receipt_open "$workflow_receipt" demo/example "$TEST_REPO" "$key" || return 1
+    sweep_receipt_require_clean "$TEST_REPO" "$head"
+)
+
+test_workflow_receipt_declared_hook_environment() (
+    # shellcheck disable=SC1090
+    source "$RU_SCRIPT"
+    local AGENT_SWEEP_PUSH_STRATEGY=none AGENT_SWEEP_SECRET_SCAN=warn
+    local key head receiver="$TEST_TMP/receiver.git" receiver_refs recorded baseline
+    local workflow_receipt workflow_state RU_HOOK_CHOICE='.git/one.sh' RU_HOOK_CONTEXT
+    local marker="$TEST_TMP/unexpected-env-evaluation" diagnostics="$TEST_TMP/env-refusal.log"
+    export RU_HOOK_CHOICE RU_HOOK_CONTEXT
+    printf '%s\n' '.ru-agent.json' >> "$TEST_REPO/.git/info/exclude" || return 1
+    printf 'printf "one\\n"\n' > "$TEST_REPO/.git/one.sh" || return 1
+    printf 'printf "two\\n"\n' > "$TEST_REPO/.git/two.sh" || return 1
+    printf '%s\n' '{"agent_sweep":{"pre_hook":"bash \"$RU_HOOK_CHOICE\"","hook_inputs":[".git/one.sh",".git/two.sh"],"hook_env":["RU_HOOK_CHOICE","RU_HOOK_CONTEXT"]}}' > "$TEST_REPO/.ru-agent.json" || return 1
+    load_repo_agent_config "$TEST_REPO" || return 1
+    git init --bare --quiet "$receiver" || return 1
+    git -C "$TEST_REPO" remote add origin "$receiver" || return 1
+    git -C "$TEST_REPO" push --quiet origin HEAD:refs/heads/recovery || return 1
+    receiver_refs=$(git --git-dir="$receiver" for-each-ref --format='%(refname) %(objectname)') || return 1
+    key=$(agent_sweep_repo_key "$TEST_REPO") || return 1
+    head=$(git -C "$TEST_REPO" rev-parse HEAD) || return 1
+
+    RU_HOOK_CONTEXT=$'first line\nsecond line\n\n'
+    baseline="$RU_HOOK_CONTEXT"
+    create_declared_hook_receipt environment-selector || return 1
+    recorded=$(git hash-object --no-filters "$workflow_receipt") || return 1
+    assert_equals one "$(cd "$TEST_REPO" && eval "$AGENT_SWEEP_PRE_HOOK")" || return 1
+    RU_HOOK_CHOICE='.git/two.sh'
+    assert_equals two "$(cd "$TEST_REPO" && eval "$AGENT_SWEEP_PRE_HOOK")" || return 1
+    assert_declared_hook_receipt_refuses 'changed environment selector' "$head" "$recorded" "$receiver" "$receiver_refs" || return 1
+    RU_HOOK_CHOICE='.git/one.sh'
+    sweep_receipt_open "$workflow_receipt" demo/example "$TEST_REPO" "$key" || return 1
+    sweep_receipt_require_clean "$TEST_REPO" "$head" || return 1
+
+    RU_HOOK_CONTEXT=$'first line\nsecond line\n'
+    assert_declared_hook_receipt_refuses 'one removed trailing newline' "$head" "$recorded" "$receiver" "$receiver_refs" || return 1
+    RU_HOOK_CONTEXT="$baseline"
+    sweep_receipt_open "$workflow_receipt" demo/example "$TEST_REPO" "$key" || return 1
+    sweep_receipt_require_clean "$TEST_REPO" "$head" || return 1
+
+    unset RU_HOOK_CONTEXT
+    create_declared_hook_receipt environment-unset || return 1
+    recorded=$(git hash-object --no-filters "$workflow_receipt") || return 1
+    RU_HOOK_CONTEXT=''
+    export RU_HOOK_CONTEXT
+    assert_declared_hook_receipt_refuses 'unset environment becoming empty' "$head" "$recorded" "$receiver" "$receiver_refs" || return 1
+    unset RU_HOOK_CONTEXT
+    sweep_receipt_open "$workflow_receipt" demo/example "$TEST_REPO" "$key" || return 1
+    sweep_receipt_require_clean "$TEST_REPO" "$head" || return 1
+
+    RU_HOOK_CONTEXT=''
+    export RU_HOOK_CONTEXT
+    create_declared_hook_receipt environment-empty || return 1
+    recorded=$(git hash-object --no-filters "$workflow_receipt") || return 1
+    printf -v RU_HOOK_CONTEXT 'secret_probe_74bca99 $(touch "%s")\n\n' "$marker"
+    assert_declared_hook_receipt_refuses 'empty environment becoming a literal value' "$head" "$recorded" "$receiver" "$receiver_refs" > "$diagnostics" 2>&1 || {
+        cat "$diagnostics"
+        return 1
+    }
+    [[ ! -e "$marker" ]] || return 1
+    if grep -Fq secret_probe_74bca99 "$workflow_receipt" "$diagnostics"; then
+        echo 'Environment values leaked into a receipt or refusal diagnostics'
+        return 1
+    fi
+    RU_HOOK_CONTEXT=''
+    sweep_receipt_open "$workflow_receipt" demo/example "$TEST_REPO" "$key" || return 1
+    sweep_receipt_require_clean "$TEST_REPO" "$head" || return 1
+    printf -v RU_HOOK_CONTEXT 'secret_probe_74bca99 $(touch "%s")\n\n' "$marker"
+    create_declared_hook_receipt environment-private-value || return 1
+    [[ ! -e "$marker" ]] || return 1
+    if grep -Fq secret_probe_74bca99 "$workflow_receipt"; then
+        echo 'A newly created receipt exposed its declared environment value'
+        return 1
+    fi
+    sweep_receipt_require_clean "$TEST_REPO" "$head"
+)
+
+test_workflow_receipt_lowercase_hook_environment() (
+    # shellcheck disable=SC1090
+    source "$RU_SCRIPT"
+    local AGENT_SWEEP_PUSH_STRATEGY=none AGENT_SWEEP_SECRET_SCAN=warn
+    local key expected_head receiver="$TEST_TMP/receiver.git" receiver_refs recorded selector marker
+    local workflow_receipt workflow_state path='path original' head='head original' policy='policy original'
+    local -a RU_HOOK_ARRAY=(one two)
+    local -n RU_HOOK_REFERENCE=path
+    export path head policy
+    printf '%s\n' '.ru-agent.json' >> "$TEST_REPO/.git/info/exclude" || return 1
+    printf '%s\n' '{"agent_sweep":{"hook_env":["path","head","policy"]}}' > "$TEST_REPO/.ru-agent.json" || return 1
+    load_repo_agent_config "$TEST_REPO" || return 1
+    git init --bare --quiet "$receiver" || return 1
+    git -C "$TEST_REPO" remote add origin "$receiver" || return 1
+    git -C "$TEST_REPO" push --quiet origin HEAD:refs/heads/recovery || return 1
+    receiver_refs=$(git --git-dir="$receiver" for-each-ref --format='%(refname) %(objectname)') || return 1
+    key=$(agent_sweep_repo_key "$TEST_REPO") || return 1
+    expected_head=$(git -C "$TEST_REPO" rev-parse HEAD) || return 1
+    create_declared_hook_receipt lowercase-environment || return 1
+    recorded=$(git hash-object --no-filters "$workflow_receipt") || return 1
+
+    # These valid user names also occur as ru's local implementation variables.
+    # Capturing inside a nested helper must not silently bind those locals.
+    for selector in path head policy; do
+        printf -v "$selector" '%s changed' "$selector"
+        assert_declared_hook_receipt_refuses "lowercase $selector environment" "$expected_head" "$recorded" "$receiver" "$receiver_refs" || return 1
+        printf -v "$selector" '%s original' "$selector"
+        sweep_receipt_open "$workflow_receipt" demo/example "$TEST_REPO" "$key" || return 1
+        sweep_receipt_require_clean "$TEST_REPO" "$expected_head" || return 1
+    done
+
+    # Array and nameref variables cannot provide an unambiguous scalar value.
+    for selector in RU_HOOK_ARRAY RU_HOOK_REFERENCE; do
+        jq -n --arg name "$selector" '{agent_sweep:{hook_env:[$name]}}' > "$TEST_REPO/.ru-agent.json" || return 1
+        load_repo_agent_config "$TEST_REPO" || return 1
+        if create_declared_hook_receipt "invalid-$selector"; then
+            printf 'Non-scalar %s produced a workflow receipt\n' "$selector"
+            return 1
+        fi
+        marker=$(sweep_receipt_spec_file demo/example) || return 1
+        [[ ! -e "$workflow_receipt" && ! -e "$marker" ]] || return 1
+    done
+)
+
+test_workflow_hook_restores_captured_environment() (
+    # shellcheck disable=SC1090
+    source "$RU_SCRIPT"
+    local AGENT_SWEEP_PUSH_STRATEGY=none AGENT_SWEEP_SECRET_SCAN=warn
+    local workflow_receipt workflow_state expected_head recorded hook
+    local path='path original' head='head original' policy='policy original'
+    local RU_HOOK_EMPTY='' RU_HOOK_LINES=$'first line\nsecond line\n\n' RU_HOOK_LOCAL='shell only'
+    local RU_HOOK_CAPTURE="$TEST_TMP/hook-environment.bin"
+    local sweep_bound_hook_env_root='' sweep_bound_hook_env_identity='' sweep_bound_hook_env_field
+    local -a sweep_bound_hook_env_snapshot=()
+    unset RU_HOOK_UNSET
+    export path head policy RU_HOOK_EMPTY RU_HOOK_LINES RU_HOOK_CAPTURE
+    export -n RU_HOOK_LOCAL
+    hook='printf "%s\0" "$path" "$head" "$policy" "${RU_HOOK_UNSET+x}" "${RU_HOOK_EMPTY+x}" "$RU_HOOK_EMPTY" "$RU_HOOK_LINES" "$RU_HOOK_LOCAL" > "$RU_HOOK_CAPTURE"; bash -c '\''printf "%s\0" "${RU_HOOK_LOCAL+x}" "$RU_HOOK_LINES"'\'' >> "$RU_HOOK_CAPTURE"'
+    printf '%s\n' '.ru-agent.json' >> "$TEST_REPO/.git/info/exclude" || return 1
+    jq -n --arg hook "$hook" '{agent_sweep:{post_hook:$hook,
+        hook_env:["path","head","policy","RU_HOOK_UNSET","RU_HOOK_EMPTY","RU_HOOK_LINES","RU_HOOK_LOCAL"]}}' > "$TEST_REPO/.ru-agent.json" || return 1
+    load_repo_agent_config "$TEST_REPO" || return 1
+    sweep_capture_hook_environment "$TEST_REPO" || return 1
+    create_declared_hook_receipt captured-environment || return 1
+    expected_head=$(git -C "$TEST_REPO" rev-parse HEAD) || return 1
+    recorded=$(git hash-object --no-filters "$workflow_receipt") || return 1
+    printf '%s\0' "$path" "$head" "$policy" '' x '' "$RU_HOOK_LINES" "$RU_HOOK_LOCAL" '' "$RU_HOOK_LINES" > "$TEST_TMP/expected-environment.bin" || return 1
+
+    run_hook_with_nested_locals() {
+        local path=shadowed head=shadowed policy=shadowed
+        local RU_HOOK_UNSET=shadowed RU_HOOK_EMPTY=shadowed RU_HOOK_LINES=shadowed RU_HOOK_LOCAL=shadowed
+        export RU_HOOK_UNSET RU_HOOK_EMPTY RU_HOOK_LOCAL
+        export -n path head policy RU_HOOK_LINES
+        sweep_receipt_require_clean "$TEST_REPO" "$expected_head" || return 1
+        sweep_run_hook "$TEST_REPO" "$AGENT_SWEEP_POST_HOOK"
+    }
+    run_hook_with_nested_locals || return 1
+    assert_equals "$(git hash-object "$TEST_TMP/expected-environment.bin")" "$(git hash-object "$RU_HOOK_CAPTURE")" \
+        "The real hook and its child receive captured values and export status" || return 1
+    assert_equals "$recorded" "$(git hash-object --no-filters "$workflow_receipt")" "Nested hook execution preserves receipt bytes" || return 1
+    assert_equals "$expected_head" "$(git -C "$TEST_REPO" rev-parse HEAD)" "Hook execution creates no commit" || return 1
+    sweep_receipt_require_clean "$TEST_REPO" "$expected_head"
+)
+
 test_resume_workflow_full_cycle() {
     setup_agent_sweep_results 2>/dev/null
     local original_run_id="$RUN_ID"
@@ -1243,6 +1578,11 @@ echo "Resume workflow:"
 run_test "workflow receipts bind Git identity, execution policy and publication" test_workflow_receipt_identity
 run_test "workflow receipts bind literal sh/bash hook script content" test_workflow_receipt_shell_hook_identity
 run_test "workflow receipts bind quoted, escaped and wrapped hook scripts" test_workflow_receipt_quoted_hook_identity
+run_test "declared hook inputs bind expanded, compound and sourced code" test_workflow_receipt_declared_hook_inputs
+run_test "declared hook inputs bind targets, availability and file semantics" test_workflow_receipt_hook_input_resolution
+run_test "declared hook environment binds selectors and exact values" test_workflow_receipt_declared_hook_environment
+run_test "hook environment preserves lowercase selectors and rejects nonscalars" test_workflow_receipt_lowercase_hook_environment
+run_test "real hooks restore captured values and export state under nested locals" test_workflow_hook_restores_captured_environment
 run_test "full resume cycle" test_resume_workflow_full_cycle
 run_test "filters pending repos after resume" test_resume_filters_pending_repos
 run_test "restart clears all state" test_restart_clears_state

@@ -2539,6 +2539,11 @@ agent_sweep:
   extra_context: "This is a Python project using FastAPI"
   pre_hook: "make lint"
   post_hook: "make test"
+  hook_inputs:
+    - "Makefile"
+    - "scripts/checks.sh"
+  hook_env:
+    - "CHECK_PROFILE"
   skip_phases: []
   denylist_extra:
     - "*.backup"
@@ -2621,9 +2626,28 @@ are supported. For example, changing the script in
 `env bash -eu -- ".git/check release.sh"` blocks continuation.
 The same check covers explicit script operands of `python`, `python3`, `node`,
 `ruby`, and `perl`, and a hook beginning with `source ./file` or `. ./file`.
-Inspection reads literal paths in the first command. Expanded script paths,
-later commands in a pipeline or command list, and dependencies loaded inside
-a script remain outside this content check.
+For hooks that expand a script path, run several commands, or load other files,
+declare their dependencies in `agent_sweep.hook_inputs` and
+`agent_sweep.hook_env`. `hook_inputs` lists literal file paths, relative to the
+checkout or absolute. Include sourced helpers, configuration files, Makefiles,
+and other inputs whose changes would alter the hook. Inspection does not expand
+globs or execute shell expressions. Declared inputs must be readable regular
+files; ignored files and scripts without executable permission are supported.
+Their contents, resolved target paths, and executable status are bound to the
+workflow. A missing file, changed contents, or retargeted symlink blocks retry.
+
+`hook_env` lists shell variable names used by the hooks, such as a script selector
+or a build profile. Values visible to the checkout worker after configuration
+loading are captured once and restored when each hook runs. Only their digest is
+recorded, so values do not appear in the
+receipt. Unset, empty, and multiline values remain distinct. A retry with changed
+values stops before starting an agent or running a hook; restoring the original
+files and values permits continuation at the confirmed phase.
+
+Automatic inspection covers literal paths in the first command. Dependencies
+selected by expansion, later commands in a pipeline or command list, and files
+loaded inside a script must be declared explicitly. The declaration binds those
+inputs; it does not infer every dependency of arbitrary shell code.
 If a commit or hook was interrupted while applying, its effects
 may already have occurred. In that case ru keeps the checkpoint for manual
 inspection. An older run with an existing anchor or snapshot and no workflow

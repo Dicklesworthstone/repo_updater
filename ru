@@ -4583,6 +4583,8 @@ declare -ga AGENT_SWEEP_SKIP_PHASES=()
 declare -g AGENT_SWEEP_EXTRA_CONTEXT=""
 declare -g AGENT_SWEEP_PRE_HOOK=""
 declare -g AGENT_SWEEP_POST_HOOK=""
+declare -ga AGENT_SWEEP_HOOK_INPUTS=()
+declare -ga AGENT_SWEEP_HOOK_ENV=()
 declare -ga AGENT_SWEEP_DENYLIST_EXTRA_LOCAL=()
 declare -a AGENT_SWEEP_ALLOW_BINARY_PATTERNS_DEFAULT=(
     "*.png"
@@ -7479,6 +7481,8 @@ load_repo_agent_config() {
     AGENT_SWEEP_EXTRA_CONTEXT=""
     AGENT_SWEEP_PRE_HOOK=""
     AGENT_SWEEP_POST_HOOK=""
+    AGENT_SWEEP_HOOK_INPUTS=()
+    AGENT_SWEEP_HOOK_ENV=()
     AGENT_SWEEP_DENYLIST_EXTRA_LOCAL=()
 
     # Find config file (YAML preferred, then JSON)
@@ -7546,7 +7550,7 @@ with open(sys.argv[1]) as source:
     kind=$(agent_sweep_policy_field "$parser" "$document" agent_sweep type) || return 1
     [[ "$kind" == object || "$kind" == '!!map' ]] || { log_error "Expected agent_sweep to be an object: $config_file"; return 1; }
     keys=$(agent_sweep_policy_field "$parser" "$document" agent_sweep keys) || return 1
-    for field in enabled max_file_mb max_file_size pre_hook post_hook extra_context skip_phases denylist_extra; do
+    for field in enabled max_file_mb max_file_size pre_hook post_hook extra_context skip_phases denylist_extra hook_inputs hook_env; do
         [[ $'\n'"$keys"$'\n' == *$'\n'"$field"$'\n'* ]] || continue
         field="agent_sweep.$field"
         kind=$(agent_sweep_policy_field "$parser" "$document" "$field" type) || return 1
@@ -7582,7 +7586,7 @@ with open(sys.argv[1]) as source:
                     *.post_hook) AGENT_SWEEP_POST_HOOK="$value" ;;
                     *.extra_context) AGENT_SWEEP_EXTRA_CONTEXT="$value" ;;
                 esac ;;
-            agent_sweep.skip_phases:array|agent_sweep.denylist_extra:array)
+            agent_sweep.skip_phases:array|agent_sweep.denylist_extra:array|agent_sweep.hook_inputs:array|agent_sweep.hook_env:array)
                 item_types=$(agent_sweep_policy_field "$parser" "$document" "$field" item_types) || return 1
                 [[ -n "$item_types" ]] || continue
                 count=0
@@ -7600,11 +7604,22 @@ with open(sys.argv[1]) as source:
                 if ((${#items[@]} != count)); then
                     log_error "Multiline list entries in $field cannot be used in $config_file"; return 1
                 fi
-                if [[ "$field" == agent_sweep.skip_phases ]]; then
-                    AGENT_SWEEP_SKIP_PHASES=("${items[@]}")
-                else
-                    AGENT_SWEEP_DENYLIST_EXTRA_LOCAL=("${items[@]}")
-                fi ;;
+                case "$field" in
+                    agent_sweep.skip_phases) AGENT_SWEEP_SKIP_PHASES=("${items[@]}") ;;
+                    agent_sweep.denylist_extra) AGENT_SWEEP_DENYLIST_EXTRA_LOCAL=("${items[@]}") ;;
+                    agent_sweep.hook_inputs)
+                        for value in "${items[@]}"; do
+                            [[ -n "$value" ]] || { log_error "Empty hook input in $config_file"; return 1; }
+                        done
+                        AGENT_SWEEP_HOOK_INPUTS=("${items[@]}") ;;
+                    agent_sweep.hook_env)
+                        for value in "${items[@]}"; do
+                            [[ "$value" =~ ^[a-zA-Z_][a-zA-Z0-9_]*$ ]] || {
+                                log_error "Invalid hook environment variable name in $config_file"; return 1
+                            }
+                        done
+                        AGENT_SWEEP_HOOK_ENV=("${items[@]}") ;;
+                esac ;;
             *) log_error "Unexpected type for ${field:-document} in $config_file"; return 1 ;;
         esac
     done
@@ -8003,9 +8018,198 @@ sweep_hook_identity() {
     fi
 }
 
+# Hook command text cannot reveal inputs loaded by make, package managers,
+# sourced modules, or later pipeline commands. Bind their declared literal
+# file paths without expanding or executing any part of the configuration.
+# Follow leaf symlinks portably, and resolve parent directory symlinks with
+# cd -P. Content-equivalent replacement at the same target remains valid;
+# retargeting to another file does not, even when its bytes are identical.
+sweep_hook_input_identity() {
+    local repo_path="$1" input="$2" resolved parent target digest mode
+    local links=0
+    [[ -n "$input" && "$input" != *$'\n'* ]] || {
+        log_error "Hook inputs must be nonempty, single-line literal file paths"
+        return 1
+    }
+    case "$input" in
+        /*) resolved="$input" ;;
+        *) resolved="$repo_path/$input" ;;
+    esac
+    while :; do
+        parent="${resolved%/*}"
+        [[ -n "$parent" ]] || parent=/
+        # The sentinel retains trailing newlines in a symlink's target path.
+        parent=$(cd -P -- "$parent" 2>/dev/null && printf '%s\n.' "$PWD") || {
+            log_error "Cannot resolve declared hook input: $input"
+            return 1
+        }
+        parent="${parent%$'\n.'}"
+        resolved="${parent%/}/${resolved##*/}"
+        [[ -L "$resolved" ]] || break
+        ((links < 40)) || { log_error "Too many symlinks in hook input: $input"; return 1; }
+        target=$(readlink "$resolved" && printf .) || {
+            log_error "Cannot read hook input symlink: $input"
+            return 1
+        }
+        target="${target%$'\n.'}"
+        case "$target" in
+            /*) resolved="$target" ;;
+            *) resolved="${parent%/}/$target" ;;
+        esac
+        links=$((links+1))
+    done
+    [[ -f "$resolved" && -r "$resolved" ]] || {
+        log_error "Declared hook input must be a readable regular file: $input"
+        return 1
+    }
+    mode=100644
+    [[ ! -x "$resolved" ]] || mode=100755
+    digest=$(git -C "$repo_path" hash-object --no-filters -- "$resolved") || {
+        log_error "Cannot hash declared hook input: $input"
+        return 1
+    }
+    printf '%s\0' "$input" "$resolved" regular readable "$mode" "$digest"
+}
+
+sweep_hook_inputs_identity() {
+    local repo_path="$1" input
+    # Keep receipts without declarations compatible with the previous format.
+    [[ ${#AGENT_SWEEP_HOOK_INPUTS[@]} -gt 0 ]] || return 0
+    printf '%s\0' hook-inputs-v1 "${#AGENT_SWEEP_HOOK_INPUTS[@]}"
+    for input in "${AGENT_SWEEP_HOOK_INPUTS[@]}"; do
+        sweep_hook_input_identity "$repo_path" "$input" || return 1
+    done
+}
+
+# Capture in the same directory as the hooks, without named locals that could
+# shadow selectors such as "path" or "head". The NUL stream stays in a pipe
+# or worker memory; only its digest is persisted. A terminal record lets the
+# reader detect failures from a process substitution before accepting data.
+sweep_hook_env_stream() {
+    (
+        cd -P -- "$1" || exit 1
+        shift
+        while (($#)); do
+            [[ "$1" =~ ^[a-zA-Z_][a-zA-Z0-9_]*$ ]] || {
+                log_error "Invalid hook environment variable name"
+                exit 1
+            }
+            case "$1" in
+                BASHPID|BASH_COMMAND|BASH_SUBSHELL|EPOCHREALTIME|EPOCHSECONDS|LINENO|RANDOM|SECONDS|SRANDOM|_)
+                    log_error "Dynamic shell variable cannot be a hook environment input: $1"
+                    exit 1 ;;
+            esac
+            if [[ "$(declare -p "$1" 2>/dev/null)" =~ ^declare[[:space:]]+-[^[:space:]]*[aAn] ]]; then
+                log_error "Hook environment variable must be a scalar: $1"
+                exit 1
+            fi
+            if [[ -z "${!1+x}" ]]; then
+                printf '%s\0' "$1" unset ""
+            elif [[ "$(declare -p "$1" 2>/dev/null)" =~ ^declare[[:space:]]+-[^[:space:]]*x ]]; then
+                printf '%s\0' "$1" exported "${!1}"
+            else
+                printf '%s\0' "$1" set "${!1}"
+            fi
+            shift
+        done
+        printf '%s\0' hook-env-end-v1
+    )
+}
+
+sweep_hook_env_identity() {
+    (
+        [[ $# -gt 1 ]] || return 0
+        set -o pipefail
+        set -- "$1" "$(
+            {
+                printf '%s\0' hook-env-v1 "$(($#-1))"
+                sweep_hook_env_stream "$@" || exit 1
+            } | git -C "$1" hash-object --stdin && printf .
+        )"
+        [[ "$2" == *$'\n.' ]] || return 1
+        printf '%s\n' "${2%$'\n.'}"
+    )
+}
+
+# The enclosing worker owns these variables. Snapshot once after loading its
+# policy, then restore the exact declared values in each hook subprocess.
+# Nested release/receipt helpers can introduce locals with the same names
+# without changing either the policy identity or the hook's environment.
+sweep_capture_hook_environment() {
+    sweep_bound_hook_env_snapshot=()
+    while IFS= read -r -d '' sweep_bound_hook_env_field; do
+        sweep_bound_hook_env_snapshot+=("$sweep_bound_hook_env_field")
+    done < <(sweep_hook_env_stream "$1" ${AGENT_SWEEP_HOOK_ENV[@]+"${AGENT_SWEEP_HOOK_ENV[@]}"})
+    if [[ ${#sweep_bound_hook_env_snapshot[@]} -ne $((${#AGENT_SWEEP_HOOK_ENV[@]} * 3 + 1)) ||
+          "${sweep_bound_hook_env_snapshot[${#sweep_bound_hook_env_snapshot[@]}-1]:-}" != hook-env-end-v1 ]]; then
+        log_error "Cannot capture declared hook environment"
+        return 1
+    fi
+    sweep_bound_hook_env_identity=""
+    if [[ ${#AGENT_SWEEP_HOOK_ENV[@]} -gt 0 ]]; then
+        sweep_bound_hook_env_identity=$(printf '%s\0' hook-env-v1 "${#AGENT_SWEEP_HOOK_ENV[@]}" \
+            "${sweep_bound_hook_env_snapshot[@]}" | git -C "$1" hash-object --stdin) || return 1
+    fi
+    sweep_bound_hook_env_root="$1"
+}
+
+sweep_hook_env_binding() {
+    if [[ -n "${sweep_bound_hook_env_root:-}" ]]; then
+        [[ "$1" == "$sweep_bound_hook_env_root" ]] || {
+            log_error "Hook environment belongs to a different checkout"
+            return 1
+        }
+        [[ -z "$sweep_bound_hook_env_identity" ]] || printf '%s\n' "$sweep_bound_hook_env_identity"
+    else
+        sweep_hook_env_identity "$1" ${AGENT_SWEEP_HOOK_ENV[@]+"${AGENT_SWEEP_HOOK_ENV[@]}"}
+    fi
+}
+
+sweep_restore_hook_environment() {
+    while (($# > 1)); do
+        [[ $# -ge 4 ]] || return 1
+        case "$2" in
+            unset) unset -v "$1" || return 1 ;;
+            set|exported)
+                # An unchanged readonly scalar need not be assigned.
+                if [[ -z "${!1+x}" || "${!1}" != "$3" ]]; then
+                    printf -v "$1" '%s' "$3" || return 1
+                fi
+                if [[ "$2" == exported ]]; then
+                    export "${1?}" || return 1
+                else
+                    export -n "${1?}" || return 1
+                fi ;;
+            *) return 1 ;;
+        esac
+        set -- "${@:4}"
+    done
+    [[ $# -eq 1 && "$1" == hook-env-end-v1 ]]
+}
+
+sweep_run_hook() {
+    (
+        [[ "$1" == "${sweep_bound_hook_env_root:-}" ]] || {
+            log_error "Hook environment has not been captured for this checkout"
+            exit 1
+        }
+        cd -P -- "$1" || exit 1
+        sweep_restore_hook_environment "${sweep_bound_hook_env_snapshot[@]}" || exit 1
+        shift
+        # The caller forwards its arguments after the hook text. Remove the
+        # text inside eval so the hook sees its original positional arguments.
+        eval -- "shift; $1"
+    )
+}
+
 # NUL framing distinguishes shell snippets, file names and prompts containing
 # whitespace/newlines. Inspect release policy files without executing them.
 sweep_policy_identity() {
+    # Capture before introducing locals that could shadow declared selectors.
+    if [[ $# -lt 2 ]]; then
+        set -- "$1" "$(sweep_hook_env_binding "$1" && printf .)"
+    fi
+    [[ "$2" == . || "$2" == *$'\n.' ]] || return 1
     local path="$1" hooks hook digest phase prompt config denylist
     hooks=$(git -C "$path" rev-parse --git-path hooks) || return 1
     [[ "$hooks" == /* ]] || hooks="$path/$hooks"
@@ -8025,6 +8229,8 @@ sweep_policy_identity() {
         for hook in "${AGENT_SWEEP_PRE_HOOK:-}" "${AGENT_SWEEP_POST_HOOK:-}"; do
             sweep_hook_identity "$path" "$hook" || exit 1
         done
+        sweep_hook_inputs_identity "$path" || exit 1
+        [[ "$2" == . ]] || printf '%s\0' hook-env-v1 "${2%$'\n.'}"
         for hook in "$hooks"/*; do
             [[ -f "$hook" && -x "$hook" && "$hook" != *.sample ]] || continue
             digest=$(git -C "$path" hash-object --no-filters -- "$hook") || exit 1
@@ -8039,12 +8245,16 @@ sweep_policy_identity() {
 }
 
 sweep_workflow_binding() {
+    if [[ $# -lt 4 ]]; then
+        set -- "$1" "$2" "$3" "$(sweep_hook_env_binding "$1" && printf .)"
+    fi
+    [[ "$4" == . || "$4" == *$'\n.' ]] || return 1
     local path="$1" spec="$2" key="$3" root gitdir anchor ref policy destination
     root=$(agent_sweep_repo_root "$path") || return 1
     gitdir=$(agent_sweep_repo_git_dir "$root") || return 1
     ref=$(git -C "$root" symbolic-ref --quiet HEAD) || return 1
     anchor=$(git -C "$root" rev-parse --verify "refs/agent-sweep/pre-run-${RUN_ID}-$key^{commit}") || return 1
-    policy=$(sweep_policy_identity "$root") || return 1
+    policy=$(sweep_policy_identity "$root" "$4") || return 1
     destination=$(sweep_publication_identity "$root") || return 1
     jq -cn --arg run "$RUN_ID" --arg spec "$spec" --arg key "$key" --arg root "$root" --arg gitdir "$gitdir" \
         --arg ref "$ref" --arg anchor "$anchor" --arg policy "$policy" --arg destination "$destination" \
@@ -8073,12 +8283,14 @@ sweep_receipt_check_target() {
 # The worker owns workflow_receipt and workflow_state. Losing either side
 # of the spec-to-receipt mapping stops the workflow before another mutation.
 sweep_receipt_open() {
+    set -- "$1" "$2" "$3" "$4" "$(sweep_hook_env_binding "$3" && printf .)"
+    [[ "$5" == . || "$5" == *$'\n.' ]] || return 1
     local file="$1" spec="$2" path="$3" key="$4" marker binding digest payload saved
     workflow_receipt="$file"
     workflow_state=""
     sweep_receipt_check_target "$spec" "$key" || return 1
     marker=$(sweep_receipt_spec_file "$spec") || return 1
-    binding=$(sweep_workflow_binding "$path" "$spec" "$key") || return 1
+    binding=$(sweep_workflow_binding "$path" "$spec" "$key" "$5") || return 1
     if [[ -e "$marker" || -e "$file" || -L "$file" ]]; then
         if [[ -f "$marker" && -f "$file" && ! -L "$file" ]] &&
            saved=$(jq -ces --argjson b "$binding" 'select(length == 1) | .[0] | select(.schema == 1 and .binding == $b)' "$file") &&
@@ -8133,17 +8345,28 @@ sweep_resume_checkout_ok() {
         }
 }
 
-sweep_receipt_require_clean() {
-    local path="$1" expected="$2" saved_binding current key spec ref
+sweep_receipt_require_binding() {
+    if [[ $# -lt 2 ]]; then
+        set -- "$1" "$(sweep_hook_env_binding "$1" && printf .)"
+    fi
+    [[ "$2" == . || "$2" == *$'\n.' ]] || return 1
+    local path="$1" saved_binding current key spec
     saved_binding=$(run_with_input "$workflow_state" jq -ce '.binding') || return 1
     key=$(agent_sweep_repo_key "$path") || return 1
     spec=$(run_with_input "$saved_binding" jq -er .spec) || return 1
-    current=$(sweep_workflow_binding "$path" "$spec" "$key") || return 1
+    current=$(sweep_workflow_binding "$path" "$spec" "$key" "$2") || return 1
     run_with_input "$saved_binding" jq -e --argjson c "$current" '. == $c' >/dev/null || {
         log_error "Workflow checkout, policy or publication destinations changed for $spec"
         return 1
     }
-    ref=$(run_with_input "$saved_binding" jq -er .ref) || return 1
+}
+
+sweep_receipt_require_clean() {
+    set -- "$1" "$2" "$(sweep_hook_env_binding "$1" && printf .)"
+    [[ "$3" == . || "$3" == *$'\n.' ]] || return 1
+    sweep_receipt_require_binding "$1" "$3" || return 1
+    local path="$1" expected="$2" ref
+    ref=$(run_with_input "$workflow_state" jq -er .binding.ref) || return 1
     sweep_resume_checkout_ok "$path" "$ref" "$expected"
 }
 
@@ -31290,6 +31513,11 @@ run_single_agent_workflow() {
         return 2
     fi
 
+    local sweep_bound_hook_env_root="" sweep_bound_hook_env_identity="" sweep_bound_hook_env_field
+    local -a sweep_bound_hook_env_snapshot=()
+    sweep_capture_hook_environment "$rp" || return 1
+    sweep_hook_inputs_identity "$rp" >/dev/null || return 1
+
     progress_update_phase "preflight"
     if ! repo_preflight_check "$rp"; then
         local reason="${PREFLIGHT_SKIP_REASON:-unknown}"
@@ -31374,7 +31602,7 @@ run_single_agent_workflow() {
     if [[ "$entry_phase" == pending && -n "$AGENT_SWEEP_PRE_HOOK" ]]; then
         local pre_output pre_exit
         sweep_receipt_update '.phase="pre_hook_applying"' || return 1
-        if pre_output=$( (cd "$rp" && eval "$AGENT_SWEEP_PRE_HOOK") 2>&1); then
+        if pre_output=$(sweep_run_hook "$rp" "$AGENT_SWEEP_PRE_HOOK" "$@" 2>&1); then
             pre_exit=0
         else
             pre_exit=$?
@@ -31733,7 +31961,7 @@ RU_SWEEP_RESUME_CONTEXT_JSON_END
             sweep_receipt_require_clean "$rp" "$expected_head" || return 1
         fi
         sweep_receipt_update '.phase="post_hook_applying"' || return 1
-        if post_output=$( (cd "$rp" && eval "$AGENT_SWEEP_POST_HOOK") 2>&1); then
+        if post_output=$(sweep_run_hook "$rp" "$AGENT_SWEEP_POST_HOOK" "$@" 2>&1); then
             post_exit=0
         else
             post_exit=$?

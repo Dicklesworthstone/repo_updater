@@ -371,6 +371,16 @@ test_agent_sweep_with_release_publishes_versioned_tag() {
     local repo_dir remote_dir
     repo_dir=$(create_dirty_repo "testrepo")
     remote_dir="$E2E_TEMP_DIR/remotes/testrepo.git"
+    printf '.ru-agent.json\n' >> "$repo_dir/.git/info/exclude"
+    printf 'printf "pre\\n" >> .git/hook-calls\n. "$RU_SWEEP_HOOK_SELECTOR"\n' > "$repo_dir/.git/recovery-wrapper.sh"
+    printf 'printf "helper\\n" >> .git/hook-calls\n' > "$repo_dir/.git/recovery-helper.sh"
+    printf '%s\n' '{"agent_sweep":{
+        "pre_hook":"true && . .git/recovery-wrapper.sh",
+        "post_hook":". \"$RU_SWEEP_HOOK_SELECTOR\"; printf \"post\\n\" >> .git/hook-calls",
+        "hook_inputs":[".git/recovery-wrapper.sh",".git/recovery-helper.sh"],
+        "hook_env":["RU_SWEEP_HOOK_SELECTOR"]
+    }}' > "$repo_dir/.ru-agent.json"
+    export RU_SWEEP_HOOK_SELECTOR=.git/recovery-helper.sh
     printf '1.0.0\n' > "$repo_dir/VERSION"
     printf '# Changelog\n\n## v1.0.0\n\n- First\n' > "$repo_dir/CHANGELOG.md"
     printf 'test:\n\ttest "$$(cat VERSION)" = 1.1.0\n' > "$repo_dir/Makefile"
@@ -403,6 +413,32 @@ test_agent_sweep_with_release_publishes_versioned_tag() {
     assert_equals commit_done "$(jq -r .phase "$(find "$state_dir/runs" -name workflow.json -type f)")" "The confirmed commit receipt survives"
     export NTM_MOCK_SCENARIO=ok_with_release
 
+    local receipt saved_receipt hooks_before receiver_before dependency_change
+    receipt=$(find "$state_dir/runs" -name workflow.json -type f)
+    saved_receipt=$(cat "$receipt")
+    hooks_before=$(cat "$repo_dir/.git/hook-calls")
+    receiver_before=$(git -C "$remote_dir" rev-parse HEAD)
+    cp "$repo_dir/.git/recovery-helper.sh" "$E2E_TEMP_DIR/original-helper.sh"
+    export NTM_MOCK_ARGS_LOG="$E2E_TEMP_DIR/hook-refusal-ntm.log"
+    for dependency_change in file environment; do
+        if [[ "$dependency_change" == file ]]; then
+            printf 'printf "changed helper\\n" >> .git/hook-calls\n' > "$repo_dir/.git/recovery-helper.sh"
+        else
+            export RU_SWEEP_HOOK_SELECTOR=.git/different-helper.sh
+        fi
+        exit_code=0
+        "$E2E_RU_SCRIPT" agent-sweep --resume >/dev/null 2>"$E2E_TEMP_DIR/hook-$dependency_change.stderr" || exit_code=$?
+        assert_equals 1 "$exit_code" "$dependency_change dependency changes block release recovery"
+        assert_equals "$committed" "$(git -C "$repo_dir" rev-parse HEAD)" "$dependency_change refusal preserves the confirmed commit"
+        assert_equals "$receiver_before" "$(git -C "$remote_dir" rev-parse HEAD)" "$dependency_change refusal preserves the receiver"
+        assert_equals "$saved_receipt" "$(cat "$receipt")" "$dependency_change refusal preserves the workflow receipt"
+        assert_equals "$hooks_before" "$(cat "$repo_dir/.git/hook-calls")" "$dependency_change refusal does not replay a hook"
+        assert_true "! grep -Eq 'robot-(spawn|send)=' \"$NTM_MOCK_ARGS_LOG\" 2>/dev/null" "$dependency_change refusal happens before agent work"
+        assert_equals "" "$(git -C "$repo_dir" status --porcelain)" "$dependency_change refusal leaves the index and working files clean"
+        cp "$E2E_TEMP_DIR/original-helper.sh" "$repo_dir/.git/recovery-helper.sh"
+        export RU_SWEEP_HOOK_SELECTOR=.git/recovery-helper.sh
+    done
+
     printf 'keep this staged\n' > "$repo_dir/unrelated"
     git -C "$repo_dir" add unrelated
     exit_code=0
@@ -421,7 +457,7 @@ test_agent_sweep_with_release_publishes_versioned_tag() {
     exit_code=0
     out=$("$E2E_RU_SCRIPT" agent-sweep --resume --json 2>"$E2E_TEMP_DIR/release.stderr") || exit_code=$?
     assert_equals "0" "$exit_code" "agent-sweep --resume completes the release"
-    local resume_context receipt
+    local resume_context
     resume_context=$(awk '/^RU_SWEEP_RESUME_CONTEXT_JSON_BEGIN$/ {copy=1; next}
         /^RU_SWEEP_RESUME_CONTEXT_JSON_END$/ {copy=0} copy' "$NTM_MOCK_LAST_PROMPT")
     receipt=$(find "$state_dir/runs" -name workflow.json -type f)
@@ -455,6 +491,9 @@ test_agent_sweep_with_release_publishes_versioned_tag() {
     assert_equals "$(git -C "$repo_dir" rev-parse 'v1.1.0^{commit}' 2>/dev/null)" "$(git -C "$remote_dir" rev-parse --verify --quiet HEAD)" "The receiver's branch is the release commit"
     assert_true "[[ ! -s \"$E2E_TEMP_DIR/gh_calls.log\" ]]" "tag-only never calls gh"
     assert_equals "1" "$(printf '%s\n' "$out" | jq -r '.data.summary.succeeded // empty' 2>/dev/null)" "The summary reports the released repo"
+    assert_equals 1 "$(grep -c '^pre$' "$repo_dir/.git/hook-calls")" "restoring dependencies does not repeat the confirmed pre-hook"
+    assert_equals 1 "$(grep -c '^post$' "$repo_dir/.git/hook-calls")" "the post-hook runs once after the resumed release"
+    assert_equals 2 "$(grep -c '^helper$' "$repo_dir/.git/hook-calls")" "both hooks receive the bound selector and helper"
 
     # Restore the interrupted checkpoint and suppress the terminal success,
     # simulating interruption between workflow completion and journal append.
@@ -469,7 +508,7 @@ test_agent_sweep_with_release_publishes_versioned_tag() {
     assert_equals 1 "$(printf '%s' "$out" | jq -r '.data.summary.succeeded')" "repair reports the completed target"
     assert_true "! grep -Eq 'spawn|send' \"$NTM_MOCK_ARGS_LOG\" 2>/dev/null" "repair never starts or prompts an agent"
     assert_equals "$updates" "$(cat "$E2E_TEMP_DIR/received")" "journal repair leaves receiver updates unchanged"
-    unset NTM_MOCK_ARGS_LOG
+    unset NTM_MOCK_ARGS_LOG RU_SWEEP_HOOK_SELECTOR
 
     e2e_cleanup
     log_test_pass "$test_name"

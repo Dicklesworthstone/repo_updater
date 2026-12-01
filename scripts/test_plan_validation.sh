@@ -1504,6 +1504,77 @@ test_config_parser_only_installations() {
     fi
 }
 
+test_hook_dependency_policy_parser_contract() {
+    local env_root mode config bin parser real policy rc format
+    local -a modes=(jq-json python3-json) invalid_policies=(
+        '{"agent_sweep":{"hook_inputs":"hook.sh"}}'
+        '{"agent_sweep":{"hook_inputs":null}}'
+        '{"agent_sweep":{"hook_inputs":["hook.sh",true]}}'
+        '{"agent_sweep":{"hook_inputs":[""]}}'
+        '{"agent_sweep":{"hook_inputs":["first\nsecond"]}}'
+        '{"agent_sweep":{"hook_inputs":["nul\u0000path"]}}'
+        '{"agent_sweep":{"hook_env":"RU_CONTEXT"}}'
+        '{"agent_sweep":{"hook_env":null}}'
+        '{"agent_sweep":{"hook_env":[12]}}'
+        '{"agent_sweep":{"hook_env":[""]}}'
+        '{"agent_sweep":{"hook_env":["9INVALID"]}}'
+        '{"agent_sweep":{"hook_env":["INVALID-NAME"]}}'
+        '{"agent_sweep":{"hook_env":["NAME=value"]}}'
+        '{"agent_sweep":{"hook_env":["NAME[0]"]}}'
+        '{"agent_sweep":{"hook_env":["$(touch should-not-exist)"]}}'
+        '{"agent_sweep":{"hook_env":["FIRST\nSECOND"]}}'
+    )
+    env_root=$(create_test_env)
+    mkdir "$env_root/unconfigured"
+    if python3 -c 'import yaml' 2>/dev/null; then modes+=(python3-yaml); fi
+    if command -v yq >/dev/null 2>&1; then modes+=(yq-yaml); fi
+    for mode in "${modes[@]}"; do
+        parser="${mode%-*}"
+        format="${mode##*-}"
+        real=$(type -P "$parser") || continue
+        config="$env_root/$mode-repo"
+        bin="$env_root/$mode-bin"
+        mkdir "$config" "$bin"
+        ln -s "$real" "$bin/$parser"
+        # Python and jq paths deliberately contain no alternate parser. A yq
+        # installation can itself depend on jq, so retain its normal PATH.
+        [[ "$parser" != yq ]] || bin="$PATH"
+        if [[ "$format" == json ]]; then
+            printf '%s\n' '{"agent_sweep":{"hook_inputs":[".git/check $literal;now.sh","/external input"],"hook_env":["_RU_CHOICE","lowercase_selector","RU_CONTEXT_2"]}}' > "$config/.ru-agent.$format"
+        else
+            printf '%s\n' 'agent_sweep:' '  hook_inputs: [".git/check $literal;now.sh", "/external input"]' \
+                '  hook_env: ["_RU_CHOICE", "lowercase_selector", "RU_CONTEXT_2"]' > "$config/.ru-agent.$format"
+        fi
+        rc=0
+        (
+            PATH="$bin"
+            load_repo_agent_config "$config" &&
+                [[ "${AGENT_SWEEP_HOOK_INPUTS[0]-}" == '.git/check $literal;now.sh' &&
+                   "${AGENT_SWEEP_HOOK_INPUTS[1]-}" == '/external input' &&
+                   "${AGENT_SWEEP_HOOK_ENV[0]-}" == _RU_CHOICE &&
+                   "${AGENT_SWEEP_HOOK_ENV[1]-}" == lowercase_selector &&
+                   "${AGENT_SWEEP_HOOK_ENV[2]-}" == RU_CONTEXT_2 ]] &&
+                load_repo_agent_config "$env_root/unconfigured" &&
+                [[ ${#AGENT_SWEEP_HOOK_INPUTS[@]} == 0 && ${#AGENT_SWEEP_HOOK_ENV[@]} == 0 ]]
+        ) || rc=$?
+        assert_equals 0 "$rc" "$mode preserves literal dependency paths and selector names, then resets both arrays"
+
+        # JSON is also a YAML document: this uses the actual YAML loader for
+        # its type checks, including the Python-only fallback.
+        for policy in "${invalid_policies[@]}"; do
+            printf '%s\n' "$policy" > "$config/.ru-agent.$format"
+            rc=0
+            (PATH="$bin"; load_repo_agent_config "$config") || rc=$?
+            assert_not_equals 0 "$rc" "$mode rejects an invalid hook dependency declaration: $policy"
+        done
+        printf '%s\n' '{"agent_sweep":{"hook_inputs":[],"hook_env":[]}}' > "$config/.ru-agent.$format"
+        rc=0
+        (PATH="$bin"; load_repo_agent_config "$config" &&
+            [[ ${#AGENT_SWEEP_HOOK_INPUTS[@]} == 0 && ${#AGENT_SWEEP_HOOK_ENV[@]} == 0 ]]) || rc=$?
+        assert_equals 0 "$rc" "$mode accepts explicitly empty dependency lists"
+    done
+}
+
 test_commit_sweep_cli_preserves_denied_peer_staging() {
     local env_root repo_path denied_blob denied_bytes before rc=0
     env_root=$(create_test_env)
@@ -1982,6 +2053,7 @@ run_test test_index_source_rejects_invalid_source_types
 run_test test_commit_sweep_cli_dry_run_overrides_execution
 run_test test_commit_sweep_cli_requires_readable_repo_policy
 run_test test_config_parser_only_installations
+run_test test_hook_dependency_policy_parser_contract
 run_test test_commit_sweep_cli_preserves_denied_peer_staging
 run_test test_commit_sweep_cli_respect_staging_selects_original_bytes
 run_test test_commit_sweep_cli_preserves_all_unusual_names
