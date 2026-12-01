@@ -385,6 +385,126 @@ test_preflight_dirty_submodules() {
     log_test_pass "Preflight rejects dirty submodules"
 }
 
+# Build real immediate and nested modules, including a path with whitespace.
+# Each module uses Git's normal .git pointer file rather than a .git directory.
+create_nested_submodule_test_repo() {
+    local parent module_source
+    parent=$(create_local_only_repo parent) || return 1
+    module_source=$(create_local_only_repo module-source) || return 1
+    git -c protocol.file.allow=always -C "$parent" submodule add "$module_source" sub >/dev/null 2>&1 || return 1
+    git -C "$parent/sub" config user.name Test || return 1
+    git -C "$parent/sub" config user.email test@test.com || return 1
+    git -c protocol.file.allow=always -C "$parent/sub" submodule add "$module_source" "nested module" >/dev/null 2>&1 || return 1
+    git -C "$parent/sub" commit -qm "Add nested module" || return 1
+    git -C "$parent" add .gitmodules sub || return 1
+    git -C "$parent" commit -qm "Record nested modules" || return 1
+    git -C "$parent" config submodule.sub.ignore all || return 1
+    git -C "$parent/sub" config "submodule.nested module.ignore" all || return 1
+    printf '%s\n' "$parent"
+}
+
+test_preflight_hidden_submodule_work_blocks_resume() {
+    log_test_start "Hidden submodule changes block preflight and sweep continuation"
+    source_preflight_functions
+    source_ru_function "sweep_resume_checkout_ok"
+    local AGENT_SWEEP_PUSH_STRATEGY=none
+    local parent module relative mode git_dir index_before head ref module_head result
+    parent=$(create_nested_submodule_test_repo) || return 1
+    head=$(git -C "$parent" rev-parse HEAD) || return 1
+    ref=$(git -C "$parent" symbolic-ref HEAD) || return 1
+    assert_success "Clean nested checkout can continue" sweep_resume_checkout_ok "$parent" "$ref" "$head"
+
+    for relative in sub "sub/nested module"; do
+        module="$parent/$relative"
+        git_dir=$(git -C "$module" rev-parse --absolute-git-dir) || return 1
+        module_head=$(git -C "$module" rev-parse HEAD) || return 1
+        for mode in assume-unchanged skip-worktree fsmonitor; do
+            if [[ "$mode" == fsmonitor ]]; then
+                # A stale monitor claims that no path changed. Native Git
+                # trusts its valid index bits unless the inspector opts out.
+                printf '%s\n' '#!/bin/sh' 'printf "fixture-token\0"' > "$git_dir/preflight-monitor"
+                chmod +x "$git_dir/preflight-monitor"
+                git -C "$module" config core.fsmonitor "'$git_dir/preflight-monitor'" || return 1
+                git -C "$module" config core.fsmonitorHookVersion 2 || return 1
+                git -C "$module" update-index --fsmonitor || return 1
+                git -C "$module" update-index --fsmonitor-valid file.txt || return 1
+            else
+                git -C "$module" update-index "--$mode" file.txt || return 1
+            fi
+            printf 'hidden %s work\n' "$mode" > "$module/file.txt"
+            assert_success "$relative $mode hides the dirty bytes from ordinary Git diff" \
+                env GIT_OPTIONAL_LOCKS=0 git -C "$module" diff --quiet
+            index_before=$(git -C "$module" hash-object "$git_dir/index") || return 1
+            result=0
+            repo_preflight_check "$parent" || result=$?
+            assert_equals 1 "$result" "$relative $mode cannot pass preflight"
+            assert_equals dirty_submodules "$PREFLIGHT_SKIP_REASON" "$relative $mode explains the submodule refusal"
+            assert_fails "$relative $mode cannot authorize resumed work" sweep_resume_checkout_ok "$parent" "$ref" "$head"
+            assert_equals "$index_before" "$(git -C "$module" hash-object "$git_dir/index")" "$relative $mode preserves exact index bytes"
+            assert_equals "hidden $mode work" "$(cat "$module/file.txt")" "$relative $mode preserves the hidden content"
+            assert_equals "$module_head" "$(git -C "$module" rev-parse HEAD)" "$relative $mode preserves module HEAD"
+            assert_equals "$head" "$(git -C "$parent" rev-parse HEAD)" "$relative $mode preserves parent HEAD"
+
+            # Restore only the fixture's bytes/flags; the inspector must not
+            # clear a user's flags or repair its index in order to proceed.
+            printf 'content\n' > "$module/file.txt"
+            if [[ "$mode" == fsmonitor ]]; then
+                git -C "$module" config --unset core.fsmonitor || return 1
+                git -C "$module" update-index --no-fsmonitor || return 1
+            else
+                git -C "$module" update-index "--no-$mode" file.txt || return 1
+            fi
+            assert_success "$relative $mode clean control can continue" sweep_resume_checkout_ok "$parent" "$ref" "$head"
+        done
+    done
+    log_test_pass "Hidden submodule changes block preflight and sweep continuation"
+}
+
+test_preflight_submodule_operation_blocks_resume() {
+    log_test_start "Active submodule operations block a clean-looking sweep continuation"
+    source_preflight_functions
+    source_ru_function "sweep_resume_checkout_ok"
+    local AGENT_SWEEP_PUSH_STRATEGY=none
+    local parent module relative git_dir index_before head ref module_head merge_head result
+    parent=$(create_nested_submodule_test_repo) || return 1
+    head=$(git -C "$parent" rev-parse HEAD) || return 1
+    ref=$(git -C "$parent" symbolic-ref HEAD) || return 1
+    for relative in sub "sub/nested module"; do
+        module="$parent/$relative"
+        git_dir=$(git -C "$module" rev-parse --absolute-git-dir) || return 1
+        module_head=$(git -C "$module" rev-parse HEAD) || return 1
+        git -C "$module" config user.name Test || return 1
+        git -C "$module" config user.email test@test.com || return 1
+        git -C "$module" checkout -qb pending-merge || return 1
+        git -C "$module" commit --allow-empty -qm "Empty feature commit" || return 1
+        git -C "$module" checkout -q main || return 1
+        git -C "$module" merge --no-ff --no-commit pending-merge >/dev/null 2>&1 || return 1
+        merge_head=$(cat "$git_dir/MERGE_HEAD") || return 1
+        index_before=$(git -C "$module" hash-object "$git_dir/index") || return 1
+        assert_success "$relative pending merge has no tracked diff" git -C "$module" diff --quiet
+        assert_success "$relative pending merge has no staged diff" git -C "$module" diff --cached --quiet
+        result=0
+        repo_preflight_check "$parent" || result=$?
+        assert_equals 1 "$result" "$relative pending merge cannot pass preflight"
+        assert_equals dirty_submodules "$PREFLIGHT_SKIP_REASON" "$relative operation explains the submodule refusal"
+        assert_fails "$relative pending merge cannot authorize resumed work" sweep_resume_checkout_ok "$parent" "$ref" "$head"
+        assert_equals "$merge_head" "$(cat "$git_dir/MERGE_HEAD")" "$relative merge evidence is preserved"
+        assert_equals "$index_before" "$(git -C "$module" hash-object "$git_dir/index")" "$relative operation preserves exact index bytes"
+        assert_equals "$module_head" "$(git -C "$module" rev-parse HEAD)" "$relative operation preserves module HEAD"
+        assert_equals "$head" "$(git -C "$parent" rev-parse HEAD)" "$relative operation preserves parent HEAD"
+        git -C "$module" merge --quit || return 1
+        assert_success "$relative clean control resumes after explicitly ending the operation" sweep_resume_checkout_ok "$parent" "$ref" "$head"
+
+        # Index locks live beside the resolved gitdir, not under module/.git/.
+        printf 'peer owns this index\n' > "$git_dir/index.lock"
+        assert_fails "$relative locked index blocks continuation" sweep_resume_checkout_ok "$parent" "$ref" "$head"
+        assert_equals 'peer owns this index' "$(cat "$git_dir/index.lock")" "$relative lock contents are preserved"
+        mv "$git_dir/index.lock" "$git_dir/preserved-preflight-index.lock" || return 1
+        assert_success "$relative continuation recovers after the peer releases its lock" sweep_resume_checkout_ok "$parent" "$ref" "$head"
+    done
+    log_test_pass "Active submodule operations block a clean-looking sweep continuation"
+}
+
 #==============================================================================
 # Test: Check 6 - Rebase In Progress
 #==============================================================================
@@ -946,6 +1066,8 @@ main() {
 
     # Check 5: Dirty submodules
     run_test test_preflight_dirty_submodules
+    run_test test_preflight_hidden_submodule_work_blocks_resume
+    run_test test_preflight_submodule_operation_blocks_resume
 
     # Checks 6-8: In-progress operations
     run_test test_preflight_rebase_in_progress

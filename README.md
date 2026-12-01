@@ -2557,7 +2557,10 @@ and original work remain available for inspection and retry.
 Continuation requires the original checkout, branch, policy, and publication
 destination. Before resuming release work, ru checks that HEAD matches the
 recorded work or release commit and that the index, worktree, and submodules
-are clean. Hook identity includes directly invoked executable files and literal
+are clean. This includes nested submodules: inspection bypasses filesystem-monitor
+hints and refuses hidden index entries or unfinished Git operations, preserving
+their files, index flags, and recovery state for you to inspect.
+Hook identity includes directly invoked executable files and literal
 script operands of `sh` or `bash`, including non-executable or ignored scripts.
 Supported interpreter options include short flag bundles, `-o`/`-O` options,
 `--noprofile`, `--norc`, and `--`. Content checks do not cover quoted or compound

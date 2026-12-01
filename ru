@@ -29309,12 +29309,20 @@ repo_preflight_check() {
 
     # Check 5: Submodule commits, indexes and worktrees must all be clean.
     # A matching gitlink alone says nothing about uncommitted module content.
+    # Disable fsmonitor throughout the recursive inspection, and refuse index
+    # flags that hide tracked bytes rather than clearing the user's flags.
     # Git supplies sha1 from each immediate superproject; do not interpolate
     # repository paths into the child shell. Inspection failures also block.
     # shellcheck disable=SC2016  # Expanded by the submodule shell, not ru.
-    if ! GIT_OPTIONAL_LOCKS=0 git -C "$repo_path" submodule foreach --quiet --recursive '
+    if ! GIT_OPTIONAL_LOCKS=0 git -c core.fsmonitor=false -C "$repo_path" submodule foreach --quiet --recursive '
         submodule_head=$(git rev-parse --verify HEAD) || exit 1
         test "$submodule_head" = "$sha1" || exit 1
+        submodule_git_dir=$(git rev-parse --absolute-git-dir) || exit 1
+        for operation in rebase-apply rebase-merge MERGE_HEAD CHERRY_PICK_HEAD REVERT_HEAD sequencer BISECT_START index.lock; do
+            test ! -e "$submodule_git_dir/$operation" && test ! -L "$submodule_git_dir/$operation" || exit 1
+        done
+        index_entries=$(git ls-files -v) || exit 1
+        printf "%s\n" "$index_entries" | LC_ALL=C awk "/^[a-zS] / { exit 1 }" || exit 1
         git diff --no-ext-diff --quiet --ignore-submodules=none -- || exit 1
         git diff --no-ext-diff --cached --quiet --ignore-submodules=none -- || exit 1
         untracked=$(git ls-files --others --exclude-standard) || exit 1
@@ -29389,7 +29397,7 @@ preflight_skip_reason_message() {
         git_email_not_configured)   echo "Git user.email is not configured" ;;
         git_name_not_configured)    echo "Git user.name is not configured" ;;
         shallow_clone)              echo "Repository is a shallow clone" ;;
-        dirty_submodules)           echo "Submodules have changes or could not be inspected" ;;
+        dirty_submodules)           echo "Submodules have changes, hidden index entries, active operations, or inspection failures" ;;
         rebase_in_progress)         echo "A rebase is in progress" ;;
         merge_in_progress)          echo "A merge is in progress" ;;
         cherry_pick_in_progress)    echo "A cherry-pick is in progress" ;;
@@ -29415,7 +29423,7 @@ preflight_skip_reason_action() {
         git_email_not_configured)   echo "Run: git config user.email \"you@example.com\"" ;;
         git_name_not_configured)    echo "Run: git config user.name \"Your Name\"" ;;
         shallow_clone)              echo "Run: git fetch --unshallow" ;;
-        dirty_submodules)           echo "Commit or discard submodule changes" ;;
+        dirty_submodules)           echo "Inspect submodule changes, index flags, and unfinished Git operations" ;;
         rebase_in_progress)         echo "Complete or abort the rebase: git rebase --continue OR git rebase --abort" ;;
         merge_in_progress)          echo "Complete or abort the merge: git merge --continue OR git merge --abort" ;;
         cherry_pick_in_progress)    echo "Complete or abort: git cherry-pick --continue OR git cherry-pick --abort" ;;
