@@ -390,6 +390,10 @@ create_ai_cli_fixture() {
         fi
         printf 'node_modules/\n' > "$repo_path/.gitignore"
     fi
+    if [[ "$command" == pnpm-update ]]; then
+        PATH="$E2E_ORIGINAL_PATH" bash -c 'source "$1"; evidence_pnpm_fixture "$2" "$3"' \
+            _ "$SCRIPT_DIR/test_unit_dep_evidence.sh" "$repo_path" "${2:-root}" || return 1
+    fi
     git -C "$repo_path" add --all || return 1
     git -C "$repo_path" commit -qm 'CLI fixture baseline' || return 1
     git clone -q --bare "$repo_path" "$env_root/receiver.git" || return 1
@@ -573,6 +577,153 @@ assert_ai_cli_common_results() {
 }
 
 test_ai_sync_cli_common_results() { assert_ai_cli_common_results ai-sync; }
+
+# Native pnpm handles lock, install and test operations. Only discovery and
+# provider transport are controlled so this exercises ordinary CLI dispatch.
+create_pnpm_cli_fixture() {
+    local layout="${1:-root}" env_root
+    env_root=$(create_ai_cli_fixture pnpm-update "$layout") || return 1
+    cp "$SCRIPT_DIR/test_bin/ntm" "$env_root/controlled-bin/ntm.endpoint" || return 1
+    cat > "$env_root/controlled-bin/ntm" <<'PNPM_NTM'
+#!/usr/bin/env bash
+set -uo pipefail
+if [[ "${1:-}" == spawn ]]; then
+    printf '%s\n' "$NTM_PROJECTS_BASE/$2" > "$NTM_MOCK_STATE_FILE.repo"
+fi
+if [[ -f "$NTM_MOCK_STATE_FILE.repo" ]]; then
+    NTM_MOCK_REPO=$(cat "$NTM_MOCK_STATE_FILE.repo") || exit 2
+    export NTM_MOCK_REPO
+fi
+if [[ "${1:-}" == --robot-wait=* && " $* " == *' --transition '* ]]; then
+    project="$PNPM_TEST_PROJECT"
+    [[ "$PNPM_TEST_MODE" != wrong-project ]] || project=packages/b
+    jq '.dependencies["example-package"] |= sub("1.0.0";"1.1.0")' \
+        "$NTM_MOCK_REPO/$project/package.json" > "$NTM_MOCK_STATE_FILE.manifest" || exit 2
+    cp "$NTM_MOCK_STATE_FILE.manifest" "$NTM_MOCK_REPO/$project/package.json" || exit 2
+    (cd "$NTM_MOCK_REPO" && "$PNPM_TEST_REAL" install --offline --ignore-scripts --lockfile-only --no-frozen-lockfile) \
+        > "$NTM_MOCK_STATE_FILE.provider-install" 2>&1 || exit 2
+fi
+exec "$(dirname "$0")/ntm.endpoint" "$@"
+PNPM_NTM
+    cat > "$env_root/controlled-bin/pnpm" <<'PNPM_NATIVE'
+#!/usr/bin/env bash
+set -uo pipefail
+if [[ " $* " == *' outdated '* ]]; then
+    target="$PNPM_TEST_ROOT/$PNPM_TEST_PROJECT"
+    [[ "$PNPM_TEST_PROJECT" != . ]] || target="$PNPM_TEST_ROOT"
+    if [[ "$PWD" == "$target" ]]; then
+        printf '%s\n' '{"example-package":{"current":"1.0.0","wanted":"1.1.0","latest":"1.1.0","dependencyType":"dependencies"}}'
+        exit 1
+    fi
+    printf '{}\n'
+    exit 0
+fi
+"$PNPM_TEST_REAL" "$@" || exit "$?"
+if [[ "$PNPM_TEST_MODE" == bad-installed && " $* " == *' install '* && " $* " != *' --lockfile-only '* ]]; then
+    # Replace the inode rather than modifying pnpm's shared store.
+    jq '.version="1.0.0"' "$PNPM_TEST_PROJECT/node_modules/example-package/package.json" > "$NTM_MOCK_STATE_FILE.stale"
+    mv "$NTM_MOCK_STATE_FILE.stale" "$PNPM_TEST_PROJECT/node_modules/example-package/package.json"
+fi
+PNPM_NATIVE
+    chmod +x "$env_root/controlled-bin/ntm" "$env_root/controlled-bin/pnpm" || return 1
+    printf '%s\n' "$env_root"
+}
+
+run_pnpm_cli_fixture() {
+    local env_root="$1" layout="$2" mode="$3" real_pnpm project=.
+    real_pnpm=$(PATH="$E2E_ORIGINAL_PATH" command -v pnpm) || return 1
+    [[ "$layout" != workspace ]] || project=packages/a
+    env PATH="$env_root/controlled-bin:$E2E_ORIGINAL_PATH" CI=true RU_CHECK_UPDATES=false \
+        XDG_CONFIG_HOME="$env_root/config" XDG_STATE_HOME="$env_root/state" XDG_CACHE_HOME="$env_root/cache" \
+        RU_CONFIG_DIR="$env_root/config/ru" RU_STATE_DIR="$env_root/state/ru" RU_CACHE_DIR="$env_root/cache/ru" \
+        RU_PROJECTS_DIR="$env_root/projects" RU_LAYOUT=flat AGENT_SWEEP_SECRET_SCAN=block \
+        NTM_MOCK_SCENARIO=session_work NTM_MOCK_REPO="$env_root/projects/repo" \
+        NTM_MOCK_STATE_FILE="$env_root/ntm.state" NTM_MOCK_LAST_PROMPT="$env_root/ntm.prompt" \
+        NTM_MOCK_ARGS_LOG="$env_root/ntm.args" NTM_MOCK_WORK_FILE=. NTM_MOCK_PACKAGE_NAME= \
+        PNPM_TEST_REAL="$real_pnpm" PNPM_TEST_ROOT="$env_root/projects/repo" PNPM_TEST_PROJECT="$project" PNPM_TEST_MODE="$mode" \
+        GIT_TRACE="$env_root/git.trace" \
+        bash "$E2E_RU_SCRIPT" dep-update --agent=codex --manager=pnpm --timeout=90 --json --non-interactive \
+        "--repo=$env_root/projects/repo" --no-push > "$env_root/cli.stdout" 2> "$env_root/cli.stderr"
+}
+
+test_dep_update_cli_native_pnpm() {
+    if ! PATH="$E2E_ORIGINAL_PATH" command -v pnpm >/dev/null 2>&1 ||
+       ! PATH="$E2E_ORIGINAL_PATH" command -v npm >/dev/null 2>&1; then
+        skip_test 'pnpm and npm are required for native pnpm CLI transactions'
+        return 0
+    fi
+    local layout mode env_root repo before after rc expected_test project
+    for mode in good bad-installed wrong-project; do
+        for layout in root workspace; do
+            [[ "$mode" != wrong-project || "$layout" == workspace ]] || continue
+            env_root=$(create_pnpm_cli_fixture "$layout") || return 1
+            repo="$env_root/projects/repo"
+            printf 'Retained pnpm CLI fixture (%s, %s): %s\n' "$layout" "$mode" "$env_root" >&2
+            before=$(git -C "$repo" rev-parse HEAD) || return 1
+            rc=0
+            run_pnpm_cli_fixture "$env_root" "$layout" "$mode" || rc=$?
+            cat "$env_root/cli.stderr" >&2
+            after=$(git -C "$repo" rev-parse HEAD) || return 1
+            assert_success "pnpm $layout $mode emits one JSON envelope" jq -se 'length == 1' "$env_root/cli.stdout"
+            assert_equals "$before" "$(git -C "$env_root/receiver.git" rev-parse refs/heads/main)" "pnpm $layout $mode preserves the receiver under no-push"
+            assert_not_contains "$(cat "$env_root/git.trace")" ' push ' "pnpm $layout $mode never invokes host push"
+            if [[ "$mode" == good ]]; then
+                assert_equals 0 "$rc" "Normal pnpm $layout CLI completes the verified transaction"
+                assert_success "pnpm $layout receipt binds locked and installed versions" jq -e '
+                    .data.results[0] | .status=="success" and .deps_updated==1 and
+                    (.dependencies[0] | .status=="updated" and .actual_version=="1.1.0" and .installed.actual_version=="1.1.0")
+                ' "$env_root/cli.stdout"
+                assert_equals "$after" "$(cat "$env_root/ntm.state.tested")" "pnpm $layout tests execute on the exact promoted candidate"
+                project=.; expected_test='pnpm test'
+                if [[ "$layout" == workspace ]]; then project=packages/a; expected_test='(cd -- packages/a && pnpm test)'; fi
+                assert_equals "$expected_test" "$(jq -r '.data.results[0].dependencies[0].tests.command' "$env_root/cli.stdout")" "pnpm $layout selects its own updated importer test command"
+                assert_contains "$(git -C "$repo" show "HEAD:$project/package.json")" 'example-package-1.1.0.tgz' "pnpm $layout commits the actual requested manifest"
+                assert_success "pnpm $layout receipt records the approved workspace project" jq -e --arg project "$project" \
+                    '.data.results[0].dependencies[0].project==$project' "$env_root/cli.stdout"
+                if [[ "$layout" == workspace ]]; then
+                    assert_equals 'file:../../tarballs/example-package-1.0.0.tgz' "$(jq -r '.dependencies["example-package"]' "$repo/packages/b/package.json")" "A second importer keeps its independent dependency version"
+                fi
+            else
+                assert_not_equals 0 "$rc" "pnpm $layout $mode is an explicit CLI failure"
+                assert_equals "$before" "$after" "pnpm $layout $mode cannot promote its candidate"
+                assert_success "pnpm $layout $mode never counts unverified work" jq -e '.data.results[0].deps_updated==0' "$env_root/cli.stdout"
+                assert_file_not_exists "$env_root/ntm.state.tested" "pnpm $layout $mode is rejected before host tests"
+                if [[ "$mode" == bad-installed ]]; then
+                    assert_success "pnpm $layout proves the physical installed-package refusal" jq -e '
+                        .data.results[0].dependencies[0] |
+                        .error_code=="installed_version_unverified" and .installed.error_code=="installed_version_mismatch"
+                    ' "$env_root/cli.stdout"
+                else
+                    assert_success "pnpm refuses the unrequested importer change specifically" jq -e '
+                        .data.results[0].dependencies[0].error_code=="unexpected_dependency_change"
+                    ' "$env_root/cli.stdout"
+                fi
+            fi
+        done
+    done
+}
+
+test_dep_update_cli_pnpm_refuses_ignored_inputs() {
+    if ! PATH="$E2E_ORIGINAL_PATH" command -v pnpm >/dev/null 2>&1 ||
+       ! PATH="$E2E_ORIGINAL_PATH" command -v npm >/dev/null 2>&1; then
+        skip_test 'pnpm and npm are required for native original-checkout evidence'
+        return 0
+    fi
+    local env_root repo before rc=0
+    env_root=$(create_pnpm_cli_fixture root) || return 1
+    repo="$env_root/projects/repo"
+    before=$(git -C "$repo" rev-parse HEAD) || return 1
+    printf '.npmrc\n' >> "$repo/.git/info/exclude"
+    printf 'node-linker=isolated\n' > "$repo/.npmrc"
+    run_pnpm_cli_fixture "$env_root" root good || rc=$?
+    assert_not_equals 0 "$rc" 'Ignored original pnpm configuration cannot disappear silently in the isolated clone'
+    assert_success 'Ignored pnpm input receives an explicit unsupported-update receipt' jq -e '
+        .data.results[0] | .deps_updated==0 and .dependencies[0].error_code=="unsupported_update"
+    ' "$env_root/cli.stdout"
+    assert_equals "$before" "$(git -C "$repo" rev-parse HEAD)" 'The unsupported original pnpm checkout is preserved'
+    assert_file_not_exists "$env_root/ntm.state.repo" 'Ignored original configuration is rejected before agent startup'
+}
+
 test_dep_update_cli_common_results() {
     local scenario env_root repo_path before after result transaction dependency session rc evidence session_evidence
     for scenario in session_work ok timeout; do
@@ -986,6 +1137,8 @@ run_test test_session_interrupt_recovery
 run_test test_ai_sync_cli_common_results
 run_test test_ai_sync_cli_requested_content_is_not_replaceable
 run_test test_dep_update_cli_common_results
+run_test test_dep_update_cli_native_pnpm
+run_test test_dep_update_cli_pnpm_refuses_ignored_inputs
 run_test test_ai_cli_host_publication_success_and_refusal
 run_test test_ai_cli_dry_run_is_read_only
 run_test test_dep_update_cli_relative_repo_preserves_physical_identity

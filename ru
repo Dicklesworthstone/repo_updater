@@ -963,26 +963,27 @@ detect_test_command() {
     if [[ -z "$repo_path" || ! -d "$repo_path" ]]; then
         return 1
     fi
-    case "$requested_manager" in ''|npm|cargo|go|composer) ;; *) return 1 ;; esac
+    case "$requested_manager" in ''|npm|pnpm|cargo|go|composer) ;; *) return 1 ;; esac
 
     # 1. Check package.json scripts.test (npm/node projects)
-    if [[ ( -z "$requested_manager" || "$requested_manager" == npm ) && -f "$repo_path/package.json" ]]; then
-        local test_script
+    if [[ ( -z "$requested_manager" || "$requested_manager" == npm || "$requested_manager" == pnpm ) && -f "$repo_path/package.json" ]]; then
+        local test_script test_runner=npm test_exec=npx
+        [[ "$requested_manager" != pnpm ]] || { test_runner=pnpm; test_exec='pnpm exec'; }
         test_script=$(jq -r '.scripts.test // empty' "$repo_path/package.json" 2>/dev/null)
         if [[ -n "$test_script" && "$test_script" != "null" ]]; then
-            echo "npm test"
+            echo "$test_runner test"
             return 0
         fi
 
         # Check for jest config
         if [[ -f "$repo_path/jest.config.js" || -f "$repo_path/jest.config.ts" || -f "$repo_path/jest.config.json" ]]; then
-            echo "npx jest"
+            echo "$test_exec jest"
             return 0
         fi
 
         # Check for vitest
         if [[ -f "$repo_path/vitest.config.js" || -f "$repo_path/vitest.config.ts" ]]; then
-            echo "npx vitest run"
+            echo "$test_exec vitest run"
             return 0
         fi
     fi
@@ -1096,7 +1097,7 @@ detect_dep_update_test_command() {
         if type == "object" and .status == "ok" and .failed_managers == 0
             and (.results | type == "array")
             and all(.results[]; .status == "ok" and
-                (.manager == "npm" or .manager == "cargo" or .manager == "go" or .manager == "composer")
+                (.manager == "npm" or .manager == "pnpm" or .manager == "cargo" or .manager == "go" or .manager == "composer")
                 and (.outdated | type == "array"))
         then [.results[] | select(.outdated | length > 0) | .manager] |
             reduce .[] as $manager ([]; if index($manager) == null then . + [$manager] else . end) |
@@ -1106,6 +1107,22 @@ detect_dep_update_test_command() {
         return 1
     fi
     while IFS= read -r manager; do
+        if [[ "$manager" == pnpm ]]; then
+            local projects project quoted_project
+            projects=$(run_with_input "$outdated_json" jq -er '[.results[] | select(.manager == "pnpm") | .outdated[] | .project // "."] | unique[]') || return 1
+            while IFS= read -r project; do
+                local manifest="$project/package.json"
+                [[ "$project" != . ]] || manifest=package.json
+                _dep_update_evidence_file "$repo_path" "$manifest" || return 1
+                test_cmd=$(detect_test_command "$repo_path/$project" pnpm) || return 1
+                if [[ "$project" != . ]]; then
+                    printf -v quoted_project '%q' "$project"
+                    test_cmd="(cd -- $quoted_project && $test_cmd)"
+                fi
+                combined+="${combined:+ && }$test_cmd"
+            done < <(printf '%s\n' "$projects")
+            continue
+        fi
         test_cmd=$(detect_test_command "$repo_path" "$manager") || return "$?"
         [[ "$test_cmd" =~ [^[:space:]] ]] || return 1
         combined+="${combined:+ && }$test_cmd"
@@ -1154,7 +1171,146 @@ _dep_update_npm_lock_path() {
     fi
 }
 
-# Usage: dep_update_snapshot <repo> <single dependency JSON>
+_dep_update_pnpm_command() {
+    local repo="$1"
+    shift
+    local -a options=(--ignore-workspace)
+    [[ ! -f "$repo/pnpm-workspace.yaml" ]] || options=(--recursive --include-workspace-root)
+    (cd "$repo" && pnpm "${options[@]}" "$@")
+}
+
+# Account for all native workspace importers and every local input which a
+# Git clone must reproduce. Configuration output can contain credentials, so
+# only the supported layout predicate reaches stdout from that command.
+_dep_update_pnpm_inputs() {
+    local repo="$1" selection inventory members member physical relative file hash
+    local hashes='{}' manifests='{}' manifest
+    local -a config_options=()
+    [[ -f "$repo/pnpm-workspace.yaml" ]] || config_options=(--ignore-workspace)
+    selection=$(_resolve_node_manager "$repo" pnpm) || return 1
+    [[ "${selection%%$'\t'*}" == pnpm ]] || return 1
+    _dep_update_evidence_file "$repo" pnpm-lock.yaml || return 1
+    if ! (cd "$repo" && pnpm "${config_options[@]}" config list --json) | jq -e --arg repo "$repo" '
+        (.lockfileDir // .["lockfile-dir"]) as $lockdir |
+        (.modulesDir // .["modules-dir"]) as $modules |
+        (.nodeLinker // .["node-linker"]) as $linker |
+        type == "object" and (.lockfile != false) and
+        (.sharedWorkspaceLockfile != false and .["shared-workspace-lockfile"] != false) and
+        (.gitBranchLockfile != true and .["git-branch-lockfile"] != true) and
+        (.useGitBranchLockfile != true and .["use-git-branch-lockfile"] != true) and
+        (.ignoreManifestCheck != true and .["ignore-manifest-check"] != true) and
+        ($lockdir == null or $lockdir == "." or $lockdir == $repo) and
+        ($modules == null or $modules == "node_modules") and
+        ($linker == null or $linker == "isolated" or $linker == "hoisted") and
+        (.pnpmfile == null) and (.globalPnpmfile == null and .["global-pnpmfile"] == null)
+    ' >/dev/null; then return 1; fi
+    inventory=$(_dep_update_pnpm_command "$repo" list --depth=-1 --json) || return 1
+    members=$(run_with_input "$inventory" jq -ers '
+        if length == 1 and (.[0] | type == "array" and length > 0 and
+            all(.[]; .path | type == "string" and startswith("/") and (test("[[:cntrl:]]") | not)))
+        then .[0] | map(.path) | unique[] else error("Invalid pnpm workspace inventory") end') || return 1
+    while IFS= read -r member; do
+        physical=$(cd "$member" && pwd -P) || return 1
+        [[ "$physical" == "$member" && ( "$physical" == "$repo" || "$physical" == "$repo/"* ) ]] || return 1
+        relative=${physical#"$repo"/}
+        [[ "$physical" != "$repo" ]] || relative=.
+        if [[ "$relative" == . && ! -e "$repo/package.json" ]]; then continue; fi
+        file="${relative}/package.json"
+        [[ "$relative" != . ]] || file=package.json
+        _dep_update_evidence_file "$repo" "$file" || return 1
+        selection=$(_resolve_node_manager "$physical" pnpm) || return 1
+        [[ "${selection%%$'\t'*}" == pnpm ]] || return 1
+        manifest=$(jq -cse 'if length == 1 and (.[0] | type == "object") then .[0] else error("Invalid pnpm manifest") end' "$repo/$file") || return 1
+        manifests=$(printf '%s\n' "$manifests" "$manifest" | jq -cn --arg project "$relative" 'input as $prior | $prior + {($project):input}') || return 1
+        hash=$(git -C "$repo" hash-object -- "$file") || return 1
+        hashes=$(run_with_input "$hashes" jq -c --arg file "$file" --arg hash "$hash" '. + {($file):$hash}') || return 1
+        # A nested importer must not redirect the shared root lock.
+        if [[ "$relative" != . && ( -e "$physical/pnpm-lock.yaml" || -L "$physical/pnpm-lock.yaml" ||
+              -e "$physical/pnpm-workspace.yaml" || -L "$physical/pnpm-workspace.yaml" ) ]]; then return 1; fi
+        for file in .npmrc .pnpmfile.cjs .pnpmfile.mjs; do
+            [[ "$relative" == . ]] || file="$relative/$file"
+            [[ -e "$repo/$file" || -L "$repo/$file" ]] || continue
+            _dep_update_evidence_file "$repo" "$file" || return 1
+            hash=$(git -C "$repo" hash-object -- "$file") || return 1
+            hashes=$(run_with_input "$hashes" jq -c --arg file "$file" --arg hash "$hash" '. + {($file):$hash}') || return 1
+        done
+    done < <(printf '%s\n' "$members")
+    for file in pnpm-lock.yaml pnpm-workspace.yaml .npmrc .pnpmfile.cjs .pnpmfile.mjs; do
+        [[ -e "$repo/$file" || -L "$repo/$file" ]] || continue
+        _dep_update_evidence_file "$repo" "$file" || return 1
+        hash=$(git -C "$repo" hash-object -- "$file") || return 1
+        hashes=$(run_with_input "$hashes" jq -c --arg file "$file" --arg hash "$hash" '. + {($file):$hash}') || return 1
+    done
+    printf '%s\n' "$manifests" "$hashes" | jq -cne 'input as $manifests | input as $hashes |
+        if ($manifests | length) > 0 then {manifests:$manifests,file_hashes:$hashes}
+        else error("No tracked pnpm project manifests") end'
+}
+
+dep_update_pnpm_snapshot() {
+    local repo="$1" request="$2" inputs native name file hash state
+    name=$(run_with_input "$request" jq -r '.name') || return 3
+    if ! inputs=$(_dep_update_pnpm_inputs "$repo"); then
+        _dep_update_evidence_error pnpm "$name" unsupported_update "pnpm updates require tracked project inputs and a shared root pnpm-lock.yaml"
+        return 3
+    fi
+    if ! _dep_update_pnpm_command "$repo" install --lockfile-only --frozen-lockfile --offline --ignore-scripts \
+            --prod=false --dev=false --optional=true >/dev/null ||
+       ! native=$(_dep_update_pnpm_command "$repo" list --lockfile-only --depth=Infinity --json); then
+        _dep_update_evidence_error pnpm "$name" manager_validation_failed "pnpm must validate the frozen lock and support list --lockfile-only (pnpm 10.23 or later)"
+        return 3
+    fi
+    while IFS= read -r file; do
+        _dep_update_evidence_file "$repo" "$file" || return 3
+        hash=$(git -C "$repo" hash-object -- "$file") || return 3
+        if ! run_with_input "$inputs" jq -e --arg file "$file" --arg hash "$hash" '.file_hashes[$file] == $hash' >/dev/null; then
+            _dep_update_evidence_error pnpm "$name" validation_mutated_files "Native pnpm inspection changed a manifest, configuration or lockfile"
+            return 3
+        fi
+    done < <(run_with_input "$inputs" jq -r '.file_hashes | keys[]')
+    if ! state=$(printf '%s\n' "$inputs" "$native" | jq -cne --arg root "$repo" --argjson request "$request" '
+        input as $inputs | input as $native |
+        def scopes: ["dependencies","devDependencies","optionalDependencies"];
+        ($request.project // ".") as $project |
+        $request.name as $name |
+        def project($path): if $path == $root then "." elif $path | startswith($root + "/") then $path[($root|length)+1:] else error("External pnpm project") end;
+        ($native | map(select(project(.path) != "." or $inputs.manifests["."] != null))) as $native |
+        if ($native | type) != "array" or
+            ($native | map(project(.path)) | sort) != ($inputs.manifests | keys | sort)
+        then error("pnpm changed its workspace inventory") else . end |
+        ($native | map({key:project(.path),value:.}) | from_entries) as $projects |
+        [$inputs.manifests | to_entries[] as $m | scopes[] as $scope |
+            ($m.value[$scope] // {}) | to_entries[] |
+            {project:$m.key,scope:$scope,name:.key,requirement:.value,
+             resolved:$projects[$m.key][$scope][.key]}] as $edges |
+        [$edges[] | select(.project == $project and .name == $name and
+            ($request.dependencyType == null or .scope == $request.dependencyType))] as $target |
+        if ($target | length) != 1 or
+            ($name | test("^(?:@[A-Za-z0-9._-]+/)?[A-Za-z0-9_-][A-Za-z0-9._-]*$") | not) or
+            ($target[0].requirement | type) != "string" or
+            ($target[0].requirement | test("^(npm:|workspace:|link:)")) or
+            $target[0].resolved.from != $name or
+            ($target[0].resolved.version | type) != "string" or
+            ($target[0].resolved.version | test("^[0-9]+\\.[0-9]+\\.[0-9]+([+-][0-9A-Za-z.+-]+)?$") | not) or
+            any($edges[]; (.requirement | type) != "string" or (.resolved.version | type) != "string")
+        then error("Request must identify one resolved direct pnpm dependency") else . end |
+        $target[0] as $target |
+        (if $project == "." then "package.json" else $project + "/package.json" end) as $manifest |
+        {status:"success",manager:"pnpm",name:$name,project:$project,actual_version:$target.resolved.version,
+         dependency_key:([$project,$target.scope,$name] | tojson),
+         target_requirements:{($target.scope):$target.requirement},
+         stable_manifest:($inputs.manifests | del(.[$project][$target.scope][$name])),
+         direct_versions:(reduce $edges[] as $e ({}; .[([$e.project,$e.scope,$e.name]|tojson)] =
+             ($e.resolved | {from,version,resolved}))),
+         lock_metadata:($inputs.file_hashes | with_entries(select(.key | endswith("package.json") or . == "pnpm-lock.yaml" | not))),
+         target_source:{name:$name},resolution:($native | map(.project=project(.path)) | walk(if type == "object" then del(.path) else . end)),
+         manifest_path:$manifest,lockfile_path:"pnpm-lock.yaml",files:[$manifest,"pnpm-lock.yaml"],file_hashes:$inputs.file_hashes}
+    '); then
+        _dep_update_evidence_error pnpm "$name" unsupported_update "Cannot bind this dependency to one pnpm workspace importer and declaration"
+        return 3
+    fi
+    printf '%s\n' "$state"
+}
+
 # Native readers inherit the session deadline. They must not rewrite files.
 dep_update_snapshot() {
     local repo="$1" request="$2" manager name manifest_path lock_path state native manifest lock rc=0
@@ -1170,6 +1326,7 @@ dep_update_snapshot() {
     name=$(printf '%s\n' "$request" | jq -r '.name') || return 3
     repo=$(cd "$repo" && pwd -P) || { _dep_update_evidence_error "$manager" "$name" invalid_repo "Dependency repository is unavailable"; return 3; }
     case "$manager" in
+        pnpm) dep_update_pnpm_snapshot "$repo" "$request"; return $? ;;
         npm)
             if ! lock_path=$(_dep_update_npm_lock_path "$repo"); then
                 _dep_update_evidence_error npm "$name" unsupported_update "Cannot verify a root npm project with conflicting or invalid package manager evidence"
@@ -1435,6 +1592,38 @@ dep_update_verify_installed() {
         return 3
     fi
     case "$manager" in
+        pnpm)
+            local project installed_path installed_inputs package_root
+            project=$(run_with_input "$snapshot" jq -er '.project') || return 3
+            package_root="$repo/$project"
+            while [[ "$package_root" != "$repo" && ! -d "$package_root/node_modules/$name" ]]; do
+                package_root="${package_root%/*}"
+            done
+            installed_path=$(cd "$package_root/node_modules/$name" && pwd -P) || installed_path=""
+            if [[ "$installed_path" != "$repo/"* ]] ||
+               ! _dep_update_evidence_file "$repo" "${installed_path#"$repo"/}/package.json" false ||
+               ! jq -se --arg name "$name" --arg expected "$expected" \
+                    'length == 1 and (.[0] | .name == $name and .version == $expected)' "$installed_path/package.json" >/dev/null; then
+                _dep_update_evidence_error "$manager" "$name" installed_version_mismatch "The pnpm package must resolve inside this repository and contain its locked name and version"
+                return 3
+            fi
+            installed_inputs=$(_dep_update_pnpm_inputs "$repo") || return 3
+            if ! printf '%s\n' "$snapshot" "$installed_inputs" | jq -ne \
+                'input as $snapshot | input as $current | $snapshot.file_hashes == $current.file_hashes' >/dev/null; then
+                _dep_update_evidence_error "$manager" "$name" installed_validation_failed "pnpm installation changed the verified dependency inputs"
+                return 3
+            fi
+            native=$(_dep_update_pnpm_command "$repo" list --depth=0 --json) || rc=$?
+            if [[ "$rc" -ne 0 ]] || ! run_with_input "$native" jq -e --arg path "$repo/$project" --arg root "$repo" \
+                --arg project "$project" --arg name "$name" --arg expected "$expected" '
+                (if $project == "." then $root else $path end) as $path |
+                [.[] | select(.path == $path) | (.dependencies[$name] // .devDependencies[$name] // .optionalDependencies[$name])] |
+                length == 1 and (.[0] | .from == $name and .version == $expected)
+            ' >/dev/null; then
+                _dep_update_evidence_error "$manager" "$name" installed_validation_failed "pnpm rejected the installed target version in its workspace importer"
+                return 3
+            fi
+            ;;
         npm)
             if ! _dep_update_evidence_file "$repo" "node_modules/$name/package.json" false ||
                ! jq -se --arg name "$name" --arg expected "$expected" 'length == 1 and (.[0] | .name == $name and .version == $expected)' \
@@ -3747,11 +3936,16 @@ dep_update_go_workspace_safe() {
 
 dep_update_repo_matches() {
     local path="$1" head="$2" ref="$3" expected_npm_lock="${4:-}" root untracked state state_path
+    local inspection_deadline="${5:-}" inspection_dir="${6:-}"
     git_routing_environment_safe || return 1
     root=$(git -C "$path" rev-parse --show-toplevel) || return 1
     root=$(cd "$root" && pwd -P) || return 1
     [[ "$root" == "$path" ]] || return 1
-    if [[ -n "$expected_npm_lock" ]]; then
+    if [[ "$expected_npm_lock" == pnpm-lock.yaml ]]; then
+        [[ "$inspection_deadline" =~ ^[0-9]+$ && -d "$inspection_dir" ]] || return 1
+        run_inherited_ai_deadline "$inspection_deadline" "$inspection_dir/pnpm-layout.json" "$inspection_dir/pnpm-layout.stderr" \
+            _dep_update_pnpm_inputs "$path" || return "$?"
+    elif [[ -n "$expected_npm_lock" ]]; then
         [[ "$(_dep_update_npm_lock_path "$path")" == "$expected_npm_lock" ]] &&
             _dep_update_evidence_file "$path" "$expected_npm_lock" || return 1
     fi
@@ -3774,6 +3968,7 @@ dep_update_install_command() {
     managers=$(run_with_input "$1" jq -er '(.validation_managers // [.manager]) | unique | .[]') || return 1
     while IFS= read -r manager; do
         case "$manager" in
+            pnpm) command='pnpm install --frozen-lockfile --ignore-scripts --prod=false --dev=false --optional=true' ;;
             npm) command='npm ci --ignore-scripts --no-audit --no-fund --include=dev --include=optional --include=peer --global=false --workspaces=false' ;;
             cargo) command='cargo fetch --locked' ;;
             go) command='go mod download' ;;
@@ -3807,13 +4002,14 @@ dep_update_clone_attempt() {
 # Fast-forward merge preserves unrelated work; never reset or clean the source.
 dep_update_promote_candidate() {
     local repo="$1" before="$2" ref="$3" candidate_repo="$4" candidate="$5" npm_lock="${6:-}"
-    dep_update_repo_matches "$repo" "$before" "$ref" "$npm_lock" || return 1
+    local inspection_deadline="${7:-}" inspection_dir="${8:-}"
+    dep_update_repo_matches "$repo" "$before" "$ref" "$npm_lock" "$inspection_deadline" "$inspection_dir" || return "$?"
     [[ "$(git -C "$candidate_repo" rev-parse "$candidate^@")" == "$before" ]] || return 1
     git -c protocol.file.allow=always -C "$repo" fetch --quiet --no-tags --no-write-fetch-head \
         "$candidate_repo" "$candidate" || return 1
-    dep_update_repo_matches "$repo" "$before" "$ref" "$npm_lock" || return 1
+    dep_update_repo_matches "$repo" "$before" "$ref" "$npm_lock" "$inspection_deadline" "$inspection_dir" || return 1
     git -c merge.autoStash=false -C "$repo" merge --ff-only --no-edit "$candidate" || return 1
-    dep_update_repo_matches "$repo" "$candidate" "$ref" "$npm_lock"
+    dep_update_repo_matches "$repo" "$candidate" "$ref" "$npm_lock" "$inspection_deadline" "$inspection_dir"
 }
 
 # One isolated attempt and authoritative receipt per request. All expensive
@@ -3881,6 +4077,18 @@ run_dep_update_transactions() {
             error_code=unsupported_update
         fi
     fi
+    if [[ -z "$error" ]] && run_with_input "$requests" jq -e 'any(.[]; .manager == "pnpm")' >/dev/null; then
+        operation_exit=0
+        run_inherited_ai_deadline "$deadline" "$evidence/pnpm-inputs.json" "$evidence/pnpm-inputs.stderr" \
+            _dep_update_pnpm_inputs "$repo" || operation_exit=$?
+        if [[ "$operation_exit" -ne 0 ]]; then
+            error='The original pnpm checkout must have tracked manifests, configuration and a shared root lock reproducible in the isolated clone'
+            error_code=unsupported_update
+            if [[ "$operation_exit" -eq 124 ]]; then status=timeout; error_code=deadline_expired; fi
+        else
+            npm_lock=pnpm-lock.yaml
+        fi
+    fi
     if [[ -z "$error" ]] && run_with_input "$requests" jq -e 'any(.[]; .manager == "go")' >/dev/null; then
         operation_exit=0
         run_inherited_ai_deadline "$deadline" "$evidence/go-workspace.stdout" "$evidence/go-workspace.stderr" \
@@ -3913,7 +4121,7 @@ run_dep_update_transactions() {
                 records=$(run_with_input "$records" jq -c --argjson record "$record" '. + [$record]') || return 2
                 continue
             fi
-            if ! dep_update_repo_matches "$repo" "$head" "$ref" "$npm_lock" ||
+            if ! dep_update_repo_matches "$repo" "$head" "$ref" "$npm_lock" "$deadline" "$evidence" ||
                { [[ "$no_push" == false ]] && [[ "$(get_commit_publication_target "$repo")" != "$target" ]]; }; then
                 status=failed; result_exit=1; error='Original repository or publication destination changed during dependency updates'
                 record=$(run_with_input "$request" jq -c --arg error "$error" '. + {status:"unverified",error_code:"repository_changed",error:$error,actual_version:null}') || return 2
@@ -3961,7 +4169,7 @@ run_dep_update_transactions() {
                     operation_exit=1
                 else
                     run_inherited_ai_deadline "$deadline" "$attempt/promotion.stdout" "$attempt/promotion.stderr" \
-                        dep_update_promote_candidate "$repo" "$head" "$ref" "$candidate_repo" "$candidate" "$npm_lock" || operation_exit=$?
+                        dep_update_promote_candidate "$repo" "$head" "$ref" "$candidate_repo" "$candidate" "$npm_lock" "$deadline" "$evidence" || operation_exit=$?
                 fi
                 if [[ "$operation_exit" -eq 0 ]]; then
                     head="$candidate"
@@ -3995,7 +4203,7 @@ run_dep_update_transactions() {
     fi
     if [[ "$updated_count" -gt 0 && "$no_push" == false && "$status" != timeout ]]; then
         operation_exit=0
-        if ! dep_update_repo_matches "$repo" "$head" "$ref" "$npm_lock"; then
+        if ! dep_update_repo_matches "$repo" "$head" "$ref" "$npm_lock" "$deadline" "$evidence"; then
             operation_exit=1
         else
             run_inherited_ai_deadline "$deadline" "$evidence/publication.stdout" "$evidence/publication.stderr" \
@@ -4019,7 +4227,7 @@ run_dep_update_transactions() {
         observed_head=$(git -C "$repo" rev-parse --verify HEAD) || observed_head=""
         observed_ref=$(git -C "$repo" symbolic-ref --quiet HEAD) || observed_ref=""
     fi
-    if dep_update_repo_matches "$repo" "$head" "$ref" "$npm_lock"; then final_state_verified=true;
+    if dep_update_repo_matches "$repo" "$head" "$ref" "$npm_lock" "$deadline" "$evidence"; then final_state_verified=true;
     elif [[ "$result_exit" -eq 0 ]]; then
         status=failed; result_exit=1; error='Original repository changed after its last verified update'
     fi
@@ -4330,11 +4538,11 @@ cmd_dep_update() {
             continue
         fi
 
-        if printf '%s\n' "$outdated_json" | jq -e 'any(.results[]; (.manager == "pip" or .manager == "pnpm") and (.outdated | length > 0))' >/dev/null; then
+        if printf '%s\n' "$outdated_json" | jq -e 'any(.results[]; .manager == "pip" and (.outdated | length > 0))' >/dev/null; then
             log_error "This scan includes preview-only dependencies; use --dry-run to inspect them"
             ((failed++))
             results+=("$(jq -cn --arg repo "$repo_path" '{repo:$repo,status:"failed",error_code:"unsupported_update",
-                error:"Automatic updates for Python pins and pnpm require verified lockfile support"}')")
+                error:"Automatic updates for Python pins require verified dependency support"}')")
             continue
         fi
 

@@ -2925,8 +2925,13 @@ the members and scans each package separately, including a root package.
 JSON records retain the relative `project` path, dependency type, and locked
 `wanted` version. If the package is uninstalled, its `current` value is
 `MISSING` and the default major-version filter uses the locked version.
-A failed member scan fails the repository. Automatic pnpm updates return
-`unsupported_update` until a lockfile verification adapter is available.
+A failed member scan fails the repository. Automatic updates support root
+projects and workspaces with a tracked shared `pnpm-lock.yaml`. They require
+pnpm 10.23 or later with native [lockfile-only listing](https://pnpm.io/cli/list).
+RU validates the frozen lock, binds the target to its exact importer and
+declaration, and verifies the physical installed package before and after tests.
+Automatic test selection runs each updated importer's test command from that
+project's directory; `--test-cmd` can provide a combined workspace suite.
 
 For a standalone Python `requirements.txt`, RU reads each `name==version` pin and
 queries the indexes configured for `python3 -m pip`. It compares PEP 440
@@ -2951,6 +2956,7 @@ Discovery support and automatic update verification are separate contracts:
 | Manager | Automatically verifiable update scope |
 |---------|---------------------------------------|
 | npm | One root project with tracked `package.json` and a tracked v2/v3 npm lockfile. A root `npm-shrinkwrap.json` takes precedence over `package-lock.json`. The selected lockfile must be tracked in the original checkout and still active at promotion. Updates leave any inactive lockfile untouched. Native lock validation and the installed package must agree on the requested name and version. Workspaces, competing managers, aliases and linked direct dependencies are unsupported. |
+| pnpm | A root project or workspace with tracked manifests, configuration and one shared root lockfile. Only the target importer's manifest and the root lock may change. All other direct importer resolutions must remain unchanged. Standard isolated and hoisted installation layouts are supported; separate or branch lockfiles, custom module/lock directories, aliases and linked target dependencies are refused. |
 | Cargo | A direct member/kind/platform dependency resolved by `cargo metadata --locked --offline`. Only lockfile updates within existing manifest requirements are accepted; tracked Cargo manifests stay unchanged. The required resolution must already be available to the offline reader. |
 | Go | A root module with tracked `go.mod` and `go.sum`, an unambiguous native read-only module graph, and target archive/module checksums. Workspaces and replacement-based resolutions require manual handling. |
 | Composer | One direct locked package with native manifest/lock validation and the standard `vendor` layout. Installed package metadata must agree with the requested package and locked version. |
@@ -2963,8 +2969,9 @@ count of requested updates. Changes to source files, test commands, file types
 or unsupported manifest layouts are refused. A Cargo update that must advance
 another direct member/kind/platform edge is also refused.
 
-RU runs `npm ci` with lifecycle scripts disabled, `composer install` with scripts
-and plugins disabled, `cargo fetch --locked`, or `go mod download` before tests.
+RU runs `npm ci` or `pnpm install --frozen-lockfile` with lifecycle scripts
+disabled, `composer install` with scripts and plugins disabled,
+`cargo fetch --locked`, or `go mod download` before tests.
 Projects requiring those disabled installation hooks need a separately reviewed
 workflow. Tests run in a fresh clone, so ignored local files and pre-existing
 installed packages are not copied from the original project. Project build

@@ -140,6 +140,81 @@ test_dep_evidence_npm_shrinkwrap() {
     done
 }
 
+
+evidence_pnpm_fixture() {
+    local repo="$1" layout="${2:-root}" package version project=.
+    package=$(mktemp -d /tmp/ru-pnpm-package.XXXXXX) || return 1
+    mkdir -p "$repo/tarballs" || return 1
+    for version in 1.0.0 1.1.0; do
+        printf '{"name":"example-package","version":"%s","main":"index.js"}\n' "$version" > "$package/package.json"
+        printf 'module.exports = require("./package.json").version;\n' > "$package/index.js"
+        (cd "$package" && npm pack --ignore-scripts --pack-destination "$repo/tarballs") >/dev/null || return 1
+    done
+    printf 'node_modules/\n' > "$repo/.gitignore"
+    if [[ "$layout" == workspace ]]; then
+        project=packages/a
+        mkdir -p "$repo/packages/a" "$repo/packages/b" || return 1
+        printf '%s\n' 'packages:' '  - packages/*' > "$repo/pnpm-workspace.yaml"
+        printf '%s\n' '{"name":"workspace-root","private":true}' > "$repo/package.json"
+        printf '%s\n' '{"name":"member-b","private":true,"dependencies":{"example-package":"file:../../tarballs/example-package-1.0.0.tgz"}}' > "$repo/packages/b/package.json"
+    fi
+    local tarball=file:tarballs/example-package-1.0.0.tgz
+    [[ "$project" == . ]] || tarball=file:../../tarballs/example-package-1.0.0.tgz
+    jq -cn --arg spec "$tarball" '{name:"target-project",version:"1.0.0",private:true,
+        scripts:{test:"node test.js"},dependencies:{"example-package":$spec}}' > "$repo/$project/package.json" || return 1
+    cat > "$repo/$project/test.js" <<'TEST'
+const assert = require('node:assert/strict');
+assert.equal(require('example-package'), '1.1.0');
+if (process.env.NTM_MOCK_STATE_FILE) {
+  const head = require('node:child_process').execFileSync('git', ['rev-parse', 'HEAD'], {encoding:'utf8'});
+  require('node:fs').writeFileSync(process.env.NTM_MOCK_STATE_FILE + '.tested', head);
+}
+TEST
+    (cd "$repo" && pnpm install --offline --ignore-scripts --no-frozen-lockfile --prod=false) >/dev/null || return 1
+}
+
+test_dep_evidence_pnpm() {
+    if ! command -v pnpm >/dev/null 2>&1 || ! command -v npm >/dev/null 2>&1; then
+        skip_test 'pnpm and npm are required for native packed-package evidence'
+        return 0
+    fi
+    local root repo layout project request before after result rc
+    for layout in root workspace; do
+        root=$(mktemp -d /tmp/ru-pnpm-evidence.XXXXXX) || return 1
+        repo="$root/project"; mkdir "$repo" || return 1
+        evidence_pnpm_fixture "$repo" "$layout" || return 1
+        evidence_git_init "$repo" || return 1
+        project=.
+        [[ "$layout" != workspace ]] || project=packages/a
+        request=$(jq -cn --arg project "$project" '{manager:"pnpm",name:"example-package",current:"1.0.0",latest:"1.1.0",project:$project,dependencyType:"dependencies"}') || return 1
+        before=$(dep_update_snapshot "$repo" "$request") || return 1
+        evidence_json_assert "$before" '.actual_version=="1.0.0" and .lockfile_path=="pnpm-lock.yaml"' "Native pnpm records the locked $layout dependency"
+        jq '.dependencies["example-package"] |= sub("1.0.0";"1.1.0")' "$repo/$project/package.json" > "$root/new-manifest" || return 1
+        cp "$root/new-manifest" "$repo/$project/package.json" || return 1
+        (cd "$repo" && pnpm install --offline --lockfile-only --ignore-scripts --no-frozen-lockfile) >/dev/null || return 1
+        after=$(dep_update_snapshot "$repo" "$request") || return 1
+        result=$(dep_update_verify "$before" "$after" "$request") || return 1
+        evidence_json_assert "$result" '.status=="success" and .actual_version=="1.1.0" and .lockfile_changed' "The $layout update reaches the requested native lock version"
+        (cd "$repo" && pnpm install --offline --frozen-lockfile --ignore-scripts --prod=false) >/dev/null || return 1
+        result=$(dep_update_verify_installed "$repo" "$request" "$after") || return 1
+        evidence_json_assert "$result" '.installed and .actual_version=="1.1.0"' "Native pnpm physically installs the $layout package offline"
+        jq '.version="1.0.0"' "$repo/$project/node_modules/example-package/package.json" > "$root/stale-package" || return 1
+        mv "$root/stale-package" "$repo/$project/node_modules/example-package/package.json" || return 1
+        rc=0; result=$(dep_update_verify_installed "$repo" "$request" "$after") || rc=$?
+        assert_equals 3 "$rc" "A forged installed $layout package is refused"
+        evidence_json_assert "$result" '.error_code=="installed_version_mismatch"' "The physical package mismatch is reported for $layout"
+        if [[ "$layout" == workspace ]]; then
+            jq '.dependencies["example-package"] |= sub("1.0.0";"1.1.0")' "$repo/packages/b/package.json" > "$root/other-manifest" || return 1
+            cp "$root/other-manifest" "$repo/packages/b/package.json" || return 1
+            (cd "$repo" && pnpm install --offline --lockfile-only --ignore-scripts --no-frozen-lockfile) >/dev/null || return 1
+            after=$(dep_update_snapshot "$repo" "$request") || return 1
+            rc=0; result=$(dep_update_verify "$before" "$after" "$request") || rc=$?
+            assert_not_equals 0 "$rc" "The same package in another importer cannot change with the target"
+            evidence_json_assert "$result" '.error_code=="unexpected_dependency_change"' "Unrequested workspace changes remain explicit failures"
+        fi
+    done
+}
+
 test_dep_evidence_reader_mutation() {
     local root repo request result rc
     root=$(mktemp -d /tmp/ru-dep-evidence-mutation.XXXXXX) || return 1
@@ -283,6 +358,7 @@ main() {
     log_suite_start 'Dependency update evidence'
     run_test test_dep_evidence_npm
     run_test test_dep_evidence_npm_shrinkwrap
+    run_test test_dep_evidence_pnpm
     run_test test_dep_evidence_reader_mutation
     run_test test_dep_evidence_native_cargo
     run_test test_dep_evidence_controlled_composer_go
