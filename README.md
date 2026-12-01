@@ -4181,13 +4181,13 @@ All checks passed!
 |------------|---------|---------|
 | Bash | 4.4+ | Script runtime (namerefs need 4.3; earlier Bash treats an empty `"${array[@]}"` as unbound under `set -u`) |
 | git | 2.0+ | Repository operations |
-| gh | 2.0+ | GitHub CLI for cloning |
 | curl | any | Installation and updates |
 
 ### Optional
 
 | Dependency | Purpose |
 |------------|---------|
+| gh | Authenticated GitHub clones and GitHub API features such as review and import from stars. Sync can clone public repositories with Git alone. Native Git also supports private repositories when Git credentials or SSH keys are configured. |
 | gum | Beautiful terminal UI |
 | jq | JSON processing (for scripts) |
 

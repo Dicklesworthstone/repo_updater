@@ -647,6 +647,58 @@ test_sync_protects_checkout_before_switching_pins() {
     e2e_cleanup
 }
 
+test_sync_native_clone_transports() {
+    sync_test_setup
+    create_test_remote native public 2
+    local remote="${REMOTE_REGISTRY[native/public]}" old_sha
+    old_sha=$(git -C "$remote" rev-parse HEAD^)
+    git -C "$remote" tag pinned "$old_sha"
+
+    # Map each exact URL to local Git storage. Disallow other protocols so a
+    # malformed URL cannot silently consult a real service.
+    local config="$E2E_TEMP_DIR/gitconfig" no_gh="$E2E_TEMP_DIR/git-only-bin" tool url
+    local -a urls=(https://github.com/native/public ssh://git@forge.example:2222/native/public https://forge.example:8443/native/public)
+    for url in "${urls[@]}"; do
+        git config --file "$config" --add "url.$remote.insteadOf" "$url"
+    done
+    mkdir -p "$no_gh"
+    for tool in bash git jq env dirname basename mkdir mktemp date cat cksum sort cut wc head tail tr grep sed awk mv cp rm rmdir sleep timeout id chmod touch uname; do
+        local exe
+        exe=$(type -P "$tool") && ln -s "$exe" "$no_gh/$tool"
+    done
+    configure_ru_repos native/public@pinned
+    PATH="$no_gh" GIT_CONFIG_GLOBAL="$config" GIT_ALLOW_PROTOCOL=file run_ru_sync --json
+    assert_equals 0 "$RU_EXIT_CODE" "Public shorthand clones with no gh executable"
+    assert_equals "$old_sha" "$(git -C "$RU_PROJECTS_DIR/public" rev-parse HEAD)" "Native clone selects the pinned tag"
+    assert_equals "${urls[0]}" "$(git -C "$RU_PROJECTS_DIR/public" config remote.origin.url)" "Shorthand persists the correct GitHub origin"
+    PATH="$no_gh" GIT_CONFIG_GLOBAL="$config" GIT_ALLOW_PROTOCOL=file run_ru_sync --json
+    assert_equals 0 "$RU_EXIT_CODE" "Cloned checkout syncs again using native Git"
+    assert_equals 1 "$(jq -r '.data.summary.current' <<< "$RU_STDOUT")" "Native pinned checkout is current"
+
+    cat > "$E2E_MOCK_BIN/gh" <<'MOCK_GH'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >> "$E2E_LOG_DIR/gh_calls.log"
+echo 'To get started with GitHub CLI, please run: gh auth login' >&2
+exit 1
+MOCK_GH
+    chmod +x "$E2E_MOCK_BIN/gh"
+    GIT_CONFIG_GLOBAL="$config" GIT_ALLOW_PROTOCOL=file run_ru_sync --json "native/public as logged-out"
+    assert_equals 0 "$RU_EXIT_CODE" "A logged-out gh installation still permits a public clone"
+    assert_file_contains "$E2E_LOG_DIR/gh_calls.log" 'repo clone native/public' "Logged-out gh path is exercised"
+    local spec dest i
+    for i in 1 2; do
+        dest="host-$i"
+        spec="${urls[i]}"
+        [[ "$i" != 2 ]] || spec="${spec#https://}"
+        GIT_CONFIG_GLOBAL="$config" GIT_ALLOW_PROTOCOL=file run_ru_sync --json "$spec as $dest"
+        assert_equals 0 "$RU_EXIT_CODE" "Explicit remote $spec clones successfully"
+        assert_equals "${urls[i]}" "$(git -C "$RU_PROJECTS_DIR/$dest" config remote.origin.url)" "Explicit host, transport and port survive cloning"
+    done
+    assert_equals 1 "$(wc -l < "$E2E_LOG_DIR/gh_calls.log" | tr -d ' ')" "Explicit non-GitHub transports bypass gh"
+    e2e_preserve_on_failure
+    e2e_cleanup
+}
+
 test_sync_pinned_tag_is_stable() {
     sync_test_setup
     create_test_remote pins tag-repo 2
@@ -1389,6 +1441,7 @@ run_test test_sync_missing_ref_preserves_clone_and_checkpoint
 run_test test_sync_missing_pin_named_like_tracked_file
 run_test test_sync_protects_checkout_before_switching_pins
 run_test test_sync_pinned_tag_is_stable
+run_test test_sync_native_clone_transports
 run_test test_sync_can_change_a_detached_pin
 run_test test_sync_branch_pin_uses_requested_origin
 run_test test_sync_matching_branch_pin_needs_no_tracking_change

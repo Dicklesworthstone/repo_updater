@@ -11238,7 +11238,40 @@ _find_enclosing_repo() {
     return 1
 }
 
-# Clone repository using gh
+# Select the clone transport without sending an explicit host or SSH URL to
+# gh's default GitHub instance. Keep Git's configured credential helpers and
+# url.insteadOf rules available to native clones.
+clone_repository() {
+    local url="$1" target_dir="$2" git_url
+    case "$url" in
+        https://*|http://*|ssh://*|git@*:*) git_url="$url" ;;
+        */*/*) git_url="https://$url" ;;
+        *) git_url="https://github.com/$url" ;;
+    esac
+
+    local GIT_TIMEOUT="$GIT_TIMEOUT"
+    if [[ "$git_url" == https://github.com/* ]] && command -v gh >/dev/null 2>&1; then
+        local started=$SECONDS clone_target output rc
+        clone_target=$(url_to_clone_target "$url") || return 1
+        if output=$(GH_HOST=github.com run_network_command gh repo clone "$clone_target" "$target_dir" -- --quiet 2>&1); then
+            return 0
+        else
+            rc=$?
+        fi
+        printf '%s\n' "$output" >&2
+        # Older gh versions print login instructions with exit 1. Newer
+        # versions use exit 4 when authentication is required.
+        [[ ! -e "$target_dir" && ! -L "$target_dir" && "$GIT_TIMEOUT" =~ ^[1-9][0-9]*$ ]] || return "$rc"
+        if [[ "$rc" != 4 && ( "$rc" != 1 || "$output" != *"gh auth login"* ) ]]; then
+            return "$rc"
+        fi
+        GIT_TIMEOUT=$((GIT_TIMEOUT - (SECONDS - started)))
+        (( GIT_TIMEOUT > 0 )) || return 124
+    fi
+    run_network_command git clone --quiet -- "$git_url" "$target_dir"
+}
+
+# Clone repository and select the requested ref.
 # Args: url target_dir repo_name [branch]
 do_clone() {
     local url="$1"
@@ -11269,16 +11302,6 @@ do_clone() {
         return 0
     fi
 
-    # Check for gh (required for cloning)
-    if ! command -v gh &>/dev/null; then
-        log_error "Cannot clone: gh is not installed"
-        write_result "$repo_name" "clone" "dep_error" "0" "gh not installed" "$target_dir"
-        return 3
-    fi
-
-    local clone_target
-    clone_target=$(url_to_clone_target "$url")
-
     local start_time
     start_time=$(date +%s)
 
@@ -11289,7 +11312,7 @@ do_clone() {
     setup_git_timeout
 
     local output
-    if output=$(run_network_command gh repo clone "$clone_target" "$target_dir" -- --quiet 2>&1); then
+    if output=$(clone_repository "$url" "$target_dir" 2>&1); then
         local duration=$(($(date +%s) - start_time))
 
         # If a specific branch was requested, check it out
@@ -14132,7 +14155,7 @@ cmd_doctor() {
             ((issues++))
         fi
     else
-        printf '%b\n' "${YELLOW}[??]${RESET} gh: not installed (needed for private repos)" >&2
+        printf '%b\n' "${YELLOW}[??]${RESET} gh: not installed (sync uses git clone; GitHub API features need gh)" >&2
     fi
 
     # Check config directory
@@ -31064,7 +31087,7 @@ _robot_docs_quickstart() {
   "config_dir": "~/.config/ru/",
   "repo_lists": "~/.config/ru/repos.d/*.txt",
   "projects_dir": "/data/projects (default, override with RU_PROJECTS_DIR)",
-  "prerequisites": ["git", "gh (optional, for private repos)"],
+  "prerequisites": ["git", "gh (optional for sync; required for GitHub API commands)"],
   "optional_deps": ["gum (beautiful TUI)", "toon or tru from toon_rust (TOON output format)"]
 }'
 }
