@@ -963,7 +963,7 @@ detect_test_command() {
     if [[ -z "$repo_path" || ! -d "$repo_path" ]]; then
         return 1
     fi
-    case "$requested_manager" in ''|npm|pnpm|cargo|go|composer) ;; *) return 1 ;; esac
+    case "$requested_manager" in ''|npm|pnpm|cargo|go|composer|pip) ;; *) return 1 ;; esac
 
     # 1. Check package.json scripts.test (npm/node projects)
     if [[ ( -z "$requested_manager" || "$requested_manager" == npm || "$requested_manager" == pnpm ) && -f "$repo_path/package.json" ]]; then
@@ -1003,6 +1003,16 @@ detect_test_command() {
             echo "go test ./..."
             return 0
         fi
+    fi
+
+    # Python dependency tests run in the environment ru owns for this attempt.
+    if [[ "$requested_manager" == pip ]]; then
+        if [[ -f "$repo_path/pytest.ini" || -f "$repo_path/conftest.py" ]] ||
+           { [[ -d "$repo_path/tests" ]] && find "$repo_path/tests" -maxdepth 2 -name 'test_*.py' -type f | head -1 | grep -q .; }; then
+            echo "python -m pytest"
+            return 0
+        fi
+        return 1
     fi
 
     # 4. Python - pytest
@@ -1097,7 +1107,7 @@ detect_dep_update_test_command() {
         if type == "object" and .status == "ok" and .failed_managers == 0
             and (.results | type == "array")
             and all(.results[]; .status == "ok" and
-                (.manager == "npm" or .manager == "pnpm" or .manager == "cargo" or .manager == "go" or .manager == "composer")
+                (.manager == "npm" or .manager == "pnpm" or .manager == "cargo" or .manager == "go" or .manager == "composer" or .manager == "pip")
                 and (.outdated | type == "array"))
         then [.results[] | select(.outdated | length > 0) | .manager] |
             reduce .[] as $manager ([]; if index($manager) == null then . + [$manager] else . end) |
@@ -1169,6 +1179,262 @@ _dep_update_npm_lock_path() {
     else
         printf 'package-lock.json\n'
     fi
+}
+
+# A requirements file owns direct pins, not a transitive lock. Share its strict
+# reader with discovery and use pip reports to verify the isolated installation.
+dep_update_pip_code() {
+    printf '%s\n' '
+import ast
+import configparser
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+import urllib.parse
+import venv
+
+try:
+    import pip
+    from pip._vendor.packaging.requirements import Requirement
+    from pip._vendor.packaging.utils import canonicalize_name
+    from pip._vendor.packaging.version import Version
+except ImportError:
+    print("Python dependency updates require python3 with pip and PEP 440 support", file=sys.stderr)
+    sys.exit(2)
+
+mode, root = sys.argv[1:3]
+repo = Path(root).resolve()
+
+def fail(message):
+    raise ValueError(message)
+
+def manifest(target=""):
+    path = repo / "requirements.txt"
+    if not path.is_file() or path.is_symlink():
+        fail("Python updates require a regular root requirements.txt")
+    for filename in ("pyproject.toml", "setup.py", "setup.cfg", "Pipfile", "Pipfile.lock",
+                     "poetry.lock", "uv.lock", "pylock.toml", "requirements.in"):
+        if os.path.lexists(repo / filename):
+            fail("Cannot establish standalone requirements.txt ownership beside " + filename)
+    pins, stable = {}, []
+    for line_number, raw in enumerate(path.read_bytes().decode("utf-8").splitlines(keepends=True), 1):
+        line = re.sub(r"(^|\s+)#.*$", "", raw.lstrip("\ufeff")).strip()
+        if not line:
+            stable.append(raw)
+            continue
+        try:
+            requirement = Requirement(line)
+            specs = list(requirement.specifier)
+            if (len(specs) != 1 or specs[0].operator != "==" or requirement.marker
+                    or requirement.extras or requirement.url or "*" in specs[0].version):
+                raise ValueError()
+            name = canonicalize_name(requirement.name)
+            version = str(Version(specs[0].version))
+            if name in pins and Version(pins[name]) != Version(version):
+                raise ValueError()
+            pins[name] = version
+            if name == target:
+                match = re.match(r"^(\ufeff?\s*[A-Za-z0-9][A-Za-z0-9._-]*\s*==\s*)([^\s#]+)", raw)
+                if match is None or Version(match[2]) != Version(version):
+                    raise ValueError()
+                stable.append({"prefix": match[1], "suffix": raw[match.end(2):]})
+            else:
+                stable.append(raw)
+        except (ValueError, TypeError):
+            fail("Expected exact name==version pins throughout requirements.txt (line {})".format(line_number))
+    if target and target not in pins:
+        fail("The requested name is not a direct requirements pin")
+    return pins, stable
+
+def active_project():
+    project_env = repo / ".venv"
+    if (project_env / "pyvenv.cfg").is_file() and project_env.resolve() != Path(sys.prefix).resolve():
+        fail("Activate the project .venv before updating its dependency pins")
+
+def config_values(command, environment=None, cwd=None):
+    output = subprocess.run(command + ["config", "list"], env=environment, cwd=cwd, check=True,
+                            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True).stdout
+    values = {}
+    for line in output.splitlines():
+        key, separator, literal = line.partition("=")
+        if not separator:
+            fail("pip returned an invalid configuration listing")
+        value = ast.literal_eval(literal)
+        if not isinstance(value, str):
+            fail("pip configuration contains an unsupported value")
+        values[key] = value
+    for key, value in values.items():
+        section, _, option = key.rpartition(".")
+        if section not in ("global", "install", ":env:"):
+            continue
+        if option in ("target", "prefix", "root", "python", "requirement", "constraint",
+                      "build-constraint", "editable", "platform", "python-version", "implementation",
+                      "abi", "use-deprecated", "use-feature") and value:
+            fail("Python updates cannot use pip installation override " + option)
+        if option in ("user", "dry-run", "no-deps", "no-dependencies", "ignore-requires-python") and value.lower() not in ("", "0", "false", "no", "off"):
+            fail("Python updates cannot use pip installation override " + option)
+    return values
+
+def source_path(root, option, value):
+    if option == "find-links":
+        return " ".join(str((root / os.path.expanduser(part)).resolve())
+                        if not urllib.parse.urlparse(part).scheme else part for part in value.split())
+    if option in ("cert", "client-cert", "cache-dir", "log") and value:
+        return str((root / os.path.expanduser(value)).resolve())
+    return value
+
+def source_context(root):
+    settings = config_values([sys.executable, "-I", "-m", "pip"], cwd=root)
+    configuration = {key: source_path(root, key.rpartition(".")[2], value) for key, value in settings.items()
+                     if not key.startswith(":env:.")}
+    environment = {key: source_path(root, key[4:].lower().replace("_", "-"), value)
+                   for key, value in os.environ.items() if key.startswith("PIP_") and key != "PIP_CONFIG_FILE"}
+    data = {"python": sys.executable, "python_version": sys.version, "prefix": str(Path(sys.prefix).resolve()),
+            "repo": str(root), "configuration": configuration, "environment": environment}
+    data["source_configuration_sha256"] = hashlib.sha256(json.dumps(data, sort_keys=True).encode()).hexdigest()
+    return data
+
+def context_file(path):
+    data = json.loads(Path(path).read_text(encoding="utf-8"))
+    if (data["python"] != sys.executable or data["python_version"] != sys.version
+            or data["prefix"] != str(Path(sys.prefix).resolve())):
+        fail("Python interpreter changed since transaction admission")
+    return data
+
+def pip_environment(context, directory):
+    environment = {key: value for key, value in os.environ.items() if not key.startswith("PIP_")}
+    environment.update(context["environment"])
+    environment.update(PIP_CONFIG_FILE=str(directory / "ru-pip.conf"),
+                       PIP_REQUIRE_VIRTUALENV="true", VIRTUAL_ENV=str(directory),
+                       PYTHONNOUSERSITE="1")
+    environment.pop("PYTHONHOME", None)
+    environment.pop("PYTHONPATH", None)
+    environment["PATH"] = str(directory / "bin") + os.pathsep + environment.get("PATH", "")
+    return environment
+
+def inspect(command, environment, directory):
+    output = subprocess.run(command + ["inspect", "--local"], env=environment, check=True,
+                            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True).stdout
+    data = json.loads(output)
+    if data["version"] != "1":
+        fail("Unsupported pip inspect format")
+    packages = {}
+    for package in data["installed"]:
+        location = Path(package["metadata_location"]).resolve()
+        if directory not in location.parents:
+            fail("Installed Python metadata is outside the owned virtual environment")
+        name = canonicalize_name(package["metadata"]["name"])
+        if name in packages:
+            fail("Ambiguous installed Python distribution " + name)
+        packages[name] = str(Version(package["metadata"]["version"]))
+    return packages
+
+try:
+    pins, stable = manifest(sys.argv[3] if mode == "snapshot" else "")
+    if mode == "manifest":
+        active_project()
+        print(json.dumps(pins))
+    elif mode == "snapshot":
+        name = sys.argv[3]
+        print(json.dumps({"actual_version": pins[name], "declared_version": pins[name],
+            "dependency_key": name, "target_requirements": {"pip": pins[name]},
+            "stable_manifest": stable, "direct_versions": pins, "lock_metadata": None,
+            "target_source": {"kind": "pip-configured-sources"}, "resolution": None,
+            "dependency_scope": "direct-requirements", "transitive_lock": False,
+            "version_evidence": "declared-pin"}))
+    elif mode == "context":
+        active_project()
+        if Version(pip.__version__) < Version("23.0"):
+            fail("Python updates require pip 23.0 or newer for stable install and inspection reports")
+        with open(sys.argv[3], "x", encoding="utf-8") as destination:
+            os.chmod(destination.name, 0o600)
+            json.dump(source_context(repo), destination)
+    elif mode == "scope":
+        active_project()
+        context = context_file(sys.argv[3])
+        if repo == Path(context["repo"]) and source_context(repo) != context:
+            fail("Python source configuration changed after transaction admission")
+    elif mode in ("install", "installed"):
+        context = context_file(sys.argv[3])
+        directory = Path(sys.argv[4]).absolute()
+        if directory.is_symlink():
+            fail("The Python installation directory cannot be a symlink")
+        directory = directory.resolve()
+        command = [sys.executable, "-I", "-m", "pip", "--python", str(directory),
+                   "--disable-pip-version-check", "--no-input"]
+        environment = pip_environment(context, directory)
+        if mode == "install":
+            if os.path.lexists(directory):
+                fail("The Python installation directory must be newly owned")
+            venv.EnvBuilder(with_pip=True, symlinks=False).create(directory)
+            configuration = configparser.RawConfigParser()
+            for key, value in context["configuration"].items():
+                section, _, option = key.rpartition(".")
+                if not configuration.has_section(section):
+                    configuration.add_section(section)
+                configuration.set(section, option, value)
+            with open(directory / "ru-pip.conf", "x", encoding="utf-8") as destination:
+                os.chmod(destination.name, 0o600)
+                configuration.write(destination)
+            effective = config_values(command, environment)
+            actual = {key: value for key, value in effective.items() if not key.startswith(":env:.")}
+            if actual != context["configuration"]:
+                fail("pip source configuration changed during environment creation")
+            seed = inspect(command, environment, directory)
+            (directory / "ru-seed.json").write_text(json.dumps(seed), encoding="utf-8")
+            subprocess.run(command + ["install", "--ignore-installed", "--no-cache-dir",
+                "--report", str(directory / "ru-install-report.json"), "-r", str(repo / "requirements.txt")],
+                env=environment, check=True)
+        else:
+            snapshot = json.load(sys.stdin)
+            if directory.is_symlink() or not (directory / "pyvenv.cfg").is_file():
+                fail("The Python verification environment is unavailable")
+            subprocess.run(command + ["check"], env=environment, check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            report = json.loads((directory / "ru-install-report.json").read_text(encoding="utf-8"))
+            if report["version"] != "1":
+                fail("Unsupported pip installation report")
+            resolved, requested = {}, set()
+            for item in report["install"]:
+                name = canonicalize_name(item["metadata"]["name"])
+                version = str(Version(item["metadata"]["version"]))
+                digest = item["download_info"]["archive_info"]["hashes"]["sha256"]
+                if name in resolved or item["is_direct"] or not re.fullmatch("[0-9a-f]{64}", digest):
+                    fail("The pip report does not identify a unique hashed archive for " + name)
+                resolved[name] = {"version": version, "sha256": digest, "requested": item["requested"]}
+                if item["requested"]:
+                    requested.add(name)
+            if requested != set(pins) or any(Version(resolved[name]["version"]) != Version(version) for name, version in pins.items()):
+                fail("The pip install report does not resolve every requested direct pin")
+            expected = json.loads((directory / "ru-seed.json").read_text(encoding="utf-8"))
+            expected.update({name: package["version"] for name, package in resolved.items()})
+            if inspect(command, environment, directory) != expected:
+                fail("Installed Python distributions differ from the verified pip report")
+            name = sys.argv[5]
+
+            if snapshot["actual_version"] != pins[name] or snapshot["direct_versions"] != pins:
+                fail("Python requirements changed after candidate validation")
+            print(json.dumps({"status": "success", "manager": "pip", "name": name, "actual_version": pins[name],
+                "installed": True, "dependency_scope": "direct-requirements", "transitive_lock": False,
+                "version_evidence": "pip-install-report-and-installed-metadata", "pip_report_version": "1",
+                "source_configuration_sha256": context["source_configuration_sha256"],
+                "environment": str(directory), "python_executable": str(directory / "bin" / "python"),
+                "resolved_packages": resolved}))
+    else:
+        fail("Unknown Python dependency operation")
+except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as error:
+    print("Python dependency validation failed: " + str(error), file=sys.stderr)
+    sys.exit(3)
+'
+}
+
+dep_update_pip_context() {
+    local repo="$1" destination="$2"
+    _dep_update_evidence_file "$repo" requirements.txt || return 3
+    (cd "$repo" && python3 -I -c "$(dep_update_pip_code)" context "$repo" "$destination")
 }
 
 _dep_update_pnpm_command() {
@@ -1314,7 +1580,7 @@ dep_update_pnpm_snapshot() {
 # Native readers inherit the session deadline. They must not rewrite files.
 dep_update_snapshot() {
     local repo="$1" request="$2" manager name manifest_path lock_path state native manifest lock rc=0
-    local files hashes='{}' initial_hashes='{}' relative hash manifests='{}' member_path physical_repo
+    local files hashes='{}' initial_hashes='{}' relative hash manifests='{}' member_path physical_repo python
     if ! manager=$(printf '%s\n' "$request" | jq -ers '
         if length == 1 and (.[0] | type == "object" and
             (.manager | type == "string") and (.name | type == "string" and length > 0 and (test("[[:cntrl:]]") | not)) and
@@ -1337,13 +1603,20 @@ dep_update_snapshot() {
         cargo) manifest_path=Cargo.toml; lock_path=Cargo.lock ;;
         go) manifest_path=go.mod; lock_path=go.sum ;;
         composer) manifest_path=composer.json; lock_path=composer.lock ;;
+        pip) manifest_path=requirements.txt; lock_path="" ;;
         *) _dep_update_evidence_error "$manager" "$name" unsupported_update "No authoritative evidence adapter for this manager"; return 3 ;;
     esac
-    if ! command -v "$manager" >/dev/null 2>&1; then
+    if [[ "$manager" == pip ]]; then
+        python=$(command -v python3) || return 3
+        if [[ -n "${dep_update_python_context:-}" ]]; then
+            python=$(jq -er '.python' "$dep_update_python_context") || return 3
+        fi
+    elif ! command -v "$manager" >/dev/null 2>&1; then
         _dep_update_evidence_error "$manager" "$name" missing_tool "$manager is required to verify dependency resolution"
         return 3
     fi
     for relative in "$manifest_path" "$lock_path"; do
+        [[ -n "$relative" ]] || continue
         if ! _dep_update_evidence_file "$repo" "$relative"; then
             _dep_update_evidence_error "$manager" "$name" missing_lockfile "Regular tracked manifest and lockfile are required"
             return 3
@@ -1351,8 +1624,14 @@ dep_update_snapshot() {
         hash=$(git -C "$repo" hash-object -- "$relative") || return 3
         initial_hashes=$(jq -cn --argjson hashes "$initial_hashes" --arg path "$relative" --arg hash "$hash" '$hashes + {($path):$hash}') || return 3
     done
-    files=$(jq -cn --arg manifest "$manifest_path" --arg lock "$lock_path" '[$manifest,$lock]') || return 3
+    files=$(jq -cn --arg manifest "$manifest_path" --arg lock "$lock_path" '[$manifest,$lock] | map(select(length > 0))') || return 3
     case "$manager" in
+        pip)
+            if ! state=$(cd "$repo" && "$python" -I -c "$(dep_update_pip_code)" snapshot "$repo" "$name"); then
+                _dep_update_evidence_error pip "$name" unsupported_update "Cannot verify the standalone exact Python requirements pins"
+                return 3
+            fi
+            ;;
         npm)
             manifest=$(jq -cse 'if length == 1 and (.[0] | type == "object") then .[0] else error("Invalid package.json") end' "$repo/package.json") || return 3
             lock=$(jq -cse 'if length == 1 and (.[0] | type == "object") then .[0] else error("Invalid npm lockfile") end' "$repo/$lock_path") || return 3
@@ -1528,6 +1807,7 @@ dep_update_snapshot() {
             ;;
     esac
     for relative in "$manifest_path" "$lock_path"; do
+        [[ -n "$relative" ]] || continue
         _dep_update_evidence_file "$repo" "$relative" || return 3
         hash=$(git -C "$repo" hash-object -- "$relative") || return 3
         if ! printf '%s\n' "$initial_hashes" | jq -e --arg path "$relative" --arg hash "$hash" '.[$path] == $hash' >/dev/null; then
@@ -1538,16 +1818,21 @@ dep_update_snapshot() {
     done
     run_with_input "$state" jq -c --arg manager "$manager" --arg name "$name" --arg manifest "$manifest_path" --arg lock "$lock_path" \
         --argjson files "$files" --argjson hashes "$hashes" \
-        '. + {status:"success",manager:$manager,name:$name,manifest_path:$manifest,lockfile_path:$lock,files:$files,file_hashes:$hashes}'
+        '. + {status:"success",manager:$manager,name:$name,manifest_path:$manifest,
+            lockfile_path:(if $lock == "" then null else $lock end),files:$files,file_hashes:$hashes}'
 }
 
 dep_update_verify() {
     local before="$1" after="$2" request="$3" result
     result=$(jq -cne --slurpfile previous <(printf '%s\n' "$before") --slurpfile candidate <(printf '%s\n' "$after") --argjson dep "$request" '
         def normalized($x): if $dep.manager == "composer" then ($x | ltrimstr("v")) else $x end;
+        def direct_pins($x): $dep.manager == "pip" and $x.dependency_scope == "direct-requirements" and
+            $x.transitive_lock == false and $x.lockfile_path == null and $x.manifest_path == "requirements.txt" and
+            $x.files == ["requirements.txt"] and $x.version_evidence == "declared-pin";
         def valid($x): $x.status == "success" and ($x.file_hashes | type) == "object" and
-            ($x.manifest_path | type) == "string" and ($x.lockfile_path | type) == "string" and
-            ($x.file_hashes[$x.manifest_path] | type) == "string" and ($x.file_hashes[$x.lockfile_path] | type) == "string" and
+            ($x.manifest_path | type) == "string" and ($x.file_hashes[$x.manifest_path] | type) == "string" and
+            (if $dep.manager == "pip" then direct_pins($x) else
+                ($x.lockfile_path | type) == "string" and ($x.file_hashes[$x.lockfile_path] | type) == "string" end) and
             ($x.files | type) == "array" and ($x.direct_versions | type) == "object" and
             ($x.target_requirements | type) == "object" and ($x.dependency_key | type) == "string";
         if ($previous|length) != 1 or ($candidate|length) != 1 then error("Expected one snapshot per input") else . end |
@@ -1564,10 +1849,15 @@ dep_update_verify() {
             ($before.direct_versions | del(.[$before.dependency_key])) != ($after.direct_versions | del(.[$after.dependency_key]))
         then result("failed";"unexpected_dependency_change";"Another direct dependency, manifest setting or identity changed")
         elif normalized($after.actual_version) != normalized($dep.latest)
-        then result("failed";"requested_version_not_reached";"The lockfile did not resolve the target to its requested version")
+        then result("failed";"requested_version_not_reached";"The dependency record does not contain the requested version")
         elif normalized($before.actual_version) == normalized($after.actual_version)
         then if $before.file_hashes == $after.file_hashes then result("skipped";"already_current";"The baseline already contains the requested version")
              else result("failed";"no_version_change";"File changes did not advance the requested dependency") end
+        elif direct_pins($after) then
+            result("success";null;null) + {dependency_scope:"direct-requirements",transitive_lock:false,
+                version_evidence:"declared-pin",manifest_changed:true,lockfile_changed:false,
+                before_files:$before.file_hashes,after_files:$after.file_hashes,
+                requirements_before:$before.target_requirements,requirements_after:$after.target_requirements}
         elif $before.file_hashes[$before.lockfile_path] == $after.file_hashes[$after.lockfile_path]
         then result("failed";"lockfile_unchanged";"The requested version changed without a changed lockfile")
         else result("success";null;null) + {manifest_changed:($before.file_hashes[$before.manifest_path] != $after.file_hashes[$after.manifest_path]),
@@ -1623,6 +1913,21 @@ dep_update_verify_installed() {
                 _dep_update_evidence_error "$manager" "$name" installed_validation_failed "pnpm rejected the installed target version in its workspace importer"
                 return 3
             fi
+            ;;
+        pip)
+            local python installed
+            if [[ -z "${dep_update_python_context:-}" || -z "${dependency_python_env:-}" ]]; then
+                _dep_update_evidence_error pip "$name" missing_environment "An owned Python environment and its install report are required"
+                return 3
+            fi
+            python=$(jq -er '.python' "$dep_update_python_context") || return 3
+            if ! installed=$(cd "$repo" && run_with_input "$snapshot" "$python" -I -c "$(dep_update_pip_code)" installed "$repo" \
+                    "$dep_update_python_context" "$dependency_python_env" "$name"); then
+                _dep_update_evidence_error pip "$name" installed_validation_failed "pip rejected the installed requirements or their native installation report"
+                return 3
+            fi
+            printf '%s\n' "$installed"
+            return 0
             ;;
         npm)
             if ! _dep_update_evidence_file "$repo" "node_modules/$name/package.json" false ||
@@ -1862,23 +2167,18 @@ _dep_scan_pnpm() {
 # Read direct pins from the project. Ask pip's configured indexes about those
 # names without installing anything or treating the host environment as a lock.
 _dep_scan_pip_pins() {
-    local repo="$1" message rc=0
-    if [[ ! -f "$repo/requirements.txt" || -L "$repo/requirements.txt" ]]; then
-        _dep_scan_error pip unsupported_scan "Python discovery requires a standalone root requirements.txt"
-        return 3
-    fi
-    local other
-    for other in pyproject.toml setup.py setup.cfg Pipfile Pipfile.lock poetry.lock uv.lock pylock.toml requirements.in; do
-        if [[ -e "$repo/$other" || -L "$repo/$other" ]]; then
-            _dep_scan_error pip unsupported_scan "Cannot establish standalone requirements.txt ownership beside $other"
-            return 3
-        fi
-    done
+    local repo="$1" message pins rc=0
     if ! command -v python3 >/dev/null; then
         _dep_scan_error pip missing_tool "Python dependency discovery requires python3 and pip"
         return 3
     fi
-    message=$(cd "$repo" && python3 -I -c '
+    pins=$(cd "$repo" && python3 -I -c "$(dep_update_pip_code)" manifest "$repo") || rc=$?
+    if [[ "$rc" -ne 0 ]]; then
+        if [[ "$rc" -eq 2 ]]; then _dep_scan_error pip missing_tool "Python discovery requires python3 with pip";
+        else _dep_scan_error pip unsupported_scan "Python discovery requires standalone exact pins and the active project interpreter"; fi
+        return 3
+    fi
+    message=$(cd "$repo" && run_with_input "$pins" python3 -I -c '
 import json
 from pathlib import Path
 import re
@@ -1889,7 +2189,6 @@ import time
 
 try:
     import pip
-    from pip._vendor.packaging.requirements import Requirement
     from pip._vendor.packaging.utils import canonicalize_name
     from pip._vendor.packaging.version import Version
 except ImportError:
@@ -1900,29 +2199,7 @@ def fail(message, code):
     print(message)
     sys.exit(code)
 
-project_env = Path(".venv")
-if (project_env / "pyvenv.cfg").is_file() and project_env.resolve() != Path(sys.prefix).resolve():
-    fail("Activate this project'\''s .venv before scanning its dependency pins", 4)
-
-pins = {}
-try:
-    with open("requirements.txt", encoding="utf-8-sig") as manifest:
-        for line_number, line in enumerate(manifest, 1):
-            line = re.sub(r"(^|\s+)#.*$", "", line).strip()
-            if not line:
-                continue
-            requirement = Requirement(line)
-            specs = list(requirement.specifier)
-            if (len(specs) != 1 or specs[0].operator != "==" or requirement.marker
-                    or requirement.extras or requirement.url or "*" in specs[0].version):
-                raise ValueError
-            name = canonicalize_name(requirement.name)
-            version = Version(specs[0].version)
-            if name in pins and pins[name] != version:
-                raise ValueError
-            pins[name] = version
-except (OSError, UnicodeError, ValueError):
-    fail("Expected exact name==version pins throughout requirements.txt (line {})".format(locals().get("line_number", 1)), 4)
+pins = {name: Version(version) for name, version in json.load(sys.stdin).items()}
 
 rows = []
 deadline = time.monotonic() + int(sys.argv[1])
@@ -3047,6 +3324,7 @@ run_ai_session_workflow() {
     local ai_session_worker_active=true before_head before_ref publication_target=null requested_content requested_tree
     local transport=failed transport_exit=2 status=failed result_exit=2 error='spawn failed' cleanup_status=not_started cleanup_exit=0
     local dependency_request="${session_dependency_request:-null}" dependency_before=null dependency_json=null dependency_exit=0
+    local dep_update_python_context="${dep_update_python_context:-}" dependency_python_env=""
     printf 'preflight\n' > "$artifact_dir/phase"
     if [[ "$dependency_request" != null ]] && ! git_routing_environment_safe; then
         run_with_input "$dependency_request" jq -c \
@@ -3067,6 +3345,13 @@ run_ai_session_workflow() {
         local GOWORK=off GOTOOLCHAIN=local COMPOSER=composer.json COMPOSER_VENDOR_DIR=vendor COMPOSER_BIN_DIR=vendor/bin
         local NPM_CONFIG_PREFIX="$repo_path"
         export GOWORK GOTOOLCHAIN COMPOSER COMPOSER_VENDOR_DIR COMPOSER_BIN_DIR NPM_CONFIG_PREFIX
+        if run_with_input "$dependency_request" jq -e '(.validation_managers // [.manager]) | index("pip") != null' >/dev/null; then
+            if [[ -z "$dep_update_python_context" ]]; then
+                dep_update_python_context="$artifact_dir/python-context.json"
+                dep_update_pip_context "$repo_path" "$dep_update_python_context" || return 1
+            fi
+            dependency_python_env="$artifact_dir/python-environment"
+        fi
         dep_update_repo_matches "$repo_path" "$before_head" "$before_ref" || return 2
         dependency_before=$(dep_update_snapshot "$repo_path" "$dependency_request") || dependency_exit=$?
         printf '%s\n' "$dependency_before" > "$artifact_dir/dependency-before.json" || return 2
@@ -3161,7 +3446,7 @@ run_ai_session_workflow() {
             fi
             if [[ "$dependency_exit" -eq 0 ]]; then
                 local install_command install_result install_exit=0 installed_result installed_exit=0
-                install_command=$(dep_update_install_command "$dependency_request") || return 2
+                install_command=$(dep_update_install_command "$dependency_request" "$repo_path") || return 2
                 mkdir "$artifact_dir/dependency-install" || return 2
                 printf 'dependency-install\n' > "$artifact_dir/phase"
                 install_result=$(run_test_gate "$repo_path" "$install_command" "$timeout_seconds" "$artifact_dir/dependency-install") || install_exit=$?
@@ -3178,16 +3463,23 @@ run_ai_session_workflow() {
                     printf '%s\n' "$installed_result" > "$artifact_dir/dependency-installed.json" || return 2
                     if [[ "$installed_exit" -ne 0 ]] || ! run_with_input "$installed_result" jq -e '.status == "success"' >/dev/null; then
                         dependency_exit=1
-                        dependency_json=$(run_with_input "$dependency_json" jq -c --argjson installed "$installed_result" \
-                            '. + {status:"unverified",error_code:"installed_version_unverified",error:"Installed package does not prove the requested version",installed:$installed}') || return 2
+                        dependency_json=$(printf '%s\n' "$dependency_json" "$installed_result" | jq -cn 'input as $dependency | input as $installed |
+                            $dependency + {status:"unverified",error_code:"installed_version_unverified",error:"Installed package does not prove the requested version",installed:$installed}') || return 2
                     else
-                        dependency_json=$(run_with_input "$dependency_json" jq -c --argjson installed "$installed_result" '. + {installed:$installed}') || return 2
+                        dependency_json=$(printf '%s\n' "$dependency_json" "$installed_result" | jq -cn 'input as $dependency | input as $installed | $dependency + {installed:$installed} |
+                                if $installed.manager == "pip" then . + {version_evidence:$installed.version_evidence,
+                                    resolution_after:$installed.resolved_packages,validation_environment:$installed.environment} else . end') || return 2
                     fi
                 fi
             fi
             printf '%s\n' "$dependency_json" > "$artifact_dir/dependency.json" || return 2
         fi
         if [[ "$dependency_exit" -eq 0 && "$session_tests_requested" == true ]]; then
+            if [[ -n "$dependency_python_env" ]]; then
+                local PATH="$dependency_python_env/bin:$PATH" VIRTUAL_ENV="$dependency_python_env"
+                local PYTHONNOUSERSITE=1 PYTHONHOME="" PYTHONPATH=""
+                export PATH VIRTUAL_ENV PYTHONNOUSERSITE PYTHONHOME PYTHONPATH
+            fi
             printf 'tests\n' > "$artifact_dir/phase"
             tests_json=$(verify_ai_session_tests "$repo_path" "$session_test_command" "$timeout_seconds" "$artifact_dir" "$work_json") || tests_exit=$?
             ( set -C; printf '%s\n' "$tests_json" > "$artifact_dir/tests.json" ) || return 2
@@ -3201,7 +3493,7 @@ run_ai_session_workflow() {
                 dependency_json=$(run_with_input "$dependency_json" jq -c \
                     '. + {status:"unverified",error_code:"post_test_dependency_changed",error:"Installed dependency or candidate changed during tests"}') || return 2
             fi
-            dependency_json=$(run_with_input "$dependency_json" jq -c --argjson installed "$installed_result" '. + {installed_after_tests:$installed}') || return 2
+            dependency_json=$(printf '%s\n' "$dependency_json" "$installed_result" | jq -cn 'input as $dependency | input as $installed | $dependency + {installed_after_tests:$installed}') || return 2
         fi
         if [[ "$dependency_exit" -ne 0 ]]; then
             status=failed; result_exit=1
@@ -4108,6 +4400,21 @@ dep_update_repo_matches() {
     root=$(git -C "$path" rev-parse --show-toplevel) || return 1
     root=$(cd "$root" && pwd -P) || return 1
     [[ "$root" == "$path" ]] || return 1
+    if [[ -n "${dep_update_python_context:-}" ]]; then
+        local python python_root
+        python=$(jq -er '.python' "$dep_update_python_context") || return 1
+        python_root=$(jq -er '.repo' "$dep_update_python_context") || return 1
+        _dep_update_evidence_file "$path" requirements.txt || return 1
+        if [[ "$path" == "$python_root" && "${ai_session_worker_active:-false}" != true ]]; then
+            # Original source inspection invokes pip. Candidate checks only
+            # read manifest/interpreter identity; owned workers already have a deadline.
+            [[ "$inspection_deadline" =~ ^[0-9]+$ && -d "$inspection_dir" ]] || return 1
+            run_inherited_ai_deadline "$inspection_deadline" "$inspection_dir/python-scope.stdout" "$inspection_dir/python-scope.stderr" \
+                "$python" -I -c "$(dep_update_pip_code)" scope "$path" "$dep_update_python_context" || return "$?"
+        else
+            (cd "$path" && "$python" -I -c "$(dep_update_pip_code)" scope "$path" "$dep_update_python_context") || return 1
+        fi
+    fi
     if [[ "$expected_npm_lock" == pnpm-lock.yaml ]]; then
         [[ "$inspection_deadline" =~ ^[0-9]+$ && -d "$inspection_dir" ]] || return 1
         run_inherited_ai_deadline "$inspection_deadline" "$inspection_dir/pnpm-layout.json" "$inspection_dir/pnpm-layout.stderr" \
@@ -4131,7 +4438,7 @@ dep_update_repo_matches() {
 
 # Materialize every selected manager's lock before running the required suites.
 dep_update_install_command() {
-    local manager managers install_command="" command
+    local manager managers install_command="" command python
     managers=$(run_with_input "$1" jq -er '(.validation_managers // [.manager]) | unique | .[]') || return 1
     while IFS= read -r manager; do
         case "$manager" in
@@ -4140,6 +4447,12 @@ dep_update_install_command() {
             cargo) command='cargo fetch --locked' ;;
             go) command='go mod download' ;;
             composer) command='composer install --no-interaction --no-scripts --no-plugins --no-progress' ;;
+            pip)
+                [[ -n "${dep_update_python_context:-}" && -n "${dependency_python_env:-}" && -n "${2:-}" ]] || return 1
+                python=$(jq -er '.python' "$dep_update_python_context") || return 1
+                printf -v command '%q -I -c %q install %q %q %q' "$python" "$(dep_update_pip_code)" \
+                    "$2" "$dep_update_python_context" "$dependency_python_env"
+                ;;
             *) return 1 ;;
         esac
         [[ -z "$install_command" ]] || install_command+=' && '
@@ -4188,6 +4501,7 @@ run_dep_update_transactions() {
     local started=$SECONDS deadline count requests evidence head ref initial_head common lock target=null npm_lock=""
     local status=success result_exit=0 publication=not_requested error="" error_code=repository_preflight_failed records='[]' updated_count=0
     local request ordinal=0 attempt candidate_repo prompt single_plan session session_exit remaining candidate record dep_status operation_exit
+    local dep_update_python_context=""
     if [[ ! "$timeout_seconds" =~ ^[1-9][0-9]*$ || ${#timeout_seconds} -gt 5 || "$timeout_seconds" -gt 86400 ||
           ! "$max_attempts" =~ ^[1-9][0-9]*$ || ${#max_attempts} -gt 3 || "$max_attempts" -gt 100 ||
           ! "$test_command" =~ [^[:space:]] || ( "$no_push" != true && "$no_push" != false ) ]]; then
@@ -4262,6 +4576,17 @@ run_dep_update_transactions() {
             dep_update_go_workspace_safe "$repo" || operation_exit=$?
         if [[ "$operation_exit" -ne 0 ]]; then
             error='Go validation requires an available manager and a single owned module without an active workspace'
+            error_code=unsupported_update
+            if [[ "$operation_exit" -eq 124 ]]; then status=timeout; error_code=deadline_expired; fi
+        fi
+    fi
+    if [[ -z "$error" ]] && run_with_input "$requests" jq -e 'any(.[]; .manager == "pip")' >/dev/null; then
+        dep_update_python_context="$evidence/python-context.json"
+        operation_exit=0
+        run_inherited_ai_deadline "$deadline" "$evidence/python-context.stdout" "$evidence/python-context.stderr" \
+            dep_update_pip_context "$repo" "$dep_update_python_context" || operation_exit=$?
+        if [[ "$operation_exit" -ne 0 ]]; then
+            error='Python validation requires standalone tracked pins, the project interpreter and pip sources without installation overrides'
             error_code=unsupported_update
             if [[ "$operation_exit" -eq 124 ]]; then status=timeout; error_code=deadline_expired; fi
         fi
@@ -4702,14 +5027,6 @@ cmd_dep_update() {
                 "  \($mgr) \(if .crate_name or .project then "[\(.crate_name // .project)] " else "" end)\(.name): \(.current) -> \(.latest)"
             ' >&2 || true
             results+=("$(printf '%s\n' "$outdated_json" | jq -ce --arg repo "$repo_path" '{repo:$repo,status:"pending",outdated:.}')")
-            continue
-        fi
-
-        if printf '%s\n' "$outdated_json" | jq -e 'any(.results[]; .manager == "pip" and (.outdated | length > 0))' >/dev/null; then
-            log_error "This scan includes preview-only dependencies; use --dry-run to inspect them"
-            ((failed++))
-            results+=("$(jq -cn --arg repo "$repo_path" '{repo:$repo,status:"failed",error_code:"unsupported_update",
-                error:"Automatic updates for Python pins require verified dependency support"}')")
             continue
         fi
 

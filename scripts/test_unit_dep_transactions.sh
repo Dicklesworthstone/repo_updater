@@ -493,6 +493,259 @@ test_dep_transaction_native_npm() {
     [[ "$failures" -eq 0 ]]
 }
 
+tx_python_wheels() {
+    python3 -I - "$1" <<'PY'
+import base64
+import csv
+import hashlib
+import io
+from pathlib import Path
+import sys
+import zipfile
+
+directory = Path(sys.argv[1])
+directory.mkdir()
+for name, version, dependencies in [
+    ("ru-fixture-alpha", "1.0.0", ["ru-fixture-leaf==1.0.0"]),
+    ("ru-fixture-alpha", "1.1.0", ["ru-fixture-leaf==1.0.0"]),
+    ("ru-fixture-aux", "0.5.0", []),
+    ("ru-fixture-leaf", "1.0.0", []),
+]:
+    module = name.replace("-", "_")
+    metadata = module + "-" + version + ".dist-info"
+    files = {
+        module + "/__init__.py": ('__version__ = "' + version + '"\n').encode(),
+        metadata + "/METADATA": ("Metadata-Version: 2.1\nName: " + name + "\nVersion: " + version + "\n"
+            + "".join("Requires-Dist: " + item + "\n" for item in dependencies)).encode(),
+        metadata + "/WHEEL": b"Wheel-Version: 1.0\nGenerator: ru-native-fixture\nRoot-Is-Purelib: true\nTag: py3-none-any\n",
+    }
+    record = io.StringIO()
+    writer = csv.writer(record, lineterminator="\n")
+    for path, content in files.items():
+        digest = base64.urlsafe_b64encode(hashlib.sha256(content).digest()).rstrip(b"=").decode()
+        writer.writerow([path, "sha256=" + digest, len(content)])
+    writer.writerow([metadata + "/RECORD", "", ""])
+    files[metadata + "/RECORD"] = record.getvalue().encode()
+    with zipfile.ZipFile(directory / (module + "-" + version + "-py3-none-any.whl"), "w") as archive:
+        for path, content in files.items():
+            archive.writestr(path, content)
+PY
+}
+
+tx_native_pip_case() {
+    local mode="$1" root repo before result rc=0 command dependency environment after
+    local failures_before=$TF_ASSERTIONS_FAILED
+    local TX_ROOT TX_MODE="$mode" PATH="$TX_ORIGINAL_PATH" VIRTUAL_ENV="" PIP_CONFIG_FILE="" PIP_NO_INDEX=1
+    local PIP_TARGET="" PIP_PREFIX="" PIP_USER=false PYTHONPATH="" PYTHONHOME=""
+    unset PIP_CONFIG_FILE PIP_TARGET PIP_PREFIX
+    root=$(tx_create_fixture "$mode" '["alpha"]') || return 1
+    TX_ROOT="$root"; repo="$root/project"
+    export TX_ROOT TX_MODE PATH TX_REAL_NPM PIP_NO_INDEX PIP_USER PYTHONPATH PYTHONHOME
+    printf 'Retained native pip fixture %s: %s\n' "$mode" "$root" >&2
+    tx_python_wheels "$repo/wheelhouse" || return 1
+    printf '\n.venv/\nwheelhouse/\n__pycache__/\n' >> "$repo/.gitignore"
+    printf '# Pinned direct requirements\nru-fixture-alpha==1.0.0  # keep this comment\nru-fixture-aux==0.5.0\n' > "$repo/requirements.txt"
+    if [[ "$mode" == python-success ]]; then
+        python3 -I - "$repo/requirements.txt" <<'PY'
+from pathlib import Path
+import sys
+with Path(sys.argv[1]).open("a") as manifest:
+    manifest.write("#" + " retain requirements comments" * 6000 + "\n")
+PY
+    fi
+    python3 -I -m venv "$repo/.venv" > "$root/venv.stdout" 2> "$root/venv.stderr" || return 1
+    # Site configuration and its relative source must survive the fresh clone.
+    printf '[global]\nno-index = true\nfind-links = wheelhouse\n' > "$repo/.venv/pip.conf"
+    PATH="$root/bin:$repo/.venv/bin:$TX_ORIGINAL_PATH"; VIRTUAL_ENV="$repo/.venv"
+    export PATH VIRTUAL_ENV
+    (cd "$repo" && python3 -I -m pip --disable-pip-version-check --no-input install --no-cache-dir \
+        -r requirements.txt) > "$root/baseline.stdout" 2> "$root/baseline.stderr" || return 1
+    cat > "$repo/runtime_check.py" <<'PY'
+import importlib.metadata
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+
+import ru_fixture_alpha
+import ru_fixture_aux
+import ru_fixture_leaf
+
+root = Path(os.environ["TX_ROOT"])
+assert ru_fixture_alpha.__version__ == "1.1.0"
+assert ru_fixture_aux.__version__ == "0.5.0"
+assert ru_fixture_leaf.__version__ == "1.0.0"
+assert Path(sys.prefix) == Path(os.environ["VIRTUAL_ENV"])
+assert Path(sys.prefix) != root / "project" / ".venv"
+head = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
+(root / "python-tested").write_text(json.dumps({"head": head, "python": sys.executable, "environment": sys.prefix}))
+if os.environ["TX_MODE"] == "python-test-failure":
+    raise SystemExit(17)
+if os.environ["TX_MODE"] == "python-test-tamper":
+    distribution = importlib.metadata.distribution("ru-fixture-alpha")
+    metadata = next(path for path in distribution.files if str(path).endswith(".dist-info/METADATA"))
+    path = distribution.locate_file(metadata)
+    path.write_text(path.read_text().replace("Version: 1.1.0", "Version: 1.0.0"))
+PY
+    cat > "$root/agent.sh" <<'AGENT'
+#!/usr/bin/env bash
+set -uo pipefail
+repo=$(cat "$TX_ROOT/ntm.repo") || exit 2
+python3 -I - "$repo/requirements.txt" <<'PY'
+from pathlib import Path
+import sys
+path = Path(sys.argv[1])
+path.write_text(path.read_text().replace("ru-fixture-alpha==1.0.0", "ru-fixture-alpha==1.1.0"))
+PY
+git -C "$repo" add requirements.txt || exit 2
+git -C "$repo" commit -qm 'Update the selected Python pin' || exit 2
+AGENT
+    git -C "$repo" add .gitignore requirements.txt runtime_check.py || return 1
+    git -C "$repo" commit -qm 'Standalone Python transaction fixture' || return 1
+    before=$(git -C "$repo" rev-parse HEAD) || return 1
+    printf '%s\n' '{"results":[{"outdated":[{"name":"ru-fixture-alpha"}]}]}' > "$root/plan.json"
+    printf -v command 'python %q' runtime_check.py
+    CI=true RU_CHECK_UPDATES=false bash "$TX_PROJECT_DIR/ru" dep-update --repo="$repo" --manager=pip --agent=codex \
+        --timeout=90 --no-push "--test-cmd=$command" --json > "$root/cli.json" 2> "$root/cli.stderr" || rc=$?
+    result=$(jq -ce '.data.results[0]' "$root/cli.json") || return 1
+    printf '%s\n' "$result" > "$root/transaction.json"
+    after=$(git -C "$repo" rev-parse HEAD) || return 1
+    tx_json_assert "$result" '.deps_outdated_before==1 and (.dependencies|length)==1' "$mode uses actual pip discovery in the normal CLI"
+    if [[ "$mode" == python-success ]]; then
+        assert_equals 0 "$rc" 'Native Python discovery, install, tests and promotion complete'
+        tx_json_assert "$result" '.deps_updated==1 and .dependencies[0].dependency_scope=="direct-requirements" and .dependencies[0].transitive_lock==false and .dependencies[0].lockfile_changed==false' 'Python success describes requirements evidence without inventing a lockfile'
+        tx_json_assert "$result" '.dependencies[0].installed.actual_version=="1.1.0" and .dependencies[0].installed.resolved_packages["ru-fixture-leaf"].version=="1.0.0" and .dependencies[0].version_evidence=="pip-install-report-and-installed-metadata"' 'Native report and installed metadata include the requested version and transitive resolution'
+        assert_equals requirements.txt "$(git -C "$repo" diff --name-only "$before" "$after")" 'Only the selected requirements edit enters the original repository'
+        assert_equals "$before" "$(git -C "$repo" rev-parse HEAD^)" 'Python promotion retains exactly one validated commit'
+        assert_equals "$after" "$(jq -r .head "$root/python-tested")" 'Host tests exercised the exact promoted commit'
+        environment=$(jq -r '.dependencies[0].installed.environment' <<< "$result") || return 1
+        assert_success 'The native CLI streamed a requirements snapshot larger than one exec argument' test \
+            "$(wc -c < "${environment%/*}/dependency-before.json")" -gt 131072
+    else
+        assert_not_equals 0 "$rc" "$mode returns a failed CLI result"
+        assert_equals "$before" "$after" "$mode preserves the original branch"
+        tx_json_assert "$result" '.deps_updated==0' "$mode cannot count an unverified Python update"
+        if [[ "$mode" == python-test-tamper ]]; then
+            tx_json_assert "$result" '.dependencies[0].error_code=="post_test_dependency_changed"' 'Post-test Python metadata drift is detected independently'
+        fi
+    fi
+    assert_equals 1.0.0 "$(python3 -I -c 'import ru_fixture_alpha; print(ru_fixture_alpha.__version__)')" 'The original activated project environment keeps its baseline package'
+    assert_file_not_exists "$root/received-updates" 'The no-push Python CLI does not publish to its receiver'
+    if [[ "$mode" == python-success ]]; then
+        local dep_update_python_context dependency_python_env request installed
+        dep_update_python_context="$(jq -r .evidence_dir <<< "$result")/python-context.json"
+        ln -s "${environment%/*}" "$root/linked-artifacts" || return 1
+        dependency_python_env="$root/linked-artifacts/python-environment"
+        request=$(jq -c '.dependencies[0] | {manager,name,latest:.requested_version}' <<< "$result")
+        rc=0
+        installed=$(dep_update_verify_installed "$repo" "$request" "$(cat "${environment%/*}/dependency-after.json")") || rc=$?
+        assert_equals 0 "$rc" 'Native Python validation accepts a logical TMPDIR parent and verifies its physical environment'
+        printf '\n[install]\nno-deps = true\n' >> "$repo/.venv/pip.conf"
+        rc=0; dep_update_repo_matches "$repo" "$after" refs/heads/main "" "$((SECONDS+10))" "${environment%/*}" || rc=$?
+        assert_not_equals 0 "$rc" 'An ignored original pip configuration change blocks subsequent promotion checks'
+        assert_file_contains "${environment%/*}/python-scope.stderr" 'Python updates cannot use pip installation override no-deps' 'Original configuration drift is checked by the native Python scope adapter'
+    fi
+    [[ "$TF_ASSERTIONS_FAILED" -eq "$failures_before" ]]
+}
+
+test_dep_transaction_python_scope_deadline() {
+    local root repo candidate before index_before config_before requirements_before rc elapsed started child child_state
+    local failures_before=$TF_ASSERTIONS_FAILED dep_update_python_context ai_session_worker_active=false
+    local TX_SCOPE_ROOT TX_SCOPE_REAL_PYTHON PATH="$TX_ORIGINAL_PATH" PIP_CONFIG_FILE=/dev/null
+    local PIP_TARGET="" PIP_PREFIX="" PIP_USER=false PYTHONPATH="" PYTHONHOME=""
+    unset PIP_TARGET PIP_PREFIX
+    TX_SCOPE_REAL_PYTHON=$(command -v python3) || return 1
+    root=$(mktemp -d /tmp/ru-python-scope.XXXXXX) || return 1
+    TX_SCOPE_ROOT="$root"; repo="$root/project"; candidate="$root/candidate"
+    mkdir -p "$repo" "$root/bin" "$root/evidence" || return 1
+    printf 'Retained Python scope deadline fixture: %s\n' "$root" >&2
+    printf '# Preserve every requirements byte\nru-fixture-alpha==1.0.0\n' > "$repo/requirements.txt"
+    git -C "$repo" init -q -b main || return 1
+    git -C "$repo" config user.name 'RU Python scope fixture' || return 1
+    git -C "$repo" config user.email fixture@example.invalid || return 1
+    git -C "$repo" add requirements.txt || return 1
+    git -C "$repo" commit -qm 'Python scope baseline' || return 1
+    before=$(git -C "$repo" rev-parse HEAD) || return 1
+    git clone -q --local --no-hardlinks -- "$repo" "$candidate" || return 1
+    # Run the actual Python adapter, changing only its executable identity so
+    # its native pip config subprocess returns through this controlled shim.
+    cat > "$root/bin/python3" <<'PYTHON'
+#!/usr/bin/env bash
+set -uo pipefail
+if [[ "$#" -eq 5 && "$1" == -I && "$2" == -m && "$3" == pip && "$4" == config && "$5" == list ]]; then
+    if [[ -f "$TX_SCOPE_ROOT/block-config" ]]; then
+        printf '%s\n' "$PWD" > "$TX_SCOPE_ROOT/native-scope-entered"
+        sleep 8 &
+        child=$!
+        printf '%s\n' "$child" > "$TX_SCOPE_ROOT/scope.child"
+        trap 'wait "$child" 2>/dev/null; exit 143' TERM INT
+        wait "$child" || exit "$?"
+        printf 'Native config escaped its deadline\n' > "$TX_SCOPE_ROOT/native-scope-completed"
+    fi
+    exec "$TX_SCOPE_REAL_PYTHON" "$@"
+fi
+if [[ "$#" -ge 3 && "$1" == -I && "$2" == -c ]]; then
+    exec "$TX_SCOPE_REAL_PYTHON" -I -c '
+import sys
+program = sys.argv[2]
+sys.executable = sys.argv[1]
+sys.argv = [sys.argv[1]] + sys.argv[3:]
+exec(compile(program, "<ru-python-scope-fixture>", "exec"))
+' "$0" "$3" "${@:4}"
+fi
+exec "$TX_SCOPE_REAL_PYTHON" "$@"
+PYTHON
+    chmod +x "$root/bin/python3" || return 1
+    PATH="$root/bin:$TX_ORIGINAL_PATH"
+    export TX_SCOPE_ROOT TX_SCOPE_REAL_PYTHON PATH PIP_CONFIG_FILE PIP_USER PYTHONPATH PYTHONHOME
+    dep_update_python_context="$root/python-context.json"
+    dep_update_pip_context "$repo" "$dep_update_python_context" > "$root/context.stdout" 2> "$root/context.stderr" || return 1
+    assert_equals "$repo" "$(jq -r .repo "$dep_update_python_context")" 'Python scope context identifies the original physical checkout'
+    rc=0
+    dep_update_repo_matches "$repo" "$before" refs/heads/main "" "$((SECONDS+10))" "$root/evidence" || rc=$?
+    assert_equals 0 "$rc" 'The actual original Python scope check passes before native config is blocked'
+    index_before=$(git -C "$repo" hash-object .git/index) || return 1
+    config_before=$(git -C "$repo" hash-object .git/config) || return 1
+    requirements_before=$(git -C "$repo" hash-object requirements.txt) || return 1
+    printf 'block native configuration\n' > "$root/block-config"
+    rc=0
+    dep_update_repo_matches "$candidate" "$before" refs/heads/main || rc=$?
+    assert_equals 0 "$rc" 'Candidate Python scope checks do not require an original-configuration inspection budget'
+    assert_file_not_exists "$root/native-scope-entered" 'Candidate checks do not re-query the original pip sources'
+    rc=0; started=$SECONDS
+    dep_update_repo_matches "$repo" "$before" refs/heads/main "" "$((SECONDS+2))" "$root/evidence" || rc=$?
+    elapsed=$((SECONDS-started))
+    assert_equals 124 "$rc" 'A hanging original Python source-config check propagates the total deadline'
+    assert_true "[[ $elapsed -lt 6 ]]" 'The scope watchdog returns before the blocked native command can finish'
+    assert_file_exists "$root/native-scope-entered" 'The actual Python scope helper reaches its native pip config subprocess'
+    if [[ -f "$root/native-scope-entered" ]]; then
+        assert_equals "$repo" "$(cat "$root/native-scope-entered")" 'Native source inspection runs in the original physical checkout'
+    fi
+    assert_file_exists "$root/scope.child" 'The native configuration fixture started its real owned child'
+    if [[ -f "$root/scope.child" ]]; then
+        child=$(cat "$root/scope.child")
+        child_state=$(ps -o stat= -p "$child" 2>/dev/null || true)
+        assert_true "[[ -z '$child_state' || '$child_state' == Z* ]]" 'The scope deadline stops its owned native child'
+    fi
+    assert_file_not_exists "$root/native-scope-completed" 'Expired native configuration cannot finish after refusal'
+    assert_equals "$before" "$(git -C "$repo" rev-parse HEAD)" 'Scope timeout preserves the original HEAD'
+    assert_equals refs/heads/main "$(git -C "$repo" symbolic-ref --quiet HEAD)" 'Scope timeout preserves the original branch'
+    assert_equals "$index_before" "$(git -C "$repo" hash-object .git/index)" 'Scope timeout preserves the original index bytes'
+    assert_equals "$config_before" "$(git -C "$repo" hash-object .git/config)" 'Scope timeout preserves the original Git configuration'
+    assert_equals "$requirements_before" "$(git -C "$repo" hash-object requirements.txt)" 'Scope timeout preserves every original requirements byte'
+    assert_equals "" "$(git -C "$repo" status --porcelain)" 'Scope timeout creates no original checkout changes'
+    [[ "$TF_ASSERTIONS_FAILED" -eq "$failures_before" ]]
+}
+
+test_dep_transaction_native_pip() {
+    local mode failures=0
+    for mode in python-success python-test-failure python-test-tamper; do
+        tx_native_pip_case "$mode" || ((failures+=1))
+    done
+    [[ "$failures" -eq 0 ]]
+}
+
 if [[ -z "$TX_REAL_NPM" ]] || ! command -v node >/dev/null 2>&1; then
     printf 'npm and node are required for dependency transaction tests\n' >&2
     exit 1
@@ -506,6 +759,8 @@ if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
         run_test test_dep_transaction_deadlines_and_rejected_publication
         run_test test_dep_transaction_git_environment
         run_test test_dep_transaction_native_npm
+        run_test test_dep_transaction_native_pip
+        run_test test_dep_transaction_python_scope_deadline
     fi
     print_results
 fi

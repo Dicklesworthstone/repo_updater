@@ -2949,9 +2949,24 @@ Activate the project’s `.venv` first if it has one. If any index is unavailabl
 the scan returns a failure for the project.
 Epoch and major-release increases are included with `--major`. Constraints,
 includes, hashes, extras, markers, ranges, direct URLs, competing manifests, and
-conflicting pins need a project-specific scan. Python results are available in
-`dep-update --dry-run`. Automatic Python updates require a lockfile verification
-adapter and currently return `unsupported_update` before agent work starts.
+conflicting pins need a project-specific scan. Automatic updates support the
+same standalone exact pins with pip 23.0 or newer and Python virtual environment
+support. Each candidate installs into a fresh environment owned by RU. Host
+tests use that environment through `PATH`, `VIRTUAL_ENV` and Python module
+execution, and RU verifies the installed distributions again after the tests.
+The original activated environment keeps its installed packages.
+
+Python updates preserve the active interpreter and its pip sources, including
+environment variables, user/site configuration, and relative local
+`find-links` directories. Source settings are captured before agent work and
+checked again before promotion. Installation-routing overrides such as
+`target`, `prefix` and `user`, cross-platform resolution, external constraints,
+and options that disable dependency validation require manual handling.
+Receipts identify `dependency_scope: "direct-requirements"` and
+`transitive_lock: false`. A requirements edit is verified separately from pip's
+version-1 installation report, archive digests, resolved transitive packages,
+`pip inspect` metadata and `pip check`. The resolution report describes the
+packages installed for that attempt.
 
 An actual update requires a successfully detected, nonempty test command or
 an explicit `--test-cmd`. Failed detection and blank commands fail the repository
@@ -2969,6 +2984,7 @@ Discovery support and automatic update verification are separate contracts:
 | Cargo | A direct member/kind/platform dependency resolved by `cargo metadata --locked --offline`. Only lockfile updates within existing manifest requirements are accepted; tracked Cargo manifests stay unchanged. The required resolution must already be available to the offline reader. |
 | Go | A root module with tracked `go.mod` and `go.sum`, an unambiguous native read-only module graph, and target archive/module checksums. Workspaces and replacement-based resolutions require manual handling. |
 | Composer | One direct locked package with native manifest/lock validation and the standard `vendor` layout. Installed package metadata must agree with the requested package and locked version. |
+| pip | Standalone tracked root `requirements.txt` containing exact direct pins. Only the selected pin can change, preserving all other file content. A fresh owned virtual environment, native pip installation report, archive hashes, installed distribution metadata and dependency checks verify the requested package and its resolved dependencies. |
 
 Unrelated direct dependencies and manifest settings must remain unchanged.
 The target requirement may remain unchanged when its range already permits the

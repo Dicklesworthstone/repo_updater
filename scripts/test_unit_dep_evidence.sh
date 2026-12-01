@@ -354,6 +354,44 @@ test_dep_evidence_controlled_composer_go() {
     unset -f go
 }
 
+test_dep_evidence_python_pins() {
+    local root repo before after result request rc bad
+    root=$(mktemp -d /tmp/ru-python-pins.XXXXXX) || return 1
+    repo="$root/project"
+    mkdir "$repo" || return 1
+    printf '# Retain comments and whitespace\r\n  Demo_Pkg == 1.0.0  # selected\r\nother==2.0.0\r\n' > "$repo/requirements.txt"
+    evidence_git_init "$repo" || return 1
+    request='{"manager":"pip","name":"demo-pkg","current":"1.0.0","latest":"1.1.0"}'
+    printf '[pytest]\n' > "$repo/pytest.ini"
+    assert_equals 'python -m pytest' "$(detect_test_command "$repo" pip)" 'Automatic Python test detection selects the owned interpreter'
+    result=$(jq -cn --argjson request "$request" '{status:"ok",failed_managers:0,results:[{manager:"pip",status:"ok",outdated:[$request]}]}')
+    assert_equals 'python -m pytest' "$(detect_dep_update_test_command "$repo" "$result")" 'Dependency test selection admits the Python manager'
+    before=$(dep_update_snapshot "$repo" "$request") || return 1
+    evidence_json_assert "$before" '.dependency_scope=="direct-requirements" and .transitive_lock==false and .lockfile_path==null and .resolution==null' 'Python baseline reports direct pin evidence without a transitive lock'
+    printf '# Retain comments and whitespace\r\n  Demo_Pkg == 1.1.0  # selected\r\nother==2.0.0\r\n' > "$repo/requirements.txt"
+    after=$(dep_update_snapshot "$repo" "$request") || return 1
+    rc=0; result=$(dep_update_verify "$before" "$after" "$request") || rc=$?
+    assert_equals 0 "$rc" 'The exact requested version can change while all other requirements bytes remain'
+    evidence_json_assert "$result" '.actual_version=="1.1.0" and .manifest_changed and .lockfile_changed==false and .transitive_lock==false' 'Pin verification retains its narrow evidence scope'
+    printf '# Changed unrelated comment\r\n  Demo_Pkg == 1.1.0  # selected\r\nother==2.0.0\r\n' > "$repo/requirements.txt"
+    after=$(dep_update_snapshot "$repo" "$request") || return 1
+    rc=0; result=$(dep_update_verify "$before" "$after" "$request") || rc=$?
+    assert_not_equals 0 "$rc" 'Changing unrelated requirements text is refused'
+    printf '# Retain comments and whitespace\r\n  Demo_Pkg == 1.1.0  # selected\r\nother==3.0.0\r\n' > "$repo/requirements.txt"
+    after=$(dep_update_snapshot "$repo" "$request") || return 1
+    rc=0; result=$(dep_update_verify "$before" "$after" "$request") || rc=$?
+    assert_not_equals 0 "$rc" 'Changing a second direct Python pin is refused'
+    for bad in 'demo-pkg>=1.0.0' 'demo-pkg[extra]==1.0.0' 'demo-pkg==1.0.0; python_version>="3.8"' '-e git+https://example.invalid/repo' '-r other.txt'; do
+        printf '%s\n' "$bad" > "$repo/requirements.txt"
+        rc=0; result=$(dep_update_snapshot "$repo" "$request") || rc=$?
+        assert_not_equals 0 "$rc" "Unsupported Python requirement is refused: $bad"
+    done
+    printf 'demo-pkg==1.0.0\n' > "$repo/requirements.txt"
+    printf '[project]\nname="competing"\n' > "$repo/pyproject.toml"
+    rc=0; result=$(dep_update_snapshot "$repo" "$request") || rc=$?
+    assert_not_equals 0 "$rc" 'An ignored competing manifest cannot gain standalone pin ownership'
+}
+
 main() {
     log_suite_start 'Dependency update evidence'
     run_test test_dep_evidence_npm
@@ -362,6 +400,7 @@ main() {
     run_test test_dep_evidence_reader_mutation
     run_test test_dep_evidence_native_cargo
     run_test test_dep_evidence_controlled_composer_go
+    run_test test_dep_evidence_python_pins
     print_results
 }
 
