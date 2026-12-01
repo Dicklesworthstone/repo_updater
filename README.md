@@ -1090,6 +1090,13 @@ ru sync --restart
 3. **Safe resume** — On `--resume`, already-completed repos are skipped
 4. **Clean restart** — `--restart` clears state and processes all repos fresh
 
+`--dry-run` preserves saved progress, Git state, configuration and checkpoint
+locks. `--resume --dry-run` previews the remaining selection when configuration
+and execution options match the saved run. Use the same options, such as
+`--clone-only`, as the intended resume. Changed options trigger the same full
+recheck and warning as an actual resume. `--restart --dry-run` previews all
+configured repositories while retaining the existing checkpoint.
+
 **State file contents:**
 ```json
 {

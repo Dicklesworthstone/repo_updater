@@ -1437,6 +1437,79 @@ test_sync_refuses_inherited_git_routing() {
     e2e_cleanup
 }
 
+test_sync_previews_preserve_pending_run() {
+    sync_test_setup
+    create_test_remote preview completed 1
+    configure_ru_repos preview/completed preview/pending
+    sync_test_finalize_mock
+    run_ru_sync --clone-only --json
+    assert_equals 1 "$RU_EXIT_CODE" "An unavailable clone leaves a real pending sync"
+    local state="$XDG_STATE_HOME/ru/sync_state.json" good="$RU_PROJECTS_DIR/completed"
+    assert_equals "$good" "$(jq -r '.completed | join(",")' "$state")" "The real run records the cloned checkout"
+    assert_equals "$RU_PROJECTS_DIR/pending" "$(jq -r '.pending | join(",")' "$state")" "The real run records the unavailable checkout"
+    cp "$state" "$E2E_TEMP_DIR/original-checkpoint"
+    printf 'preserved completed work\n' > "$good/local-work"
+    create_test_remote preview pending 1
+    sync_test_finalize_mock
+    cp -a "$RU_PROJECTS_DIR" "$E2E_TEMP_DIR/projects-before"
+    cp -a "$XDG_CONFIG_HOME" "$E2E_TEMP_DIR/config-before"
+
+    local mode expected_count expected_code lock="$XDG_STATE_HOME/ru/sync.lock"
+    local -a options=()
+    for mode in resume restart ordinary interrupted changed active_lock stale_lock; do
+        # Each probe gets the original failed-run receipt so a destructive
+        # baseline preview cannot invalidate the remaining independent probes.
+        cp "$E2E_TEMP_DIR/original-checkpoint" "$state"
+        options=(--clone-only --dry-run)
+        expected_count=2
+        expected_code=0
+        case "$mode" in
+            resume|active_lock|stale_lock) options+=(--resume); expected_count=1 ;;
+            restart) options+=(--restart) ;;
+            interrupted) jq '.status="in_progress"' "$E2E_TEMP_DIR/original-checkpoint" > "$state" ;;
+            changed) options=(--resume --dry-run); expected_code=2 ;;
+        esac
+        if [[ "$mode" == active_lock || "$mode" == stale_lock ]]; then
+            mkdir "$lock"
+            if [[ "$mode" == active_lock ]]; then printf '%s\n' "$$" > "$lock/owner"
+            else printf '2147483647\n' > "$lock/owner"; fi
+        fi
+        cp -a "$XDG_STATE_HOME" "$E2E_TEMP_DIR/state-before-$mode"
+        run_ru_sync "${options[@]}" --json
+        assert_equals "$expected_code" "$RU_EXIT_CODE" "$mode previews the requested work without acquiring a checkpoint lock"
+        assert_equals "$expected_count" "$(jq -r '.data.repos | length' <<< "$RU_STDOUT")" "$mode previews the correct repository selection"
+        if [[ "$expected_count" == 1 ]]; then
+            assert_equals preview/pending "$(jq -r '.data.repos[0].name' <<< "$RU_STDOUT")" "$mode previews only the saved pending target"
+        fi
+        if [[ "$mode" == changed ]]; then
+            assert_contains "$RU_STDERR" "options changed" "Changed execution options disclose a full recheck"
+        fi
+        assert_true "cmp -s '$E2E_TEMP_DIR/state-before-$mode/ru/sync_state.json' '$state'" "$mode preserves the checkpoint bytes"
+        assert_true "diff -r '$E2E_TEMP_DIR/state-before-$mode' '$XDG_STATE_HOME' >/dev/null" "$mode preserves all state and lock contents"
+        assert_true "diff -r '$E2E_TEMP_DIR/projects-before' '$RU_PROJECTS_DIR' >/dev/null" "$mode leaves checkout bytes, refs and index intact"
+        assert_true "diff -r '$E2E_TEMP_DIR/config-before' '$XDG_CONFIG_HOME' >/dev/null" "$mode leaves configuration intact"
+        [[ ! -d "$lock" ]] || mv "$lock" "$E2E_TEMP_DIR/preserved-$mode-lock"
+    done
+    cp "$E2E_TEMP_DIR/original-checkpoint" "$state"
+    run_ru_sync --resume --clone-only --json
+    assert_equals 0 "$RU_EXIT_CODE" "The original failed run still resumes after all previews"
+    assert_equals preview/pending "$(jq -r '.data.repos | map(.name) | join(",")' <<< "$RU_STDOUT")" "Execution handles exactly the original pending clone"
+    assert_equals "$(git -C "${REMOTE_REGISTRY[preview/pending]}" rev-parse HEAD)" \
+        "$(git -C "$RU_PROJECTS_DIR/pending" rev-parse HEAD)" "Actual resume clones the requested remote commit"
+    assert_equals 'preserved completed work' "$(cat "$good/local-work")" "Actual resume preserves completed local work"
+    assert_true "[[ ! -e '$state' ]]" "Only real successful execution retires the checkpoint"
+
+    local fresh_config="$E2E_TEMP_DIR/preview-config" fresh_projects="$E2E_TEMP_DIR/preview-projects"
+    local fresh_state="$E2E_TEMP_DIR/preview-state" code=0
+    RU_CONFIG_DIR="$fresh_config" RU_PROJECTS_DIR="$fresh_projects" XDG_STATE_HOME="$fresh_state" \
+        "$RU_SCRIPT" sync preview/pending --dry-run --json > "$E2E_TEMP_DIR/fresh-preview.json" 2> "$E2E_TEMP_DIR/fresh-preview.stderr" || code=$?
+    assert_equals 0 "$code" "A first-run positional preview succeeds without initialization"
+    assert_equals dry_run "$(jq -r '.data.repos[0].status' "$E2E_TEMP_DIR/fresh-preview.json")" "The first-run preview reports the proposed clone"
+    assert_true "[[ ! -e '$fresh_config' && ! -e '$fresh_projects' && ! -e '$fresh_state' ]]" "First-run preview creates no configuration, projects or persistent state"
+    e2e_preserve_on_failure
+    e2e_cleanup
+}
+
 test_serial_sync_requires_worker_receipts() {
     sync_test_setup
     configure_ru_repos receipt/a receipt/b
@@ -1588,6 +1661,7 @@ test_resume_rechecks_changed_pin_and_clone_mode() {
 log_suite_start "E2E Tests: Sync Workflow Scenarios (bd-h0m0)"
 
 run_test test_sync_refuses_inherited_git_routing
+run_test test_sync_previews_preserve_pending_run
 run_test test_serial_sync_requires_worker_receipts
 run_test test_failed_sync_resumes_only_pending_repos
 run_test test_parallel_interruption_checkpoints_completed_work

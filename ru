@@ -13511,16 +13511,19 @@ cmd_sync() {
     local start_time
     start_time=$(date +%s)
 
-    # Auto-init on first run
-    if [[ ! -d "$RU_CONFIG_DIR" ]]; then
-        log_info "First run detected. Initializing configuration..."
-        ensure_config_exists >/dev/null
-        log_success "Created configuration at: $RU_CONFIG_DIR"
-        echo "" >&2
+    if [[ "$DRY_RUN" == true ]]; then
+        # Reading cached Git state must not refresh its on-disk index either.
+        local -x GIT_OPTIONAL_LOCKS=0
+    else
+        # Auto-init and destination creation belong to an executing sync.
+        if [[ ! -d "$RU_CONFIG_DIR" ]]; then
+            log_info "First run detected. Initializing configuration..."
+            ensure_config_exists >/dev/null
+            log_success "Created configuration at: $RU_CONFIG_DIR"
+            echo "" >&2
+        fi
+        ensure_dir "$PROJECTS_DIR"
     fi
-
-    # Ensure projects directory exists
-    ensure_dir "$PROJECTS_DIR"
 
     # Check for positional arguments (ad-hoc repos)
     if [[ ${#ARGS[@]} -gt 0 ]]; then
@@ -13575,21 +13578,25 @@ cmd_sync() {
     fi
 
     local state_lock="$RU_STATE_DIR/sync.lock" lock_owner
-    ensure_dir "$RU_STATE_DIR" || return 3
-    if [[ -f "$state_lock/owner" ]] && IFS= read -r lock_owner < "$state_lock/owner" &&
-       [[ "$lock_owner" =~ ^[1-9][0-9]*$ ]] && ! kill -0 "$lock_owner" 2>/dev/null; then
-        dir_lock_release "$state_lock" || true
+    if [[ "$DRY_RUN" != true ]]; then
+        ensure_dir "$RU_STATE_DIR" || return 3
+        if [[ -f "$state_lock/owner" ]] && IFS= read -r lock_owner < "$state_lock/owner" &&
+           [[ "$lock_owner" =~ ^[1-9][0-9]*$ ]] && ! kill -0 "$lock_owner" 2>/dev/null; then
+            dir_lock_release "$state_lock" || true
+        fi
+        if ! dir_lock_try_acquire "$state_lock"; then
+            log_error "Another sync owns the checkpoint in $RU_STATE_DIR"
+            [[ "$JSON_OUTPUT" != true ]] || emit_structured "$(build_json_envelope sync '{"error":{"reason":"sync_in_progress"}}' '{"exit_code":5}')"
+            return 5
+        fi
+        SYNC_OWNED_LOCK="$state_lock"
     fi
-    if ! dir_lock_try_acquire "$state_lock"; then
-        log_error "Another sync owns the checkpoint in $RU_STATE_DIR"
-        [[ "$JSON_OUTPUT" != true ]] || emit_structured "$(build_json_envelope sync '{"error":{"reason":"sync_in_progress"}}' '{"exit_code":5}')"
-        return 5
-    fi
-    SYNC_OWNED_LOCK="$state_lock"
     local resumed=0 pool_rc=0
     # Bind completion receipts to the resolved list, destination and requested work.
+    # A preview must compare the corresponding execution options, so --dry-run
+    # alone does not invalidate completions from a saved real run.
     local sync_snapshot_hash
-    sync_snapshot_hash=$(printf '%s\0' "$configured_repos" "$PROJECTS_DIR" "$LAYOUT" "$CLONE_ONLY" "$PULL_ONLY" "$DRY_RUN" "$FETCH_REMOTES" "$AUTOSTASH" "$UPDATE_STRATEGY" | cksum) || return 3
+    sync_snapshot_hash=$(printf '%s\0' "$configured_repos" "$PROJECTS_DIR" "$LAYOUT" "$CLONE_ONLY" "$PULL_ONLY" false "$FETCH_REMOTES" "$AUTOSTASH" "$UPDATE_STRATEGY" | cksum) || return 3
 
     # Resume support: check for interrupted sync
     SYNC_COMPLETED=()
@@ -13599,7 +13606,11 @@ cmd_sync() {
         if [[ "$SYNC_STATUS" == in_progress || ( "$SYNC_STATUS" == failed && "$RESUME" == true ) ]]; then
             if [[ "$RESTART" == "true" ]]; then
                 # User wants to start fresh
-                log_info "Discarding interrupted sync state..."
+                if [[ "$DRY_RUN" == true ]]; then
+                    log_info "Dry run: previewing a fresh sync while retaining the interrupted run"
+                else
+                    log_info "Discarding interrupted sync state..."
+                fi
                 SYNC_COMPLETED=()
                 SYNC_RUN_ID=""
                 pending_repos=("${repos[@]}")
@@ -13625,6 +13636,9 @@ cmd_sync() {
                         pending_repos+=("$repo_spec")
                     fi
                 done
+            elif [[ "$DRY_RUN" == true ]]; then
+                log_info "Dry run: previewing configured repositories while retaining the interrupted run"
+                pending_repos=("${repos[@]}")
             else
                 # State exists but no flag - warn user
                 log_warn "Interrupted sync detected from ${SYNC_RUN_ID}"
@@ -13661,7 +13675,7 @@ cmd_sync() {
 
     # Initialize pending repos array for state tracking (use local_path for unique ID)
     SYNC_PENDING=()
-    if [[ ${#pending_repos[@]} -gt 0 ]]; then
+    if [[ "$DRY_RUN" != true && ${#pending_repos[@]} -gt 0 ]]; then
         for repo_spec in "${pending_repos[@]}"; do
             local url branch custom_name local_path repo_id
             if ! resolve_repo_spec "$repo_spec" "$PROJECTS_DIR" "$LAYOUT" url branch custom_name local_path repo_id; then
@@ -13689,7 +13703,9 @@ cmd_sync() {
     if (( resumed > 0 )); then
         log_info "Syncing $pending_count repositories ($resumed already completed)..."
     fi
-    run_parallel_sync pending_repos "${PARALLEL:-1}" || pool_rc=$?
+    local checkpoint=true
+    [[ "$DRY_RUN" != true ]] || checkpoint=false
+    run_parallel_sync pending_repos "${PARALLEL:-1}" "$checkpoint" || pool_rc=$?
 
     echo "" >&2
 
@@ -13717,14 +13733,20 @@ cmd_sync() {
     if (( pool_rc != 0 )); then rc=$pool_rc; fi
     if [[ "$SYNC_INTERRUPTED" == true ]]; then
         rc=5
-    elif [[ "$rc" -eq 0 ]]; then
-        cleanup_sync_state
-    else
-        if ! save_sync_state "failed" SYNC_COMPLETED SYNC_PENDING; then
-            log_error "The incomplete sync checkpoint could not be saved"
-            rc=3
+    fi
+    if [[ "$DRY_RUN" == true ]]; then
+        # The EXIT handler must not suggest a new checkpoint for a preview.
+        SYNC_INTERRUPTED=false
+    elif [[ "$SYNC_INTERRUPTED" != true ]]; then
+        if [[ "$rc" -eq 0 ]]; then
+            cleanup_sync_state
         else
-            log_warn "Incomplete sync retained; use ru sync --resume after resolving failures"
+            if ! save_sync_state "failed" SYNC_COMPLETED SYNC_PENDING; then
+                log_error "The incomplete sync checkpoint could not be saved"
+                rc=3
+            else
+                log_warn "Incomplete sync retained; use ru sync --resume after resolving failures"
+            fi
         fi
     fi
 
