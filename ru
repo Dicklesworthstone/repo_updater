@@ -18855,14 +18855,6 @@ handle_session_complete() {
             HANDLE_SESSION_LAST_OUTCOME="invalid_identity"
             return 1
         fi
-        local assigned_items reviewed_items
-        assigned_items=$(printf '%s\n' "${ORCH_REPO_ITEMS[$repo_id]}" | awk -F'|' '{print $2 "#" $3}' | LC_ALL=C sort) || return 1
-        reviewed_items=$(jq -r '.items[] | "\(.type)#\(.number)"' "$final_plan" | LC_ALL=C sort) || return 1
-        if [[ "$reviewed_items" != "$assigned_items" ]]; then
-            HANDLE_SESSION_LAST_OUTCOME="item_mismatch"
-            log_error "Final plan does not cover the assigned review items for $repo_id"
-            return 1
-        fi
     fi
 
     if [[ -n "$wt_path" && -d "$wt_path" ]]; then
@@ -18885,7 +18877,16 @@ handle_session_complete() {
                     fi
                 fi
 
-                if [[ "$identity_ok" == "true" ]]; then
+                local assigned_items reviewed_items
+                if [[ "$identity_ok" != "true" ]]; then
+                    log_warn "Session $session_id produced plan failing identity binding"
+                    outcome="invalid_identity"
+                elif ! assigned_items=$(printf '%s\n' "${ORCH_REPO_ITEMS[$repo_id]}" | awk -F'|' '{print $2 "#" $3}' | LC_ALL=C sort) ||
+                     ! reviewed_items=$(jq -r '.items[] | "\(.type)#\(.number)"' "$plan_file" | LC_ALL=C sort) ||
+                     [[ "$reviewed_items" != "$assigned_items" ]]; then
+                    log_error "Final plan does not cover the assigned review items for $repo_id"
+                    outcome="item_mismatch"
+                else
                     local jq_items=".items | length"
                     local jq_issues="[.items[]? | select(.type == \"issue\")] | length"
                     local jq_prs="[.items[]? | select(.type == \"pr\")] | length"
@@ -18897,9 +18898,6 @@ handle_session_complete() {
                     [[ "$prs_count" =~ ^[0-9]+$ ]] || prs_count=0
                     log_info "Session $session_id completed: $items_count items reviewed"
                     outcome="success"
-                else
-                    log_warn "Session $session_id produced plan failing identity binding"
-                    outcome="invalid_identity"
                 fi
             else
                 log_warn "Session $session_id produced invalid plan: ${validation:-unknown error}"
@@ -19568,7 +19566,7 @@ review_orchestration_init() {
     local n_pending=${#ORCH_PENDING_REPOS[@]}
     while (( idx < n_pending )); do
         repo_id="${ORCH_PENDING_REPOS[$idx]}"
-        update_review_state ".repos[\"$repo_id\"] = {\"status\": \"pending\", \"started_at\": null}"
+        update_review_state ".repos[\"$repo_id\"] = {\"run_id\": \"$REVIEW_RUN_ID\", \"status\": \"pending\", \"started_at\": null}"
         idx=$((idx + 1))
     done
 
@@ -26309,7 +26307,7 @@ build_review_completion_json() {
     fi
 
     local repos_reviewed=0
-    local items_processed=${#items[@]}
+    local items_processed=0
     local items_fixed=0 items_skipped=0 items_needs_info=0 commits_created=0
     local questions_asked="${COST_BUDGET_QUESTIONS_ASKED:-0}"
     [[ "$questions_asked" =~ ^[0-9]+$ ]] || questions_asked=0
@@ -26329,7 +26327,7 @@ build_review_completion_json() {
 
         if [[ "$state_has_repos" -gt 0 ]]; then
             local jq_build_repos="
-                .repos // {} | with_entries(
+                .repos // {} | with_entries(select(.value.run_id == \$run or .value.last_review_run_id == \$run) |
                     .value = {
                         status: (.value.status // \"unknown\"),
                         outcome: (.value.outcome // null),
@@ -26338,16 +26336,16 @@ build_review_completion_json() {
                     }
                 )
             "
-            repos_json=$(jq -c "$jq_build_repos" "$state_file" 2>/dev/null || echo "{}")
-            local jq_comp_count="[.repos // {} | to_entries[] | select(.value.status == \"completed\")] | length"
-            repos_reviewed=$(jq -r "$jq_comp_count" "$state_file" 2>/dev/null || echo "0")
-            [[ "$repos_reviewed" =~ ^[0-9]+$ ]] || repos_reviewed=0
+            repos_json=$(jq -c --arg run "$run_id" "$jq_build_repos" "$state_file") || return 1
+            repos_reviewed=$(run_with_input "$repos_json" jq '[.[] | select(.status == "completed")] | length') || return 1
+            items_processed=$(run_with_input "$repos_json" jq '[.[] | select(.status == "completed") | .issues_reviewed + .prs_reviewed] | add // 0') || return 1
         fi
     fi
 
     # Fallback when called standalone without state file
     if [[ "$repos_reviewed" -eq 0 && "$repos_json" == "{}" && "$exit_code" -eq 0 ]]; then
         repos_reviewed=${#unique_repos[@]}
+        items_processed=${#items[@]}
     fi
 
     # Accumulate plan counts from worktrees when mapping exists
@@ -26359,6 +26357,7 @@ build_review_completion_json() {
         local jq_commits=".git.commits // [] | length"
         while IFS= read -r m_repo; do
             [[ -z "$m_repo" ]] && continue
+            run_with_input "$repos_json" jq -e --arg repo "$m_repo" '.[$repo].status == "completed"' >/dev/null || continue
             wt_path=$(jq -r --arg repo "$m_repo" ".[\$repo].worktree_path // \"\"" "$mapping_file" 2>/dev/null || echo "")
             plan_file="$wt_path/.ru/review-plan.json"
             if [[ -n "$wt_path" && -f "$plan_file" ]]; then
@@ -28190,7 +28189,7 @@ generate_review_prompt() {
     "  - git.base_ref: \"$base_ref\"" \
     "  - git.base_sha: \"$base_sha\"" \
     "  - git.commits: every candidate commit as an object with full sha and subject, in reverse topological order from base_sha to HEAD (empty array if none)" \
-    "  - items: array of type (issue/pr), positive integer number, title, priority, and decision (fix/skip/needs-info/closed)" \
+    "  - items: exactly one entry per assigned work item with its original type (issue/pr) and number, title, priority, and decision (fix/skip/needs-info/closed)" \
     "  - metadata.started_at and metadata.completed_at: ISO-8601 timestamps" \
     "  - metadata.model: your model id" \
     "  - metadata.driver: \"ntm\" or \"local\"" \

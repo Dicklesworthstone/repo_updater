@@ -138,7 +138,10 @@ write_valid_plan_for_repo() {
     local mapping_obj=""
     mapping_obj=$(jq --arg repo "$repo_id" ".[\$repo]" "$mapping_file")
     jq -n --arg run "$run_id" --arg repo "$repo_id" --arg path "$wt_path" --argjson mapping "$mapping_obj" \
-        "{schema_version:1,run_id:\$run,repo:\$repo,worktree_path:\$path,items:[{type:\"issue\",number:1,title:\"Issue 1\",priority:\"high\",decision:\"fix\",risk_level:\"low\"}],git:{branch:\$mapping.branch,base_ref:\$mapping.base_ref,base_sha:\$mapping.base_sha,commits:[]},metadata:{started_at:\"2026-10-13T10:00:00Z\",completed_at:\"2026-10-13T10:01:00Z\",model:\"controlled\",driver:\"local\"}}" \
+        "{schema_version:1,run_id:\$run,repo:\$repo,worktree_path:\$path,
+          items:[{type:\"issue\",number:42,title:\"Test issue\",priority:\"high\",decision:\"fix\",risk_level:\"low\"},
+                 {type:\"pr\",number:7,title:\"Test PR\",priority:\"low\",decision:\"skip\",risk_level:\"low\"}],
+          git:{branch:\$mapping.branch,base_ref:\$mapping.base_ref,base_sha:\$mapping.base_sha,commits:[]},metadata:{started_at:\"2026-10-13T10:00:00Z\",completed_at:\"2026-10-13T10:01:00Z\",model:\"controlled\",driver:\"local\"}}" \
         > "$wt_path/.ru/review-plan.json"
 }
 
@@ -278,9 +281,9 @@ TMUX
         touch "$NTM_MOCK_STATE_FILE.final"
         if [[ "$scenario" != replaced && "$scenario" != renamed ]]; then
             jq --arg attempt "$attempt" --arg mode "$scenario" \
-                '.metadata.review_attempt=$attempt | .items[0].number=42 |
+                '.metadata.review_attempt=$attempt |
                  if has("questions") then .questions[0] += {answered:true,answer:"yes",answered_at:"2026-10-13T10:01:00Z"} else . end |
-                 if $mode == "partial" then . else .items += [(.items[0] | .type="pr" | .number=7)] end' \
+                 if $mode == "partial" then .items |= .[:1] else . end' \
                 "$plan" > "$plan.next" && mv "$plan.next" "$plan"
             local token plan_blob candidate_head owned_session
             token=$(jq -r .completion_token "$wt/.ru/session.state")
@@ -449,21 +452,25 @@ if [[ "$LOCAL_REVIEW_MODE" == empty ]]; then
 fi
 mapping=$(dirname "$PWD")/mapping.json
 run_id=$(basename "$(dirname "$mapping")")
-jq -n --arg run "$run_id" --arg path "$PWD" --slurpfile m "$mapping" '
+jq -n --arg run "$run_id" --arg path "$PWD" --arg mode "$LOCAL_REVIEW_MODE" --slurpfile m "$mapping" '
     $m[0]["owner/repo0"] as $repo |
     {schema_version:1,run_id:$run,repo:"owner/repo0",worktree_path:$path,
-     items:[{type:"issue",number:1,title:"Fix",priority:"high",decision:"fix",risk_level:"low"}],
+     items:[{type:"issue",number:42,title:"Test issue",priority:"high",decision:"fix",risk_level:"low"},
+            {type:"pr",number:7,title:"Test PR",priority:"low",decision:"skip",risk_level:"low"}],
      git:{branch:$repo.branch,base_ref:$repo.base_ref,base_sha:$repo.base_sha,commits:[]},
-     metadata:{started_at:"2026-10-13T10:00:00Z",completed_at:"2026-10-13T10:01:00Z",model:"controlled",driver:"local"}}
+     metadata:{started_at:"2026-10-13T10:00:00Z",completed_at:"2026-10-13T10:01:00Z",model:"controlled",driver:"local"}} |
+    if $mode == "partial" then .items |= .[:1]
+    elif $mode == "substituted" then .items[1].type = "issue"
+    else . end
 ' > .ru/review-plan.json
 printf '%s\n' '{"type":"result","status":"success"}'
-[[ "$LOCAL_REVIEW_MODE" == success ]] || exit 17
+[[ "$LOCAL_REVIEW_MODE" != fail ]] || exit 17
 CLAUDE
     chmod +x "$E2E_MOCK_BIN/tmux" "$E2E_MOCK_BIN/claude"
 
     local mode rc run_id="" wt="" checkpoint="$RU_STATE_DIR/review/review-checkpoint.json"
     local -a args=(review --mode=local --parallel=1 --plan --json --non-interactive)
-    for mode in fail empty success; do
+    for mode in fail empty partial substituted success; do
         rc=0
         LOCAL_REVIEW_MODE="$mode" "$E2E_RU_SCRIPT" "${args[@]}" > "$E2E_LOG_DIR/$mode.out" 2> "$E2E_LOG_DIR/$mode.err" &
         wait_pid "$!" 45 || rc=$?
@@ -487,9 +494,16 @@ CLAUDE
                 assert_equals 'New attempt produced no plan' "$(cat "$wt/.ru/session.log")" "Only the retry's output appears in the current log"
                 assert_success "The earlier provider plan is preserved for inspection" bash -c '[[ -n "$(find "$1" -name review-plan.json.previous -print -quit)" ]]' _ "$wt/.ru"
                 ;;
+            partial|substituted)
+                assert_equals 1 "$rc" "A fresh $mode plan cannot complete the assigned review"
+                assert_equals item_mismatch "$(jq -r '.data.repos["owner/repo0"].outcome' "$E2E_LOG_DIR/$mode.out")" "Report preserves the assignment mismatch"
+                assert_equals '[0,0,0]' "$(jq -c '.data.summary | [.repos_reviewed,.items_processed,.items_fixed]' "$E2E_LOG_DIR/$mode.out")" "Rejected plans earn no repository, item or decision credit"
+                assert_equals '["owner/repo0"]' "$(jq -c '.pending_repos' "$checkpoint")" "Incomplete assignment remains resumable"
+                ;;
             success)
                 assert_equals 0 "$rc" "A subsequent retry with a fresh plan and successful provider exit completes"
                 assert_equals completed "$(jq -r '.data.repos["owner/repo0"].status' "$E2E_LOG_DIR/$mode.out")" "The recovered repository is marked complete"
+                assert_equals '[1,2,1,1]' "$(jq -c '.data.summary | [.repos_reviewed,.items_processed,.items_fixed,.items_skipped]' "$E2E_LOG_DIR/$mode.out")" "Only the final complete review contributes counts"
                 assert_file_not_exists "$checkpoint" "Recovery clears the checkpoint"
                 ;;
         esac
@@ -804,7 +818,8 @@ def write_plan_and_complete(run_id, mapping_path, repo_id):
         "run_id": run_id,
         "repo": repo_id,
         "worktree_path": wt,
-        "items": [{"type": "issue", "number": 1, "title": "Fix", "priority": "high", "decision": "fix", "risk_level": "low"}],
+        "items": [{"type": "issue", "number": 42, "title": "Test issue", "priority": "high", "decision": "fix", "risk_level": "low"},
+                  {"type": "pr", "number": 7, "title": "Test PR", "priority": "low", "decision": "skip", "risk_level": "low"}],
         "git": {"branch": mapping["branch"], "base_ref": mapping["base_ref"], "base_sha": mapping["base_sha"], "commits": []},
         "metadata": {"started_at": "2026-10-13T10:00:00Z", "completed_at": "2026-10-13T10:01:00Z", "model": "controlled", "driver": "local"},
     }
@@ -946,7 +961,10 @@ test_dashboard_pty_apply_and_bulk_apply_use_shared_engine() {
     mapping_obj=$(jq ".[\"owner/repo0\"]" "$mapping_file")
     mkdir -p "$wt_path/.ru"
     jq -n --arg run "$run_id" --arg path "$wt_path" --arg sha "$cand_sha1" --argjson mapping "$mapping_obj" \
-        "{schema_version:1,run_id:\$run,repo:\"owner/repo0\",worktree_path:\$path,items:[{type:\"issue\",number:1,title:\"Issue 1\",priority:\"high\",decision:\"fix\",risk_level:\"low\"}],git:{branch:\$mapping.branch,base_ref:\$mapping.base_ref,base_sha:\$mapping.base_sha,commits:[{sha:\$sha,message:\"candidate fix\",files:[\"fix.txt\"]}]},metadata:{started_at:\"2026-10-13T10:00:00Z\",completed_at:\"2026-10-13T10:01:00Z\",model:\"controlled\",driver:\"local\"}}" \
+        "{schema_version:1,run_id:\$run,repo:\"owner/repo0\",worktree_path:\$path,
+          items:[{type:\"issue\",number:42,title:\"Test issue\",priority:\"high\",decision:\"fix\",risk_level:\"low\"},
+                 {type:\"pr\",number:7,title:\"Test PR\",priority:\"low\",decision:\"skip\",risk_level:\"low\"}],
+          git:{branch:\$mapping.branch,base_ref:\$mapping.base_ref,base_sha:\$mapping.base_sha,commits:[{sha:\$sha,message:\"candidate fix\",files:[\"fix.txt\"]}]},metadata:{started_at:\"2026-10-13T10:00:00Z\",completed_at:\"2026-10-13T10:01:00Z\",model:\"controlled\",driver:\"local\"}}" \
         > "$wt_path/.ru/review-plan.json"
     write_pipe_event "$run_id" "owner/repo0" "{\"type\":\"result\",\"status\":\"success\"}"
     local prep_rc=0
