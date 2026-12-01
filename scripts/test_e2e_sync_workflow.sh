@@ -966,6 +966,52 @@ test_sync_branch_pin_refuses_stale_missing_origin() {
     done
 }
 
+test_sync_requires_fresh_unpinned_upstream() {
+    sync_test_setup
+    create_test_remote stale tracked 1
+    configure_ru_repos stale/tracked
+    sync_test_finalize_mock
+    run_ru_sync --json
+    local remote="${REMOTE_REGISTRY[stale/tracked]}" clone="$RU_PROJECTS_DIR/tracked" before output rc=0
+    before=$(git -C "$clone" rev-parse HEAD)
+    git -C "$clone" checkout -q -b local-topic
+    git -C "$clone" update-ref refs/remotes/origin/missing "$before"
+    git -C "$clone" branch --set-upstream-to=origin/missing >/dev/null
+    # origin's default branch still advertises that very commit. A fetched
+    # object without the selected upstream is insufficient.
+    run_ru_sync --json
+    assert_equals 1 "$RU_EXIT_CODE" "Unpinned sync refuses a stale tracking ref after an otherwise successful fetch"
+    assert_equals failed "$(jq -r '.data.repos[0].status' <<< "$RU_STDOUT")" "Unadvertised tracking branch is a failed sync"
+    assert_equals "$before" "$(git -C "$clone" rev-parse HEAD)" "Failed sync preserves the checkout"
+    assert_equals "$before" "$(git -C "$clone" rev-parse refs/remotes/origin/missing)" "Checking freshness does not prune existing refs"
+    output=$("$RU_SCRIPT" status --json --fetch 2>"$E2E_TEMP_DIR/unpinned-status.stderr") || rc=$?
+    assert_equals 1 "$rc" "Fresh status fails for a missing tracked branch"
+    assert_equals fetch_failed "$(jq -r '.data.repos[0].status' <<< "$output")" "Status cannot mark a stale ref fetched/current"
+    output=$("$RU_SCRIPT" status --json --no-fetch 2>"$E2E_TEMP_DIR/unpinned-cached.stderr")
+    assert_equals current "$(jq -r '.data.repos[0].status' <<< "$output")" "Explicit cached status can still inspect the old upstream"
+    add_commit_to_remote stale/tracked 'restore the tracked branch'
+    git -C "$remote" branch missing HEAD
+    run_ru_sync --resume --json
+    assert_equals 0 "$RU_EXIT_CODE" "Restoring the differently named upstream allows resume"
+    assert_equals "$(git -C "$remote" rev-parse HEAD)" "$(git -C "$clone" rev-parse HEAD)" "Local branch integrates the restored upstream"
+    git -C "$clone" config remote.origin.fetch '+refs/heads/*:refs/fleet/origin/*'
+    run_ru_sync --json
+    assert_equals 0 "$RU_EXIT_CODE" "A live upstream in a custom tracking namespace syncs"
+    git -C "$clone" config branch.local-topic.merge refs/heads/vanished
+    git -C "$clone" update-ref refs/fleet/origin/vanished HEAD
+    rc=0
+    output=$("$RU_SCRIPT" status --json --fetch 2>"$E2E_TEMP_DIR/custom-status.stderr") || rc=$?
+    assert_equals 1 "$rc" "Freshness verification covers tracking refs outside refs/remotes"
+    assert_equals fetch_failed "$(jq -r '.data.repos[0].status' <<< "$output")" "Custom namespace cannot certify a vanished branch"
+    git -C "$clone" branch local-upstream HEAD
+    git -C "$clone" config branch.local-topic.remote .
+    git -C "$clone" config branch.local-topic.merge refs/heads/local-upstream
+    run_ru_sync --json
+    assert_equals 0 "$RU_EXIT_CODE" "A branch tracking a local branch still syncs"
+    e2e_preserve_on_failure
+    e2e_cleanup
+}
+
 #==============================================================================
 # Test: Clone failure handling (bd-mlgr)
 #==============================================================================
@@ -1498,6 +1544,7 @@ run_test test_sync_can_change_a_detached_pin
 run_test test_sync_branch_pin_uses_requested_origin
 run_test test_sync_matching_branch_pin_needs_no_tracking_change
 run_test test_sync_branch_pin_refuses_stale_missing_origin
+run_test test_sync_requires_fresh_unpinned_upstream
 run_test test_sync_detached_pin_dirty_autostash
 run_test test_sync_clone_failure
 run_test test_sync_clone_timeout_handling

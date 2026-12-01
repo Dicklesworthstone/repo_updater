@@ -10991,8 +10991,27 @@ repo_is_dirty_excluding_ru() {
 fetch_status_refs() {
     local repo_path="$1" requested="$2"
     if [[ -z "$requested" ]]; then
-        run_network_command git -C "$repo_path" fetch --quiet
-        return $?
+        # A default fetch succeeds when a deleted upstream has left behind
+        # a tracking ref. Git marks the branch(es) fetched for integration
+        # with an empty second field in FETCH_HEAD. Require that evidence
+        # before reporting ahead/behind counts against a remote upstream.
+        local branch_ref upstream="" remote="" git_dir tip record
+        if branch_ref=$(git -C "$repo_path" symbolic-ref --quiet HEAD); then
+            upstream=$(git -C "$repo_path" for-each-ref --format='%(upstream)' "$branch_ref") || return 1
+            if [[ -n "$upstream" ]]; then
+                remote=$(git -C "$repo_path" config --get "branch.${branch_ref#refs/heads/}.remote") || remote=origin
+            fi
+        fi
+        run_network_command git -C "$repo_path" fetch --quiet || return $?
+        [[ -n "$upstream" && "$remote" != . ]] || return 0
+        git_dir=$(git -C "$repo_path" rev-parse --absolute-git-dir) || return 1
+        if tip=$(git -C "$repo_path" rev-parse --verify "$upstream^{commit}" 2>/dev/null) && [[ -r "$git_dir/FETCH_HEAD" ]]; then
+            while IFS= read -r record; do
+                [[ "$record" != "$tip"$'\t\t'* ]] || return 0
+            done < "$git_dir/FETCH_HEAD"
+        fi
+        log_error "The configured upstream $upstream was not fetched"
+        return 1
     fi
     local head_ref="refs/heads/$requested" tracking_ref="refs/remotes/origin/$requested" tag_ref="refs/tags/$requested"
     if ! git -C "$repo_path" show-ref --verify --quiet "$head_ref" &&

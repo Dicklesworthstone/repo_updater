@@ -1114,7 +1114,7 @@ fi
 | `dirty` | — | — | Uncommitted local changes |
 | `no_upstream` | — | — | No tracking branch set |
 | `pin_mismatch` | -1 | -1 | The checkout does not match the branch or tag in the repo spec |
-| `fetch_failed` | -1 | -1 | The requested fetch failed. Status exits 1. |
+| `fetch_failed` | -1 | -1 | The fetch failed or the remote no longer confirms the tracked branch or pinned tag. Status exits 1. |
 
 For a pinned repository, `ru status --json` includes `requested_ref` beside the checked-out `branch`. During a fetch, ru verifies that origin still advertises the exact installed tag object, including its annotation. A removed or replaced tag makes status and sync fail while preserving the local tag and checkout. With `--no-fetch`, a detached checkout at the locally pinned tag reports `current` with `freshness: "cached"`.
 
