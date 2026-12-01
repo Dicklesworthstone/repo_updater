@@ -155,6 +155,9 @@ inject_plan_files() {
     for repo_id in "${REVIEW_REPO_SPECS[@]}"; do
         wt_path=$(jq -r --arg repo "$repo_id" '.[$repo].worktree_path // empty' "$mapping_file" 2>/dev/null)
         if [[ -n "$wt_path" ]]; then
+            # Model the provider only after this repository is admitted. A
+            # queued repository has no live attempt to receive a plan yet.
+            wait_for_file "$wt_path/.ru/session.state" 15 || continue
             mkdir -p "$wt_path/.ru"
             jq -n --arg run "$run_id" --arg repo "$repo_id" --arg path "$wt_path" \
                 --argjson mapping "$(jq --arg repo "$repo_id" '.[$repo]' "$mapping_file")" '
@@ -162,18 +165,9 @@ inject_plan_files() {
                  git:{branch:$mapping.branch,base_ref:$mapping.base_ref,base_sha:$mapping.base_sha,commits:[]},
                  metadata:{started_at:"2026-10-13T10:00:00Z",completed_at:"2026-10-13T10:01:00Z",model:"controlled",driver:"local"}}
             ' > "$wt_path/.ru/review-plan.json"
+            printf '{"type":"result","status":"success"}\n' > "$wt_path/.ru/session.log"
+            printf '0\n' > "$wt_path/.ru/session.exit"
         fi
-    done
-}
-
-inject_pipe_logs() {
-    local run_id="$1"
-    local repo_id session_id
-
-    mkdir -p "$RU_STATE_DIR/pipes"
-    for repo_id in "${REVIEW_REPO_SPECS[@]}"; do
-        session_id="ru-review-${run_id}-${repo_id//\//-}"
-        printf '{"type":"result","status":"success"}\n' > "$RU_STATE_DIR/pipes/${session_id}.pipe.log"
     done
 }
 
@@ -215,7 +209,6 @@ test_integration_review_plan_completes() {
     assert_file_exists "$mapping_file" "worktree mapping created"
 
     inject_plan_files "$run_id"
-    inject_pipe_logs "$run_id"
 
     local exit_code=0
     wait_for_pid_exit "$REVIEW_PID" 25 || exit_code=$?
@@ -256,7 +249,6 @@ test_integration_review_max_repos_budget() {
     assert_file_exists "$mapping_file" "worktree mapping created"
 
     inject_plan_files "$run_id"
-    inject_pipe_logs "$run_id"
 
     local exit_code=0
     wait_for_pid_exit "$REVIEW_PID" 25 || exit_code=$?
@@ -302,7 +294,6 @@ test_integration_review_checkpoint_created_and_cleared() {
     wait_for_mapping "$mapping_file" 1 10 || true
 
     inject_plan_files "$run_id"
-    inject_pipe_logs "$run_id"
 
     local exit_code=0
     wait_for_pid_exit "$REVIEW_PID" 25 || exit_code=$?
@@ -339,7 +330,6 @@ test_integration_review_lock_released() {
     wait_for_mapping "$mapping_file" 1 10 || true
 
     inject_plan_files "$run_id"
-    inject_pipe_logs "$run_id"
 
     local exit_code=0
     wait_for_pid_exit "$REVIEW_PID" 25 || exit_code=$?
@@ -374,7 +364,6 @@ test_integration_review_session_ids_recorded() {
     wait_for_mapping "$mapping_file" 1 10 || true
 
     inject_plan_files "$run_id"
-    inject_pipe_logs "$run_id"
 
     local exit_code=0
     wait_for_pid_exit "$REVIEW_PID" 25 || exit_code=$?

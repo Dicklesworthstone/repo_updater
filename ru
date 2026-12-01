@@ -16294,38 +16294,27 @@ local_driver_start_session() {
 
     # Create .ru directory for session artifacts
     local ru_dir="$wt_path/.ru"
-    ensure_dir "$ru_dir"
+    [[ ! -L "$ru_dir" ]] && ensure_dir "$ru_dir" || return 1
 
     local log_file="$ru_dir/session.log"
     local exit_file="$ru_dir/session.exit"
-    local runner_script="$ru_dir/run-session.sh"
     local state_file="$ru_dir/session.state"
-
-    rm -f "$exit_file" "$ru_dir/events.pipe"
-    touch "$log_file"
+    local attempt runner_script artifact
+    attempt=$(mktemp -d "$ru_dir/local-attempt.XXXXXXXX") || return 1
+    runner_script="$attempt/run-session.sh"
 
     local started_at
     started_at=$(date -u +%Y-%m-%dT%H:%M:%SZ)
 
-    # Initialize state file
-    if command -v jq &>/dev/null; then
-        jq -n --arg sid "$session_name" --arg started_at "$started_at" \
-            '{session_id:$sid,state:"starting",started_at:$started_at}' > "$state_file"
-    else
-        local esc_sid
-        esc_sid=$(json_escape "$session_name")
-        printf '{\n  "session_id": "%s",\n  "state": "starting",\n  "started_at": "%s"\n}\n' \
-            "$esc_sid" "$started_at" > "$state_file"
-    fi
-
     # Build claude command with stream-json output (shell-escaped args)
-    local -a claude_args=(claude -p "$prompt" --output-format stream-json)
-    local claude_cmd="" q_log="" q_exit="" q_runner="" q_path=""
+    local -a claude_args=(claude -p "$prompt" --output-format stream-json --verbose)
+    local claude_cmd="" q_log="" q_exit="" q_runner="" q_path="" q_ready=""
     printf -v claude_cmd '%q ' "${claude_args[@]}"
     claude_cmd="${claude_cmd% }"
     printf -v q_log '%q' "$log_file"
     printf -v q_exit '%q' "$exit_file"
     printf -v q_runner '%q' "$runner_script"
+    printf -v q_ready '%q' "$attempt/ready"
     printf -v q_path '%q' "$PATH"
 
     # Write direct log runner so stdout/stderr stream to session.log without FIFO deadlock
@@ -16335,12 +16324,12 @@ local_driver_start_session() {
     printf '%s\n' \
         "$script_header" \
         'set -o pipefail' \
+        "until [[ -f $q_ready ]]; do (( SECONDS < 60 )) || exit 1; sleep 0.1; done" \
         "export PATH=${q_path}" \
         'rc=0' \
         "${claude_cmd} >> ${q_log} 2>&1 || rc=\$?" \
-        "printf '%d\n' \"\$rc\" > ${q_exit}" \
-        'exit "$rc"' > "$runner_script"
-    chmod 700 "$runner_script" 2>/dev/null || true
+        "printf '%d\n' \"\$rc\" > ${q_exit}.tmp && mv -f -- ${q_exit}.tmp ${q_exit}" \
+        'exit "$rc"' > "$runner_script" || return 1
 
     # Create tmux session running the direct log runner
     if ! tmux new-session -d -s "$session_name" -c "$wt_path" "bash ${q_runner}"; then
@@ -16348,21 +16337,29 @@ local_driver_start_session() {
         return 1
     fi
 
-    # Update state to running
-    started_at=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+    # Move old results only after tmux has accepted this session name. A
+    # duplicate start must not disturb an active provider. The new runner
+    # waits until its log, exit path and plan location have been isolated.
+    for artifact in session.log session.exit session.exit.tmp session.state run-session.sh events.pipe review-plan.json; do
+        if [[ -e "$ru_dir/$artifact" || -L "$ru_dir/$artifact" ]]; then
+            mv -- "$ru_dir/$artifact" "$attempt/$artifact.previous" || return 1
+        fi
+    done
+    : > "$log_file" || return 1
     if command -v jq &>/dev/null; then
         jq -n --arg sid "$session_name" --arg wt "$wt_path" --arg log_file "$log_file" \
             --arg exit_file "$exit_file" --arg started_at "$started_at" \
-            '{session_id:$sid,state:"generating",worktree:$wt,log_file:$log_file,exit_file:$exit_file,started_at:$started_at}' > "$state_file"
+            '{session_id:$sid,driver:"local",state:"generating",worktree:$wt,log_file:$log_file,exit_file:$exit_file,started_at:$started_at}' > "$attempt/state" || return 1
     else
         local esc_sid esc_wt esc_log esc_exit
         esc_sid=$(json_escape "$session_name")
         esc_wt=$(json_escape "$wt_path")
         esc_log=$(json_escape "$log_file")
         esc_exit=$(json_escape "$exit_file")
-        printf '{\n  "session_id": "%s",\n  "state": "generating",\n  "worktree": "%s",\n  "log_file": "%s",\n  "exit_file": "%s",\n  "started_at": "%s"\n}\n' \
-            "$esc_sid" "$esc_wt" "$esc_log" "$esc_exit" "$started_at" > "$state_file"
+        printf '{\n  "session_id": "%s",\n  "driver": "local",\n  "state": "generating",\n  "worktree": "%s",\n  "log_file": "%s",\n  "exit_file": "%s",\n  "started_at": "%s"\n}\n' \
+            "$esc_sid" "$esc_wt" "$esc_log" "$esc_exit" "$started_at" > "$attempt/state" || return 1
     fi
+    mv -- "$attempt/state" "$state_file" && : > "$attempt/ready" || return 1
 
     # Return session info on stdout
     cat "$state_file"
@@ -16390,28 +16387,34 @@ local_driver_send_to_session() {
 local_driver_get_session_state() {
     local session_id="$1"
 
-    # Check durable exit marker first so non-zero provider exits are never misreported as complete
+    # Observe liveness before reading the receipt: the provider can publish
+    # its exit code and disappear between those two observations.
+    local alive=false
+    tmux has-session -t "=$session_id" 2>/dev/null && alive=true
     if declare -f get_worktree_for_session &>/dev/null; then
         local wt_path=""
         wt_path=$(get_worktree_for_session "$session_id" 2>/dev/null || echo "")
         if [[ -n "$wt_path" && -f "$wt_path/.ru/session.exit" ]]; then
             local recorded_rc=""
-            recorded_rc=$(tr -d '[:space:]' < "$wt_path/.ru/session.exit" 2>/dev/null || echo "")
-            if [[ "$recorded_rc" =~ ^[0-9]+$ ]]; then
+            recorded_rc=$(cat "$wt_path/.ru/session.exit" 2>/dev/null) || recorded_rc=""
+            if [[ "$recorded_rc" =~ ^(0|[1-9][0-9]{0,2})$ ]] && (( recorded_rc <= 255 )); then
                 if [[ "$recorded_rc" -ne 0 ]]; then
-                    printf '{\n  "session_id": "%s",\n  "state": "error",\n  "exit_code": %s,\n  "reason": "session command exited with code %s"\n}\n' \
+                    printf '{\n  "driver": "local",\n  "session_id": "%s",\n  "state": "error",\n  "exit_code": %s,\n  "reason": "session command exited with code %s"\n}\n' \
                         "$session_id" "$recorded_rc" "$recorded_rc"
                     return 0
                 fi
-                printf '{\n  "session_id": "%s",\n  "state": "complete",\n  "exit_code": 0\n}\n' "$session_id"
+                printf '{\n  "driver": "local",\n  "session_id": "%s",\n  "state": "complete",\n  "exit_code": 0\n}\n' "$session_id"
                 return 0
             fi
+            printf '{"driver":"local","session_id":"%s","state":"error","reason":"invalid provider exit code"}\n' "$session_id"
+            return 0
         fi
     fi
 
     # Check if tmux session exists
-    if ! tmux has-session -t "$session_id" 2>/dev/null; then
+    if [[ "$alive" == false ]]; then
         printf '{
+  "driver": "local",
   "session_id": "%s",
   "state": "dead",
   "reason": "tmux session not found"
@@ -16420,36 +16423,8 @@ local_driver_get_session_state() {
         return 0
     fi
 
-    # Check if process is running in the session
-    local pane_pid
-    pane_pid=$(tmux list-panes -t "$session_id" -F "#{pane_pid}" 2>/dev/null | head -1)
-
-    if [[ -z "$pane_pid" ]]; then
-        printf '{
-  "session_id": "%s",
-  "state": "unknown",
-  "reason": "no pane found"
-}
-' "$session_id"
-        return 0
-    fi
-
-    # Check if child process (claude) is running
-    local children
-    children=$(pgrep -P "$pane_pid" 2>/dev/null | wc -l | tr -d ' ')
-    [[ "$children" =~ ^[0-9]+$ ]] || children=0
-
-    local state="generating"
-    if [[ "$children" -eq 0 ]]; then
-        state="complete"
-    fi
-
-    printf '{
-  "session_id": "%s",
-  "state": "%s",
-  "pane_pid": %s
-}
-' "$session_id" "$state" "$pane_pid"
+    # An empty process tree is possible during startup and teardown.
+    printf '{"driver":"local","session_id":"%s","state":"generating"}\n' "$session_id"
     return 0
 }
 
@@ -17012,6 +16987,8 @@ get_session_log_path() {
     if [[ -n "$wt_path" ]]; then
         log_file="$wt_path/.ru/session.log"
         [[ -f "$log_file" ]] && { echo "$log_file"; return 0; }
+        # A managed attempt with a missing log cannot adopt a previous pipe.
+        [[ -e "$wt_path/.ru/session.state" ]] && return 1
     fi
 
     # Legacy fallback (if a pipe log is still used elsewhere)
@@ -17303,7 +17280,15 @@ detect_session_state_raw() {
         return 0
     fi
 
-    if session_has_result "$session_id"; then
+    # The local runner's exit receipt is authoritative. A success event can
+    # be flushed before an eventual provider failure, including on retries.
+    if [[ "$driver_name" == local ]]; then
+        driver_state=$(printf '%s' "$state_json" | jq -r '.state // "unknown"')
+        case "$driver_state" in
+            dead|error) echo error; return 0 ;;
+        esac
+    fi
+    if [[ "$driver_name" != local || "$driver_state" == complete ]] && session_has_result "$session_id"; then
         echo "complete"
         return 0
     fi

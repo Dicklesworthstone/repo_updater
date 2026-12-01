@@ -40,6 +40,7 @@ create_local_git_repo_with_origin() {
 
 create_tracking_mock_tmux() {
     local spawn_log="$1"
+    export TRACKING_TMUX_STARTS="$spawn_log"
     local mock_bin="$E2E_TEMP_DIR/mock_bin"
     mkdir -p "$mock_bin"
     local shb="#""!/usr/bin/env bash"
@@ -48,12 +49,14 @@ create_tracking_mock_tmux() {
         "cmd=\"\${1:-}\"; shift || true" \
         "case \"\$cmd\" in" \
         "  new-session)" \
+        '    runner="${!#}"; runner="${runner#bash }"' \
         "    sid=\"\"" \
         "    while [[ \$# -gt 0 ]]; do" \
         "      if [[ \"\$1\" == \"-s\" ]]; then sid=\"\${2:-}\"; shift 2; continue; fi" \
         "      shift" \
         "    done" \
         "    printf \"%s\\n\" \"\$sid\" >> \"$spawn_log\"" \
+        '    printf "%s\n" "${runner%/*}/ready" > "$TRACKING_TMUX_STARTS.$sid"' \
         "    exit 0 ;;" \
         "  has-session) exit 0 ;;" \
         "  list-panes) echo \"1\"; exit 0 ;;" \
@@ -118,12 +121,19 @@ wait_for_mapping_repos() {
     return 0
 }
 
+wait_for_mock_local_start() {
+    local sid="$1" starts="${TRACKING_TMUX_STARTS:-}"
+    [[ -n "$starts" && "$starts" == "$E2E_TEMP_DIR/"* ]] || return 0
+    wait_for_path "$starts.$sid" 25 && wait_for_path "$(cat "$starts.$sid")" 15
+}
+
 write_valid_plan_for_repo() {
     local run_id="$1" repo_id="$2"
     local mapping_file="$RU_STATE_DIR/worktrees/$run_id/mapping.json"
     local wt_path=""
     wt_path=$(jq -r --arg repo "$repo_id" ".[\$repo].worktree_path // empty" "$mapping_file" 2>/dev/null)
     [[ -n "$wt_path" ]] || return 1
+    wait_for_mock_local_start "ru-review-${run_id}-${repo_id//\//-}" || return 1
     mkdir -p "$wt_path/.ru"
     local mapping_obj=""
     mapping_obj=$(jq --arg repo "$repo_id" ".[\$repo]" "$mapping_file")
@@ -135,6 +145,7 @@ write_valid_plan_for_repo() {
 write_pipe_event() {
     local run_id="$1" repo_id="$2" payload="$3"
     local sid="ru-review-${run_id}-${repo_id//\//-}"
+    wait_for_mock_local_start "$sid" || return 1
     mkdir -p "$RU_STATE_DIR/pipes"
     printf "%s\n" "$payload" > "$RU_STATE_DIR/pipes/${sid}.pipe.log"
     local mapping_file="$RU_STATE_DIR/worktrees/$run_id/mapping.json"
@@ -144,6 +155,9 @@ write_pipe_event() {
         if [[ -n "$wt_path" && -d "$wt_path" ]]; then
             mkdir -p "$wt_path/.ru"
             printf "%s\n" "$payload" | tee "$wt_path/.ru/session.log" >/dev/null
+            if printf '%s\n' "$payload" | jq -e '.type == "result"' >/dev/null; then
+                printf '0\n' > "$wt_path/.ru/session.exit"
+            fi
         fi
     fi
 }
@@ -394,6 +408,92 @@ CLOCK
     assert_equals "=$(cat "$spawn")" "$(cat "$spawn.stops")" "Stopped exactly the dispatched session"
     assert_equals '["owner/repo0"]' "$(jq -c '.pending_repos' "$checkpoint")" "Resume retains the active repository"
     assert_equals '[]' "$(jq -c '.completed_repos' "$checkpoint")" "Unfinished review earns no completion"
+    e2e_cleanup
+}
+
+test_local_review_retries_require_fresh_provider_results() {
+    require_review_tools || return 0
+    setup_review_env 1
+    export LOCAL_REVIEW_FIXTURE="$E2E_TEMP_DIR/local-provider"
+    mkdir -p "$LOCAL_REVIEW_FIXTURE"
+    cat > "$E2E_MOCK_BIN/tmux" <<'TMUX'
+#!/usr/bin/env bash
+case "$1" in
+    new-session)
+        shift
+        while (( $# > 1 )); do
+            case "$1" in
+                -s) sid="$2"; shift 2 ;;
+                -c) wt="$2"; shift 2 ;;
+                -d) shift ;;
+                *) exit 2 ;;
+            esac
+        done
+        ( cd "$wt" && exec bash -c "$1" ) </dev/null >/dev/null 2>&1 &
+        printf '%s\n' "$!" > "$LOCAL_REVIEW_FIXTURE/$sid.pid" ;;
+    has-session)
+        pid_file="$LOCAL_REVIEW_FIXTURE/${3#=}.pid"
+        [[ -f "$pid_file" ]] && kill -0 "$(cat "$pid_file")" 2>/dev/null ;;
+    list-sessions|kill-session) exit 0 ;;
+    -V) echo "tmux 3.4" ;;
+    *) exit 2 ;;
+esac
+TMUX
+    cat > "$E2E_MOCK_BIN/claude" <<'CLAUDE'
+#!/usr/bin/env bash
+set -eu
+[[ "$1" == -p && "$3" == --output-format && "$4" == stream-json && "$5" == --verbose ]] || exit 2
+if [[ "$LOCAL_REVIEW_MODE" == empty ]]; then
+    echo 'New attempt produced no plan'
+    exit 0
+fi
+mapping=$(dirname "$PWD")/mapping.json
+run_id=$(basename "$(dirname "$mapping")")
+jq -n --arg run "$run_id" --arg path "$PWD" --slurpfile m "$mapping" '
+    $m[0]["owner/repo0"] as $repo |
+    {schema_version:1,run_id:$run,repo:"owner/repo0",worktree_path:$path,
+     items:[{type:"issue",number:1,title:"Fix",priority:"high",decision:"fix",risk_level:"low"}],
+     git:{branch:$repo.branch,base_ref:$repo.base_ref,base_sha:$repo.base_sha,commits:[]},
+     metadata:{started_at:"2026-10-13T10:00:00Z",completed_at:"2026-10-13T10:01:00Z",model:"controlled",driver:"local"}}
+' > .ru/review-plan.json
+printf '%s\n' '{"type":"result","status":"success"}'
+[[ "$LOCAL_REVIEW_MODE" == success ]] || exit 17
+CLAUDE
+    chmod +x "$E2E_MOCK_BIN/tmux" "$E2E_MOCK_BIN/claude"
+
+    local mode rc run_id="" wt="" checkpoint="$RU_STATE_DIR/review/review-checkpoint.json"
+    local -a args=(review --mode=local --parallel=1 --plan --json --non-interactive)
+    for mode in fail empty success; do
+        rc=0
+        LOCAL_REVIEW_MODE="$mode" "$E2E_RU_SCRIPT" "${args[@]}" > "$E2E_LOG_DIR/$mode.out" 2> "$E2E_LOG_DIR/$mode.err" &
+        wait_pid "$!" 45 || rc=$?
+        case "$mode" in
+            fail)
+                assert_equals 1 "$rc" "A provider exit of 17 defeats its own success event and valid plan"
+                if [[ ! -f "$checkpoint" ]]; then
+                    assert_file_exists "$checkpoint" "Failed provider must leave the repository resumable"
+                    e2e_cleanup
+                    return 1
+                fi
+                run_id=$(jq -r .run_id "$checkpoint")
+                wt=$(jq -r '.["owner/repo0"].worktree_path' "$RU_STATE_DIR/worktrees/$run_id/mapping.json")
+                assert_equals 17 "$(cat "$wt/.ru/session.exit")" "The real direct-log runner records the provider exit"
+                assert_file_exists "$wt/.ru/review-plan.json" "A failed provider can leave a valid-looking plan behind"
+                args+=(--resume)
+                ;;
+            empty)
+                assert_equals 1 "$rc" "A resumed provider exiting zero without writing a new plan cannot complete"
+                assert_equals no_plan "$(jq -r '.repos["owner/repo0"].outcome' "$RU_STATE_DIR/review/review-state.json")" "The retry cannot reuse the failed provider's plan"
+                assert_equals 'New attempt produced no plan' "$(cat "$wt/.ru/session.log")" "Only the retry's output appears in the current log"
+                assert_success "The earlier provider plan is preserved for inspection" bash -c '[[ -n "$(find "$1" -name review-plan.json.previous -print -quit)" ]]' _ "$wt/.ru"
+                ;;
+            success)
+                assert_equals 0 "$rc" "A subsequent retry with a fresh plan and successful provider exit completes"
+                assert_equals completed "$(jq -r '.data.repos["owner/repo0"].status' "$E2E_LOG_DIR/$mode.out")" "The recovered repository is marked complete"
+                assert_file_not_exists "$checkpoint" "Recovery clears the checkpoint"
+                ;;
+        esac
+    done
     e2e_cleanup
 }
 
@@ -697,6 +797,7 @@ def write_plan_and_complete(run_id, mapping_path, repo_id):
     with open(mapping_path) as f:
         mapping = json.load(f)[repo_id]
     wt = mapping["worktree_path"]
+    assert wait_file(os.path.join(wt, ".ru", "session.state")), "local review session did not start"
     os.makedirs(os.path.join(wt, ".ru"), exist_ok=True)
     plan = {
         "schema_version": 1,
@@ -716,6 +817,8 @@ def write_plan_and_complete(run_id, mapping_path, repo_id):
         f.write('{"type":"result","status":"success"}\n')
     with open(os.path.join(wt, ".ru", "session.log"), "w") as f:
         f.write('{"type":"result","status":"success"}\n')
+    with open(os.path.join(wt, ".ru", "session.exit"), "w") as f:
+        f.write('0\n')
 
 def spawn_count(substr):
     if not os.path.exists(spawn_log):
@@ -833,6 +936,7 @@ test_dashboard_pty_apply_and_bulk_apply_use_shared_engine() {
     wt_path=$(jq -r ".[\"owner/repo0\"].worktree_path" "$mapping_file")
 
     # Create a real commit in the worktree (still failing tests!) and bind plan to it
+    wait_for_mock_local_start "ru-review-${run_id}-owner-repo0" || return 1
     printf "candidate fix\n" > "$wt_path/fix.txt"
     git -C "$wt_path" add fix.txt >/dev/null 2>&1
     git -C "$wt_path" commit -m "candidate fix" >/dev/null 2>&1
@@ -1225,6 +1329,7 @@ log_suite_start "E2E Tests: Review Dashboard, Failure Preservation, Local Driver
 run_test test_ntm_review_final_plan_handoff
 run_test test_session_failure_preserves_nonzero_exit_checkpoint_and_digest_isolation
 run_test test_runtime_limit_stops_last_active_repo
+run_test test_local_review_retries_require_fresh_provider_results
 run_test test_no_plan_fails_and_resume_skips_completed_repo
 run_test test_local_driver_direct_log_no_fifo_deadlock_and_nonzero_exit
 run_test test_non_interactive_auto_answer_fail_blocks_cleanly
