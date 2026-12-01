@@ -2876,7 +2876,7 @@ A discovery preview (`--dry-run`) requires jq and the project’s package manage
 ### Supported Package Managers
 
 `ru dep-update` detects these manifests. Automatic discovery currently has
-adapters for npm, pnpm, Cargo (requires `cargo-outdated`), Go modules, Composer, and
+adapters for npm, pnpm, standalone Yarn Classic, Cargo (requires `cargo-outdated`), Go modules, Composer, and
 standalone Python requirements files with exact pins.
 
 | Manager | Detection Files | Discovery |
@@ -2886,7 +2886,7 @@ standalone Python requirements files with exact pins.
 | go | `go.mod` | `go list -m -u -json all` |
 | composer | `composer.json` | `composer outdated --format=json` |
 | pnpm | `packageManager`, `pnpm-lock.yaml`, `pnpm-workspace.yaml` | `pnpm outdated --format json` per project |
-| yarn | `yarn.lock` | Explicit unsupported-scan error |
+| yarn | `yarn.lock` | Yarn Classic `yarn outdated --json` for standalone projects with a v1 lockfile |
 | pip/pipenv | `requirements.txt`, `pyproject.toml`, `setup.py`, `Pipfile` | `pip index versions` for a standalone root `requirements.txt` with exact package pins. Other Python manifest forms return an unsupported-scan error. |
 | bundler | `Gemfile` | Explicit unsupported-scan error |
 | maven/gradle | `pom.xml`, `build.gradle`, `build.gradle.kts` | Explicit unsupported-scan error |
@@ -2928,8 +2928,10 @@ Node projects select a manager through `packageManager`, the manager named in
 `devEngines.packageManager`, or root manager files such as `yarn.lock`,
 `pnpm-lock.yaml`, `npm-shrinkwrap.json`, and `package-lock.json`. Conflicting declarations or lockfiles
 produce a failed scan. A standalone `package.json` with no manager declaration
-defaults to npm. Yarn and Bun are detected but cannot yet produce a
-verified dependency preview.
+defaults to npm. For a standalone Yarn Classic project, `ru dep-update --dry-run`
+reads the locked version, wanted version, registry latest version and dependency
+type. It includes development dependencies. Yarn workspaces, modern Yarn and Bun
+still require manual discovery. Yarn Classic updates require manual application.
 
 For pnpm, `ru dep-update --manager=pnpm --dry-run` discovers direct dependencies
 using the native registry and lockfile configuration. In a workspace, RU lists

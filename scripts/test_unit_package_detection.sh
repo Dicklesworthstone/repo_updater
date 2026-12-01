@@ -56,7 +56,7 @@ extract_function() {
 }
 
 source <(extract_function "detect_package_managers" "$PROJECT_DIR/ru")
-for scan_function in _resolve_node_manager _dep_scan_pnpm _dep_scan_error _dep_scan_pip_pins _check_outdated_for_manager check_outdated_deps \
+for scan_function in _resolve_node_manager _dep_scan_pnpm _dep_scan_yarn_classic _dep_scan_error _dep_scan_pip_pins _check_outdated_for_manager check_outdated_deps \
     cmd_dep_update _dep_update_skipped_json _filter_outdated_deps _filter_major_updates \
     validate_ai_session_result detect_test_command detect_dep_update_test_command run_test_gate; do
     source_ru_function "$scan_function"
@@ -727,6 +727,55 @@ test_dep_scan_other_manager_contracts() {
                 "$manager is an explicit limitation"
         done
         [[ "$TF_ASSERTIONS_FAILED" -eq "$scan_failures_before" ]]
+    )
+}
+
+test_dep_scan_yarn_classic() {
+    (
+        setup_test_env
+        TEMP_DIR=$(cd "$TEMP_DIR" && pwd -P)
+        local before=$TF_ASSERTIONS_FAILED project="$TEMP_DIR/classic" result rc
+        mkdir -p "$project"
+        printf '%s\n' '{"packageManager":"yarn@1.22.22","devDependencies":{"example":"^1.0.0"}}' > "$project/package.json"
+        printf '# yarn lockfile v1\n' > "$project/yarn.lock"
+        local table='{"type":"table","data":{"head":["Package","Current","Wanted","Latest","Package Type","URL"],"body":[["example","1.0.0","1.1.0","2.0.0","devDependencies",""]]}}'
+        local yarn_output="$table" yarn_rc=1 yarn_version=1.22.22
+        yarn() {
+            [[ "$PWD" == "$project" ]] || return 99
+            if [[ "$1" == --version ]]; then printf '%s\n' "$yarn_version"; return; fi
+            [[ "$*" == 'outdated --json --non-interactive --no-progress --production=false' ]] || return 99
+            printf '%s' "$yarn_output"
+            return "$yarn_rc"
+        }
+        local JSON_OUTPUT=true ARGS=(--dry-run --major "--repo=$project")
+        result=$(cmd_dep_update); rc=$?
+        assert_dep_scan_result "$result" "$rc" 0 '.results[0].outdated.results[0].outdated == [{name:"example",current:"1.0.0",wanted:"1.1.0",latest:"2.0.0",dependencyType:"devDependencies"}]' "Classic preview uses the project lock and manifest"
+        ARGS=(--major "--repo=$project")
+        ntm() { return 98; }
+        claude() { return 98; }
+        result=$(cmd_dep_update); rc=$?
+        assert_dep_scan_result "$result" "$rc" 1 '.results[0].error_code == "unsupported_update"' "Classic apply stops before opening an update session"
+        yarn_rc=0 yarn_output=''
+        result=$(check_outdated_deps "$project" yarn); rc=$?
+        assert_dep_scan_result "$result" "$rc" 1 '.total_outdated == 0 and .status == "ok"' "Classic has empty stdout for current dependencies"
+        yarn_rc=1
+        result=$(check_outdated_deps "$project" yarn); rc=$?
+        assert_dep_scan_result "$result" "$rc" 3 '.failed_managers == 1' "Failed Classic command without a table"
+        yarn_output=${table/example/unowned}
+        result=$(check_outdated_deps "$project" yarn); rc=$?
+        assert_dep_scan_result "$result" "$rc" 3 '.failed_managers == 1' "Classic table must belong to the declared project"
+        yarn_output="$table" yarn_rc=2
+        result=$(check_outdated_deps "$project" yarn); rc=$?
+        assert_dep_scan_result "$result" "$rc" 3 '.results[0].error_code == "command_failed"' "Classic failure with partial output"
+        yarn_version=4.0.0
+        result=$(check_outdated_deps "$project" yarn); rc=$?
+        assert_dep_scan_result "$result" "$rc" 3 '.results[0].error_code == "unsupported_scan"' "Modern Yarn cannot interpret a Classic lock"
+        yarn_version=1.22.22 yarn_rc=0 yarn_output=''
+        printf '%s\n' '{"private":true,"workspaces":["classic"]}' > "$TEMP_DIR/package.json"
+        result=$(check_outdated_deps "$project" yarn); rc=$?
+        assert_dep_scan_result "$result" "$rc" 3 '.results[0].error_code == "unsupported_scan"' "An enclosing workspace cannot supply the scan"
+        cleanup_test_env
+        [[ "$TF_ASSERTIONS_FAILED" -eq "$before" ]]
     )
 }
 
@@ -1615,6 +1664,7 @@ main() {
 
     run_test test_dep_scan_npm_contract
     run_test test_dep_scan_other_manager_contracts
+    run_test test_dep_scan_yarn_classic
     run_test test_dep_scan_pnpm_workspace
     run_test test_dep_scan_pip_pins
     run_test test_node_manager_selection

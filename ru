@@ -2262,6 +2262,62 @@ print(json.dumps({"manager": "pip", "status": "ok", "outdated": rows}))
     esac
 }
 
+# Yarn Classic reports outdated packages as an NDJSON table and exits 1.
+# A successful scan of a current project may produce no stdout.
+_dep_scan_yarn_classic() {
+    local root parent version declared output rows rc=0
+    root=$(cd -P -- "$1" && pwd -P) || return 3
+    if [[ ! -f "$root/package.json" || ! -f "$root/yarn.lock" || -e "$root/.yarnrc.yml" ]] ||
+       ! grep -Fqx '# yarn lockfile v1' "$root/yarn.lock" ||
+       ! declared=$(jq -er 'select(has("workspaces") | not) | (.packageManager // "")' "$root/package.json"); then
+        _dep_scan_error yarn unsupported_scan "Yarn discovery requires a standalone project with a Classic v1 lockfile"
+        return 3
+    fi
+    # Yarn can use an enclosing workspace's lock even with an explicit cwd.
+    parent=$root
+    while [[ "$parent" != / ]]; do
+        parent=${parent%/*}
+        parent=${parent:-/}
+        if [[ -f "$parent/package.json" ]] && ! jq -e 'type == "object" and (has("workspaces") | not)' "$parent/package.json" >/dev/null; then
+            _dep_scan_error yarn unsupported_scan "Cannot isolate this project from an enclosing workspace"
+            return 3
+        fi
+    done
+    if ! command -v yarn >/dev/null; then
+        _dep_scan_error yarn missing_tool "Yarn Classic is not installed"
+        return 3
+    fi
+    if ! version=$(cd "$root" && yarn --version) ||
+       [[ ! "$version" =~ ^1\.[0-9]+\.[0-9]+$ || ( -n "$declared" && "${declared%%+*}" != "yarn@$version" ) ]]; then
+        _dep_scan_error yarn unsupported_scan "The selected Yarn executable must match the project Classic version"
+        return 3
+    fi
+    output=$(cd "$root" && yarn outdated --json --non-interactive --no-progress --production=false) || rc=$?
+    if (( rc > 1 )); then
+        _dep_scan_error yarn command_failed "yarn outdated exited $rc"
+        return 3
+    fi
+    if ! rows=$(printf '%s\n' "$output" | jq -cse --argjson rc "$rc" --slurpfile manifest "$root/package.json" '
+        def version: type == "string" and test("\\A(0|[1-9][0-9]*)(\\.(0|[1-9][0-9]*)){2}(-[0-9A-Za-z-]+(\\.[0-9A-Za-z-]+)*)?(\\+[0-9A-Za-z-]+(\\.[0-9A-Za-z-]+)*)?\\z");
+        if all(.[]; type == "object" and (.type == "info" or .type == "table" or .type == "finished"))
+        then map(select(.type == "table") | .data) else error("Unexpected Yarn diagnostic") end |
+        if $rc == 0 and length == 0 then []
+        elif $rc == 1 and length == 1 and .[0].head == ["Package","Current","Wanted","Latest","Package Type","URL"]
+            and (.[0].body | type == "array" and length > 0)
+        then [.[0].body[] | . as $row |
+            if type == "array" and length == 6 and (.[0] | type == "string" and length > 0) and
+                (.[1] | version) and (.[2] | version) and (.[3] | version) and
+                (.[4] == "dependencies" or .[4] == "devDependencies" or .[4] == "optionalDependencies") and
+                ($manifest[0][$row[4]][$row[0]] | type == "string")
+            then {name:.[0],current:.[1],wanted:.[2],latest:.[3],dependencyType:.[4]}
+            else error("Cannot verify a Yarn dependency row against the manifest") end]
+        else error("Incomplete Yarn result") end'); then
+        _dep_scan_error yarn invalid_output "Yarn did not return a complete Classic dependency result"
+        return 3
+    fi
+    printf '%s\n' "$rows" | jq -c '{manager:"yarn",status:"ok",outdated:.}'
+}
+
 # Internal function to check outdated deps for a specific manager.
 # Usage: _check_outdated_for_manager <repo_path> <manager>
 _check_outdated_for_manager() {
@@ -2280,7 +2336,7 @@ _check_outdated_for_manager() {
     fi
 
     case "$manager" in
-        npm|pnpm)
+        npm|pnpm|yarn)
             # Recheck ownership even for a caller selecting a manager directly.
             local selection selected node_rc=0
             selection=$(_resolve_node_manager "$repo_path") || node_rc=$?
@@ -2292,6 +2348,10 @@ _check_outdated_for_manager() {
             if [[ "$selected" != "$manager" ]]; then
                 _dep_scan_error "$manager" manager_mismatch "This project selects $selected; $manager cannot report its dependency state"
                 return 3
+            fi
+            if [[ "$manager" == yarn ]]; then
+                _dep_scan_yarn_classic "$repo_path"
+                return "$?"
             fi
             if [[ "$manager" == pnpm ]]; then
                 _dep_scan_pnpm "$repo_path"
@@ -2367,7 +2427,7 @@ _check_outdated_for_manager() {
                 then .installed | map({name,current:.version,latest})
                 else error("Invalid Composer result") end'
             ;;
-        yarn|bundler|maven|gradle)
+        bundler|maven|gradle)
             _dep_scan_error "$manager" unsupported_scan "Dependency discovery for $manager is not implemented"
             return 3
             ;;
@@ -5027,6 +5087,14 @@ cmd_dep_update() {
                 "  \($mgr) \(if .crate_name or .project then "[\(.crate_name // .project)] " else "" end)\(.name): \(.current) -> \(.latest)"
             ' >&2 || true
             results+=("$(printf '%s\n' "$outdated_json" | jq -ce --arg repo "$repo_path" '{repo:$repo,status:"pending",outdated:.}')")
+            continue
+        fi
+
+        if printf '%s\n' "$outdated_json" | jq -e 'any(.results[]; .manager == "yarn" and (.outdated | length > 0))' >/dev/null; then
+            log_error "Yarn Classic dependency updates require manual application"
+            ((failed++))
+            results+=("$(jq -cn --arg repo "$repo_path" '{repo:$repo,status:"failed",error_code:"unsupported_update",
+                error:"Yarn Classic supports discovery only"}')")
             continue
         fi
 
