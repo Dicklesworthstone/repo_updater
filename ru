@@ -4722,6 +4722,12 @@ json_validate() {
     fi
 }
 
+# Keep qualified delimiters out of the instruction itself. A terminal can echo
+# a full prompt (including a valid example plan) alongside the agent response.
+sweep_plan_reply_instruction() {
+    printf 'Append one space and the value of RU_SWEEP_REPLY_ID to each of the two RU_%s_JSON_BEGIN and RU_%s_JSON_END delimiter lines in your final answer. Put each delimiter on its own line. Between them write exactly one JSON object.\nRU_SWEEP_REPLY_ID=%s' "$1" "$1" "$2"
+}
+
 # Extract JSON between markers from pane output
 # Usage: extract_plan_json "$pane_output" "COMMIT_PLAN"
 # Args:
@@ -4737,6 +4743,24 @@ extract_plan_json() {
 
     local begin_marker="RU_${marker}_JSON_BEGIN"
     local end_marker="RU_${marker}_JSON_END"
+    local reply_id="${3:-}"
+    if [[ -n "$reply_id" ]]; then
+        # Only one complete response to this request can authorize execution.
+        # Ignore prompts and plans from older turns in tmux scrollback.
+        local response
+        response=$(printf '%s\n' "$pane_output" | LC_ALL=C awk \
+            -v begin="$begin_marker $reply_id" -v end="$end_marker $reply_id" '
+            { gsub(sprintf("%c", 27) "\\[[0-9;]*m", ""); line=$0
+              sub(/^[[:space:]]*/, "", line); sub(/[[:space:]]*$/, "", line)
+              sub(/^(⏺|●|•)[[:space:]]+/, "", line) }
+            line == begin { if (opened++) exit 1; inside=1; next }
+            line == end { if (!inside) exit 1; inside=0; next }
+            inside { print }
+            END { if (opened != 1 || inside) exit 1 }') || return 1
+        printf '%s' "$response" | jq -es 'length == 1 and (.[0] | type == "object")' >/dev/null || return 1
+        printf '%s\n' "$response"
+        return 0
+    fi
 
     # Strip ANSI escape codes before processing
     local clean_output
@@ -4784,7 +4808,7 @@ capture_pane_output() {
 
     # Capture pane output (pane 1 is the agent pane in our layout)
     # -p: print to stdout, -S: start line (negative = from scrollback)
-    tmux capture-pane -t "${session}:0.1" -p -S -"$lines" 2>/dev/null
+    tmux capture-pane -t "=${session}:0.1" -J -p -S -"$lines" 2>/dev/null
 }
 
 # Extract all plans from pane output
@@ -31117,8 +31141,9 @@ run_sweep_workflow_phases() {
         write_result "$rn" "phase2" "skipped" 0 "" "$rp"
     else
         progress_update_phase 2
-        local phase2_prompt
-        phase2_prompt=$(get_effective_phase_prompt 2 "$rp")
+        local phase2_prompt commit_reply_id="${BASHPID:-$$}-$RANDOM-$RANDOM-$RANDOM"
+        phase2_prompt=$(get_effective_phase_prompt 2 "$rp") || return 1
+        phase2_prompt+=$'\n\n'"$(sweep_plan_reply_instruction COMMIT_PLAN "$commit_reply_id")"
         if [[ -n "$AGENT_SWEEP_EXTRA_CONTEXT" ]]; then
             phase2_prompt+=$'\n\nAdditional context:\n'"$AGENT_SWEEP_EXTRA_CONTEXT"
         fi
@@ -31143,7 +31168,7 @@ run_sweep_workflow_phases() {
         phase_duration=$(( $(date +%s) - phase_start ))
         pane_output=$(capture_pane_output "$session_name" 10000 2>/dev/null || true)
         local commit_plan=""
-        if ! commit_plan=$(extract_plan_json "$pane_output" "COMMIT_PLAN"); then
+        if ! commit_plan=$(extract_plan_json "$pane_output" COMMIT_PLAN "$commit_reply_id"); then
             log_error "Commit plan JSON not found for $rn"
             write_result "$rn" "phase2" "failed" "$phase_duration" "missing commit plan json" "$rp"
             log_activity_snapshot "$rp" "phase2" "failed"
@@ -31201,8 +31226,9 @@ run_sweep_workflow_phases() {
     local release_plan=""
     if [[ "$needs_release" == true && "$entry_phase" != release_done && "$entry_phase" != release_applying ]]; then
         progress_update_phase 3
-        local phase3_prompt
+        local phase3_prompt release_reply_id="${BASHPID:-$$}-$RANDOM-$RANDOM-$RANDOM"
         phase3_prompt=$(get_effective_phase_prompt 3 "$rp") || return 1
+        phase3_prompt+=$'\n\n'"$(sweep_plan_reply_instruction RELEASE_PLAN "$release_reply_id")"
         if [[ "$entry_phase" == commit_done ]]; then
             # A resumed session has never seen the understanding or commit
             # phases. Its checkout is now clean, so point it to the exact
@@ -31255,7 +31281,7 @@ RU_SWEEP_RESUME_CONTEXT_JSON_END
 
         phase_duration=$(( $(date +%s) - phase_start ))
         pane_output=$(capture_pane_output "$session_name" 10000 2>/dev/null || true)
-        if ! release_plan=$(extract_plan_json "$pane_output" "RELEASE_PLAN"); then
+        if ! release_plan=$(extract_plan_json "$pane_output" RELEASE_PLAN "$release_reply_id"); then
             log_error "Release plan JSON not found for $rn"
             write_result "$rn" "phase3" "failed" "$phase_duration" "missing release plan json" "$rp"
             log_activity_snapshot "$rp" "phase3" "failed"

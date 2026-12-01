@@ -112,6 +112,9 @@ handle_send() {
     fi
     if [[ -n "$msg" ]]; then
         printf '%s' "$msg" > "$prompt_file"
+        if [[ "$cmd" == --robot-send=ru_sweep_* ]]; then
+            printf '%s' "$msg" > "$prompt_file.${cmd#--robot-send=}"
+        fi
     fi
     echo '{"success":true,"delivered":true,"chunks":1}'
 }

@@ -75,11 +75,19 @@ EOF
 cmd="${1:-}"
 case "$cmd" in
     capture-pane)
+        target="${3:-}"
+        session="${target#=}"
+        session="${session%:0.1}"
+        sent="${NTM_MOCK_LAST_PROMPT:-/tmp/ntm_mock_last_prompt}.$session"
+        reply_id=""
+        if [[ -f "$sent" ]]; then
+            reply_id=$(sed -n 's/^RU_SWEEP_REPLY_ID=//p' "$sent")
+        fi
         case "$scenario" in
             ok)
                 emit_ok_output
                 ;;
-            ok_with_release)
+            ok_with_release|stale_release_reply)
                 emit_release_output
                 ;;
             invalid_json)
@@ -95,7 +103,13 @@ EOF
             *)
                 emit_ok_output
                 ;;
-        esac
+        esac | awk -v id="$reply_id" -v scenario="$scenario" '
+            /^RU_(COMMIT_PLAN|RELEASE_PLAN)_JSON_(BEGIN|END)$/ && id != "" {
+                if (scenario == "stale_release_reply") print $0 " old-request"
+                else print $0 " " id
+                next
+            }
+            {print}'
         ;;
     list-panes)
         format=""

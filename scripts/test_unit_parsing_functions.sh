@@ -491,6 +491,26 @@ More text"
     fi
 }
 
+test_extract_plan_json_request_identity() {
+    local stale current result bad
+    stale=$'RU_COMMIT_PLAN_JSON_BEGIN\n{"push":true}\nRU_COMMIT_PLAN_JSON_END'
+    current=$'  ⏺ RU_COMMIT_PLAN_JSON_BEGIN id-2\n{"push":false}\n  RU_COMMIT_PLAN_JSON_END id-2'
+    if result=$(extract_plan_json "$stale"$'\n'"$current" COMMIT_PLAN id-2) &&
+       [[ "$result" == '{"push":false}' ]]; then
+        pass "The qualified response survives prompt echoes and stale scrollback"
+    else
+        fail "The active request must select exactly its own response"
+    fi
+    for bad in "$stale" "${current//id-2/id-1}" "$current"$'\n'"$current" \
+        "${current%RU_COMMIT_PLAN_JSON_END*}" "${current/\{\"push\":false\}/\{\}\{\}}"; do
+        if extract_plan_json "$bad" COMMIT_PLAN id-2 >/dev/null 2>&1; then
+            fail "Unbound, duplicated, truncated or multi-object replies cannot be used" "$bad"
+        else
+            pass "Rejected an unconfirmed commit response"
+        fi
+    done
+}
+
 test_extract_plan_json_missing_markers() {
     local output="Just some text without any markers"
 
@@ -697,6 +717,7 @@ main() {
     echo
     echo "--- extract_plan_json ---"
     test_extract_plan_json_valid
+    test_extract_plan_json_request_identity
     test_extract_plan_json_missing_markers
     test_extract_plan_json_invalid_json
     test_extract_plan_json_empty_marker

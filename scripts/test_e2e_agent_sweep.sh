@@ -104,7 +104,7 @@ test_agent_sweep_rejects_unconfirmed_robot_operations() {
     local test_name="agent-sweep: exit-zero robot failures cannot authorize a stale pane plan"
     log_test_start "$test_name"
     local scenario repo_dir remote_dir state_dir before_head before_refs ref receipt session rc run_id output
-    for scenario in spawn_protocol_false send_protocol_malformed wait_protocol_empty wait_protocol_false; do
+    for scenario in spawn_protocol_false send_protocol_malformed wait_protocol_empty wait_protocol_false stale_commit_reply; do
         e2e_setup
         e2e_create_mock_ntm "$scenario"
         e2e_init_ru
@@ -129,6 +129,15 @@ if [[ "${1:-}" == capture-pane ]]; then
         'RU_COMMIT_PLAN_JSON_BEGIN' \
         '{"commits":[{"files":["modified.txt"],"message":"fix: publish controlled fixture work"}],"push":true,"excluded_files":[]}' \
         'RU_COMMIT_PLAN_JSON_END'
+    # Even an acknowledged delivery and idle transition are insufficient if
+    # the only available answer belongs to another attempt. Fresh recovery
+    # output appears below the stale plan and uses the actual delivered ID.
+    reply_id=$(sed -n 's/^RU_SWEEP_REPLY_ID=//p' "$NTM_MOCK_LAST_PROMPT" 2>/dev/null)
+    if [[ -n "$reply_id" && "$NTM_MOCK_SCENARIO" == ok ]]; then
+        printf '%s\n' "RU_COMMIT_PLAN_JSON_BEGIN $reply_id" \
+            '{"commits":[{"files":["modified.txt"],"message":"fix: current response"}],"push":true,"excluded_files":[]}' \
+            "RU_COMMIT_PLAN_JSON_END $reply_id"
+    fi
 else
     exec "$NTM_PROTOCOL_TMUX" "$@"
 fi
@@ -384,6 +393,14 @@ test_agent_sweep_with_release_publishes_versioned_tag() {
     assert_equals "$base" "$(git -C "$repo_dir" rev-parse HEAD^)" "exactly one work commit precedes timeout"
     assert_equals dirty "$(git -C "$repo_dir" show HEAD:modified.txt)" "commit contains the requested file"
     cp "$state_dir/state.json" "$E2E_TEMP_DIR/interrupted.json"
+    export NTM_MOCK_SCENARIO=stale_release_reply
+    exit_code=0
+    "$E2E_RU_SCRIPT" agent-sweep --resume >/dev/null 2>"$E2E_TEMP_DIR/stale-release.stderr" || exit_code=$?
+    assert_equals 1 "$exit_code" "A successful wait with a prior release answer keeps release planning pending"
+    assert_equals "$committed" "$(git -C "$repo_dir" rev-parse HEAD)" "Stale release planning produces no release commit"
+    assert_equals "" "$(git -C "$remote_dir" tag --list)" "No stale tag is published"
+    assert_equals "$base" "$(git -C "$remote_dir" rev-parse HEAD)" "The receiver branch is untouched"
+    assert_equals commit_done "$(jq -r .phase "$(find "$state_dir/runs" -name workflow.json -type f)")" "The confirmed commit receipt survives"
     export NTM_MOCK_SCENARIO=ok_with_release
 
     printf 'keep this staged\n' > "$repo_dir/unrelated"

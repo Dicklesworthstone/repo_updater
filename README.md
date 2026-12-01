@@ -2594,7 +2594,10 @@ also restore a missing journal summary without another commit, hook, or push.
 
 Each NTM spawn, prompt delivery, and completion must return a valid successful
 robot response. Empty, malformed, failed, or contradictory responses stop the
-workflow before pane output can authorize a commit or release. The checkpoint
+workflow before pane output can authorize a commit or release. For each commit
+or release planning request, ru supplies a fresh reply ID. The agent appends it
+to both JSON delimiters. Only one complete response carrying that request's ID
+can be executed; old pane history and echoed example plans are ignored. The checkpoint
 and original work remain available for inspection and retry.
 
 Continuation requires the original checkout, branch, policy, and publication
