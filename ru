@@ -1194,9 +1194,10 @@ dep_update_snapshot() {
                 _dep_update_evidence_error "$manager" "$name" manager_validation_failed "npm rejected the locked direct dependency graph"
                 return 3
             fi
-            if ! state=$(jq -cne --arg name "$name" --argjson m "$manifest" --argjson l "$lock" --argjson n "$native" '
+            if ! state=$(printf '%s\n' "$manifest" "$lock" "$native" | jq -cne --arg name "$name" '
                 def scopes: ["dependencies","devDependencies","optionalDependencies","peerDependencies"];
                 def declarations($x): reduce scopes[] as $s ({}; .[$s] = ($x[$s] // {}));
+                input as $m | input as $l | input as $n |
                 if ($name | test("^(?:@[A-Za-z0-9._-]+/)?[A-Za-z0-9_-][A-Za-z0-9._-]*$")) and
                     $m.workspaces == null and ($l.lockfileVersion == 2 or $l.lockfileVersion == 3) and
                     ($l.packages | type) == "object" and ($l.packages[""] | type) == "object" and
@@ -1232,8 +1233,9 @@ dep_update_snapshot() {
                 _dep_update_evidence_error "$manager" "$name" manager_validation_failed "Composer rejected the manifest and lockfile"
                 return 3
             fi
-            if ! state=$(jq -cne --arg name "$name" --argjson m "$manifest" --argjson l "$lock" '
+            if ! state=$(printf '%s\n' "$manifest" "$lock" | jq -cne --arg name "$name" '
                 def scopes: ["require","require-dev"];
+                input as $m | input as $l |
                 if ($name | test("^[a-z0-9][a-z0-9_.-]*/[a-z0-9][a-z0-9_.-]*$")) and
                     ($m.config["vendor-dir"] // "vendor") == "vendor" and
                     ($m.config["bin-dir"] // "vendor/bin") == "vendor/bin" and
@@ -1260,7 +1262,7 @@ dep_update_snapshot() {
             while IFS= read -r -d '' relative; do
                 _dep_update_evidence_file "$repo" "$relative" || return 3
                 hash=$(git -C "$repo" hash-object -- "$relative") || return 3
-                manifests=$(jq -cn --argjson hashes "$manifests" --arg path "$relative" --arg hash "$hash" '$hashes + {($path):$hash}') || return 3
+                manifests=$(run_with_input "$manifests" jq -c --arg path "$relative" --arg hash "$hash" '. + {($path):$hash}') || return 3
             done < <(git -C "$repo" ls-files -z -- Cargo.toml '*/Cargo.toml')
             native=$(cd "$repo" && cargo metadata --format-version=1 --locked --offline) || rc=$?
             if [[ "$rc" -ne 0 ]] || ! native=$(printf '%s\n' "$native" | jq -cse '
@@ -1275,8 +1277,9 @@ dep_update_snapshot() {
                 _dep_update_evidence_error "$manager" "$name" unsupported_update "Cargo workspace root must be the owned repository root"
                 return 3
             fi
-            if ! state=$(jq -cne --argjson n "$native" --argjson request "$request" '
+            if ! state=$(run_with_input "$native" jq -ce --argjson request "$request" '
                 def kind($k): if $k == null or $k == "Normal" then null elif $k == "Development" then "dev" elif $k == "Build" then "build" else error("Unsupported dependency kind") end;
+                . as $n |
                 [$n.packages[] | select(.id as $id | $n.workspace_members | index($id) != null)] as $members |
                 [$members[] as $member | $member.dependencies[] as $dep |
                     [$n.resolve.nodes[] | select(.id == $member.id) | .deps[] |
@@ -1309,7 +1312,7 @@ dep_update_snapshot() {
                     return 3
                 fi
             done < <(printf '%s\n' "$native" | jq -r '. as $n | .packages[] | select(.id as $id | $n.workspace_members | index($id) != null) | .manifest_path')
-            state=$(jq -cn --argjson state "$state" --argjson manifests "$manifests" '$state + {stable_manifest:$manifests}') || return 3
+            state=$(printf '%s\n' "$state" "$manifests" | jq -cn 'input as $state | input as $manifests | $state + {stable_manifest:$manifests}') || return 3
             # Native metadata is not a lossless TOML rewrite validator.
             files='["Cargo.lock"]'
             ;;
@@ -1331,7 +1334,8 @@ dep_update_snapshot() {
                 _dep_update_evidence_error "$manager" "$name" manager_validation_failed "Go could not read the readonly module graph and checksums"
                 return 3
             fi
-            if ! state=$(jq -cne --arg name "$name" --argjson m "$manifest" --argjson modules "$modules" --argjson sums "$sums" '
+            if ! state=$(printf '%s\n' "$manifest" "$modules" "$sums" | jq -cne --arg name "$name" '
+                input as $m | input as $modules | input as $sums |
                 [$m.Require[] | select(.Path == $name and .Indirect != true)] as $requirements |
                 [$modules[] | select(.Path == $name and .Main != true and .Replace == null)] as $target |
                 if ($requirements | length) != 1 or ($target | length) != 1 or
@@ -1362,20 +1366,22 @@ dep_update_snapshot() {
         fi
         hashes=$(jq -cn --argjson hashes "$hashes" --arg path "$relative" --arg hash "$hash" '$hashes + {($path):$hash}') || return 3
     done
-    jq -cn --argjson state "$state" --arg manager "$manager" --arg name "$name" --arg manifest "$manifest_path" --arg lock "$lock_path" \
+    run_with_input "$state" jq -c --arg manager "$manager" --arg name "$name" --arg manifest "$manifest_path" --arg lock "$lock_path" \
         --argjson files "$files" --argjson hashes "$hashes" \
-        '$state + {status:"success",manager:$manager,name:$name,manifest_path:$manifest,lockfile_path:$lock,files:$files,file_hashes:$hashes}'
+        '. + {status:"success",manager:$manager,name:$name,manifest_path:$manifest,lockfile_path:$lock,files:$files,file_hashes:$hashes}'
 }
 
 dep_update_verify() {
     local before="$1" after="$2" request="$3" result
-    result=$(jq -cne --argjson before "$before" --argjson after "$after" --argjson dep "$request" '
+    result=$(jq -cne --slurpfile previous <(printf '%s\n' "$before") --slurpfile candidate <(printf '%s\n' "$after") --argjson dep "$request" '
         def normalized($x): if $dep.manager == "composer" then ($x | ltrimstr("v")) else $x end;
         def valid($x): $x.status == "success" and ($x.file_hashes | type) == "object" and
             ($x.manifest_path | type) == "string" and ($x.lockfile_path | type) == "string" and
             ($x.file_hashes[$x.manifest_path] | type) == "string" and ($x.file_hashes[$x.lockfile_path] | type) == "string" and
             ($x.files | type) == "array" and ($x.direct_versions | type) == "object" and
             ($x.target_requirements | type) == "object" and ($x.dependency_key | type) == "string";
+        if ($previous|length) != 1 or ($candidate|length) != 1 then error("Expected one snapshot per input") else . end |
+        $previous[0] as $before | $candidate[0] as $after |
         def result($status;$code;$error): {status:$status,error_code:$code,error:$error,manager:$dep.manager,name:$dep.name,
             before_version:$before.actual_version,actual_version:$after.actual_version,requested_version:$dep.latest};
         if (valid($before) | not) or (valid($after) | not) or $before.manager != $dep.manager or $after.manager != $dep.manager or
@@ -1445,8 +1451,8 @@ dep_update_verify_installed() {
         cargo|go)
             local after
             after=$(dep_update_snapshot "$repo" "$request") || return "$?"
-            if ! printf '%s\n' "$after" | jq -e --argjson snapshot "$snapshot" \
-                '.status == "success" and .actual_version == $snapshot.actual_version and .file_hashes == $snapshot.file_hashes' >/dev/null; then
+            if ! printf '%s\n' "$after" "$snapshot" | jq -ne 'input as $after | input as $snapshot |
+                $after.status == "success" and $after.actual_version == $snapshot.actual_version and $after.file_hashes == $snapshot.file_hashes' >/dev/null; then
                 _dep_update_evidence_error "$manager" "$name" installed_validation_failed "The native installed resolution differs from the candidate"
                 return 3
             fi
@@ -1918,8 +1924,8 @@ _check_outdated_for_manager() {
         _dep_scan_error "$manager" command_failed "npm exited 1 without any outdated dependencies"
         return 3
     fi
-    jq -cn --arg manager "$manager" --argjson outdated "$json_array" \
-        '{manager:$manager,status:"ok",outdated:$outdated}'
+    printf '%s\n' "$json_array" | jq -ce --arg manager "$manager" \
+        '{manager:$manager,status:"ok",outdated:.}'
 }
 
 #------------------------------------------------------------------------------
@@ -2683,11 +2689,11 @@ incomplete_ai_session_result() {
             '{status:"failed",verified:false,error:"Work inspection did not complete",before_head:$before,before_ref:$before_ref,after_head:$after,after_ref:$after_ref,commits:$commits,remaining_paths:$remaining,remaining_paths_verified:false}') || return 2
     fi
     [[ "$cleanup_status" == confirmed || "$cleanup_status" == not_started ]] || error+='; owned-session cleanup remains uncertain'
-    jq -cen --arg session "$session_name" --arg repo "$repo_path" --arg agent "$agent_type" --arg status "$status" --arg transport "$transport" \
+    printf '%s\n' "$work" "$tests_json" "$dependency_json" | jq -cen --arg session "$session_name" --arg repo "$repo_path" --arg agent "$agent_type" --arg status "$status" --arg transport "$transport" \
         --arg error "$error" --arg evidence "$artifact_dir" --arg phase "$phase" --arg cleanup "$cleanup_status" --arg publication "$publication" \
-        --argjson work "$work" --argjson tests "$tests_json" --argjson dependency "$dependency_json" --argjson operation_exit "$operation_exit" --argjson cleanup_exit "$cleanup_exit" --argjson no_push "$no_push" \
+        --argjson operation_exit "$operation_exit" --argjson cleanup_exit "$cleanup_exit" --argjson no_push "$no_push" \
         --argjson seconds "$timeout_seconds" --argjson duration "$((SECONDS - ai_operation_entry))" \
-        '{schema_version:1,session:$session,repo:$repo,agent:$agent,status:$status,error:$error,exit_code:1,duration_seconds:$duration,transport:{status:$transport,exit_code:$operation_exit},work:$work,tests:$tests,dependency:$dependency,publication:{no_push:$no_push,status:$publication},cleanup:{status:$cleanup,exit_code:$cleanup_exit,budget_seconds:2},deadline:{seconds:$seconds,expired:($operation_exit==124),phase:$phase},evidence_dir:$evidence}'
+        'input as $work | input as $tests | input as $dependency | {schema_version:1,session:$session,repo:$repo,agent:$agent,status:$status,error:$error,exit_code:1,duration_seconds:$duration,transport:{status:$transport,exit_code:$operation_exit},work:$work,tests:$tests,dependency:$dependency,publication:{no_push:$no_push,status:$publication},cleanup:{status:$cleanup,exit_code:$cleanup_exit,budget_seconds:2},deadline:{seconds:$seconds,expired:($operation_exit==124),phase:$phase},evidence_dir:$evidence}'
 }
 
 run_ai_session_workflow() {
@@ -2875,11 +2881,11 @@ run_ai_session_workflow() {
             else status=failed; result_exit=1; error='Requested publication failed; verified local commits are retained'; fi
         fi
     elif [[ "$transport" == idle ]]; then error=$(run_with_input "$work_json" jq -r '.error') || error='Invalid work result'; fi
-    jq -cen --arg session "$session_name" --arg repo "$repo_path" --arg agent "$agent_type" --arg status "$status" --arg error "$error" \
+    printf '%s\n' "$work_json" "$tests_json" "$dependency_json" | jq -cen --arg session "$session_name" --arg repo "$repo_path" --arg agent "$agent_type" --arg status "$status" --arg error "$error" \
         --arg transport "$transport" --arg evidence "$artifact_dir" --arg cleanup "$cleanup_status" --arg publication "$publication_status" \
         --argjson duration "$((SECONDS - ai_operation_entry))" --argjson exit_code "$result_exit" --argjson transport_exit "$transport_exit" \
-        --argjson work "$work_json" --argjson tests "$tests_json" --argjson dependency "$dependency_json" --argjson no_push "$no_push" --argjson seconds "$timeout_seconds" --argjson cleanup_exit "$cleanup_exit" \
-        '{schema_version:1,session:$session,repo:$repo,agent:$agent,status:$status,error:$error,exit_code:$exit_code,duration_seconds:$duration,transport:{status:$transport,exit_code:$transport_exit},work:$work,tests:$tests,dependency:$dependency,publication:{no_push:$no_push,status:$publication},cleanup:{status:$cleanup,exit_code:$cleanup_exit},deadline:{seconds:$seconds,expired:false},evidence_dir:$evidence}'
+        --argjson no_push "$no_push" --argjson seconds "$timeout_seconds" --argjson cleanup_exit "$cleanup_exit" \
+        'input as $work | input as $tests | input as $dependency | {schema_version:1,session:$session,repo:$repo,agent:$agent,status:$status,error:$error,exit_code:$exit_code,duration_seconds:$duration,transport:{status:$transport,exit_code:$transport_exit},work:$work,tests:$tests,dependency:$dependency,publication:{no_push:$no_push,status:$publication},cleanup:{status:$cleanup,exit_code:$cleanup_exit},deadline:{seconds:$seconds,expired:false},evidence_dir:$evidence}'
     return "$result_exit"
 }
 
@@ -3935,13 +3941,13 @@ run_dep_update_transactions() {
                 if [[ "$operation_exit" -eq 0 ]]; then
                     head="$candidate"
                     updated_count=$((updated_count + 1))
-                    record=$(jq -cn --argjson request "$request" --argjson session "$session" --arg evidence "$attempt" \
-                        '$request + $session.dependency + {status:"updated",tests:$session.tests,commit:$session.work.after_head,evidence_dir:$evidence,publication:"pending"}') || return 2
+                    record=$(run_with_input "$session" jq -c --argjson request "$request" --arg evidence "$attempt" \
+                        '. as $session | $request + $session.dependency + {status:"updated",tests:$session.tests,commit:$session.work.after_head,evidence_dir:$evidence,publication:"pending"}') || return 2
                 else
                     status=failed; result_exit=1; error='Validated dependency could not be promoted without changing repository ownership'
                     [[ "$operation_exit" -ne 124 ]] || status=timeout
-                    record=$(jq -cn --argjson request "$request" --argjson session "$session" --arg evidence "$attempt" --arg error "$error" \
-                        '$request + $session.dependency + {status:"unverified",tests:$session.tests,error_code:"promotion_failed",error:$error,evidence_dir:$evidence}') || return 2
+                    record=$(run_with_input "$session" jq -c --argjson request "$request" --arg evidence "$attempt" --arg error "$error" \
+                        '. as $session | $request + $session.dependency + {status:"unverified",tests:$session.tests,error_code:"promotion_failed",error:$error,evidence_dir:$evidence}') || return 2
                 fi
             else
                 dep_status=$(run_with_input "$session" jq -r '.dependency.status // "failed"') || return 2
@@ -3955,10 +3961,10 @@ run_dep_update_transactions() {
                     dep_status=reverted
                 fi
                 case "$dep_status" in skipped|unverified|reverted) ;; *) dep_status=failed ;; esac
-                record=$(jq -cn --argjson request "$request" --argjson session "$session" --arg dep_status "$dep_status" --arg evidence "$attempt" --arg retained "$head" \
-                    '$request + ($session.dependency // {}) + {status:$dep_status,tests:($session.tests // null),error:($session.error // "Dependency update not completed"),error_code:($session.dependency.error_code // "update_failed"),actual_version:($session.dependency.actual_version // null),evidence_dir:$evidence,rollback:{status:"isolated",preserved_head:$retained}}') || return 2
+                record=$(run_with_input "$session" jq -c --argjson request "$request" --arg dep_status "$dep_status" --arg evidence "$attempt" --arg retained "$head" \
+                    '. as $session | $request + ($session.dependency // {}) + {status:$dep_status,tests:($session.tests // null),error:($session.error // "Dependency update not completed"),error_code:($session.dependency.error_code // "update_failed"),actual_version:($session.dependency.actual_version // null),evidence_dir:$evidence,rollback:{status:"isolated",preserved_head:$retained}}') || return 2
             fi
-            records=$(run_with_input "$records" jq -c --argjson record "$record" '. + [$record]') || return 2
+            records=$(printf '%s\n' "$records" "$record" | jq -cn 'input as $prior | $prior + [input]') || return 2
             printf '%s\n' "$records" > "$evidence/dependencies.json" || return 2
         done < <(run_with_input "$requests" jq -c '.[]')
     fi
@@ -3995,12 +4001,12 @@ run_dep_update_transactions() {
     records=$(run_with_input "$records" jq -c --arg publication "$publication" \
         'map(. + {before_version:(.before_version // null),actual_version:(.actual_version // null)} |
             if .status == "updated" then .publication=$publication else . end)') || return 2
-    jq -cn --arg repo "$repo" --arg status "$status" --arg error "$error" --arg evidence "$evidence" \
+    run_with_input "$records" jq -c --arg repo "$repo" --arg status "$status" --arg error "$error" --arg evidence "$evidence" \
         --arg before "$initial_head" --arg after "$observed_head" --arg ref "$observed_ref" --arg retained "$head" --arg publication "$publication" \
         --argjson final_state_verified "$final_state_verified" \
-        --argjson exit_code "$result_exit" --argjson count "$count" --argjson updated "$updated_count" --argjson records "$records" \
+        --argjson exit_code "$result_exit" --argjson count "$count" --argjson updated "$updated_count" \
         --argjson no_push "$no_push" --argjson duration "$((SECONDS - started))" \
-        '{repo:$repo,status:$status,error:$error,exit_code:$exit_code,deps_outdated_before:$count,deps_updated:$updated,dependencies:$records,
+        '{repo:$repo,status:$status,error:$error,exit_code:$exit_code,deps_outdated_before:$count,deps_updated:$updated,dependencies:.,
           before_head:$before,after_head:$after,ref:$ref,last_verified_head:$retained,final_state_verified:$final_state_verified,
           publication:{no_push:$no_push,status:$publication},duration_seconds:$duration,evidence_dir:$evidence}' > "$evidence/result.json" || return 2
     cat "$evidence/result.json"
@@ -4238,8 +4244,8 @@ cmd_dep_update() {
             # Preserve typed per-manager details when the result is valid JSON.
             local scan_details
             scan_details=$(printf '%s\n' "$outdated_json" | jq -cs 'if length == 1 then .[0] else null end') || scan_details=null
-            results+=("$(jq -cn --arg repo "$repo_path" --argjson scan "$scan_details" \
-                '{repo:$repo,status:"failed",error:"Dependency scan failed",scan:$scan}')")
+            results+=("$(printf '%s\n' "$scan_details" | jq -c --arg repo "$repo_path" \
+                '{repo:$repo,status:"failed",error:"Dependency scan failed",scan:.}')")
             continue
         fi
 
@@ -4295,7 +4301,7 @@ cmd_dep_update() {
                 .outdated // [] | .[] |
                 "  \($mgr) \(if .crate_name or .project then "[\(.crate_name // .project)] " else "" end)\(.name): \(.current) -> \(.latest)"
             ' >&2 || true
-            results+=("$(jq -cen --arg repo "$repo_path" --argjson deps "$outdated_json" '{repo:$repo,status:"pending",outdated:$deps}')")
+            results+=("$(printf '%s\n' "$outdated_json" | jq -ce --arg repo "$repo_path" '{repo:$repo,status:"pending",outdated:.}')")
             continue
         fi
 
@@ -4376,15 +4382,12 @@ cmd_dep_update() {
 
     # JSON output if requested
     if [[ "$JSON_OUTPUT" == "true" ]]; then
-        local results_json
-        results_json=$(printf '%s\n' ${results[@]+"${results[@]}"} | jq -s '.')
-        jq -n \
-            --argjson results "$results_json" \
+        printf '%s\n' ${results[@]+"${results[@]}"} | jq -s \
             --arg processed "$processed" \
             --arg updated "$updated" \
             --arg failed "$failed" \
             --arg skipped "$skipped" \
-            '{processed: ($processed|tonumber), updated: ($updated|tonumber), failed: ($failed|tonumber), skipped: ($skipped|tonumber), results: $results}'
+            '{processed: ($processed|tonumber), updated: ($updated|tonumber), failed: ($failed|tonumber), skipped: ($skipped|tonumber), results: .}' || return 3
     fi
 
     # Exit code based on results

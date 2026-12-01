@@ -376,6 +376,14 @@ create_ai_cli_fixture() {
     if [[ "$command" == dep-update ]]; then
         printf '%s\n' '{"name":"fixture","dependencies":{"example-package":"1.0.0"}}' > "$repo_path/package.json"
         printf '%s\n' '{"name":"fixture","lockfileVersion":3,"requires":true,"packages":{"":{"name":"fixture","dependencies":{"example-package":"1.0.0"}},"node_modules/example-package":{"version":"1.0.0"}}}' > "$repo_path/package-lock.json"
+        if [[ "${2:-}" == large-lock ]]; then
+            # Each snapshot exceeds Linux's per-argument limit. Preserve both
+            # graphs through candidate promotion and the top-level CLI envelope.
+            jq -c '.packages += (reduce range(2500) as $i ({};
+                .["node_modules/transitive-" + ($i|tostring)] = {version:"1.2.3",integrity:"sha512-fixture"}))' \
+                "$repo_path/package-lock.json" > "$env_root/large-lock.json" || return 1
+            cp "$env_root/large-lock.json" "$repo_path/package-lock.json" || return 1
+        fi
         printf 'node_modules/\n' > "$repo_path/.gitignore"
     fi
     git -C "$repo_path" add --all || return 1
@@ -446,6 +454,10 @@ set -uo pipefail
 case "${1:-}" in
     outdated)
         [[ "${2:-}" == --json ]] || exit 2
+        if [[ -f "$NTM_MOCK_STATE_FILE.outdated" ]]; then
+            cat "$NTM_MOCK_STATE_FILE.outdated" || exit 2
+            exit 1
+        fi
         printf '%s\n' '{"example-package":{"current":"1.0.0","wanted":"1.0.1","latest":"1.0.1","type":"dependencies"}}'
         exit 1 ;;
     ls)
@@ -709,11 +721,21 @@ test_ai_cli_dry_run_is_read_only() {
         repo_path="$env_root/projects/repo"
         before=$(git -C "$repo_path" rev-parse HEAD)
         index_before=$(git hash-object "$repo_path/.git/index")
+        if [[ "$command" == dep-update ]]; then
+            jq -cn 'reduce range(2000) as $i ({}; .["package-" + ($i|tostring)] =
+                {current:"1.0.0",wanted:"1.1.0",latest:"1.1.0",type:"dependencies"})' \
+                > "$env_root/ntm.state.outdated" || return 1
+        fi
         rc=0
         run_ai_cli_fixture "$env_root" "$command" session_work false --dry-run || rc=$?
-        cat "$env_root/cli.stderr" >&2
+        if [[ "$rc" -ne 0 ]]; then tail -20 "$env_root/cli.stderr" >&2; fi
         result=$(cat "$env_root/cli.stdout")
         assert_equals 0 "$rc" "$command dry-run returns success"
+        if [[ "$command" == dep-update ]]; then
+            assert_success "Large dry-run discovery returns every requested update" jq -e \
+                '.data.results[0] | .status == "pending" and .outdated.total_outdated == 2000 and
+                 (.outdated.results[0].outdated | length) == 2000' "$env_root/cli.stdout"
+        fi
         assert_success "$command dry-run stdout is exactly one JSON value" jq -e -s 'length == 1' <<< "$result"
         assert_equals "$before" "$(git -C "$repo_path" rev-parse HEAD)" "$command dry-run preserves actual HEAD"
         assert_equals "$index_before" "$(git hash-object "$repo_path/.git/index")" "$command dry-run preserves the exact actual index"
@@ -751,7 +773,7 @@ test_dep_update_cli_relative_repo_preserves_physical_identity() {
 
 test_dep_update_cli_configured_repo_uses_verified_transactions() {
     local env_root repo_path before after rc=0 result transaction
-    env_root=$(create_ai_cli_fixture dep-update) || return 1
+    env_root=$(create_ai_cli_fixture dep-update large-lock) || return 1
     repo_path="$env_root/projects/repo"
     before=$(git -C "$repo_path" rev-parse HEAD) || return 1
     AI_CLI_USE_CONFIGURED=true run_ai_cli_fixture "$env_root" dep-update session_work false --no-push || rc=$?
@@ -767,6 +789,11 @@ test_dep_update_cli_configured_repo_uses_verified_transactions() {
     assert_equals success "$(jq -r '.status' <<< "$transaction")" "Configured selection returns verified transaction success"
     assert_equals 1 "$(jq -r '.deps_updated' <<< "$transaction")" "Configured selection counts the individually verified update"
     assert_equals updated "$(jq -r '.dependencies[0].status' <<< "$transaction")" "Configured selection includes a retained dependency receipt"
+    assert_success "Both full-size resolutions survive final CLI serialization" jq -e \
+        '.data.results[0].dependencies[0] | (.resolution_before | length) == 2502 and
+         (.resolution_after | length) == 2502 and
+         .resolution_before["node_modules/example-package"].version == "1.0.0" and
+         .resolution_after["node_modules/example-package"].version == "1.0.1"' "$env_root/cli.stdout"
     assert_equals "$after" "$(jq -r '.dependencies[0].commit' <<< "$transaction")" "Configured receipt binds the promoted commit"
     assert_equals "$after" "$(cat "$env_root/ntm.state.tested")" "Configured selection runs host tests on the exact promoted commit"
     assert_equals 1.0.1 "$(git -C "$repo_path" show HEAD:package.json | jq -r '.dependencies["example-package"]')" "Configured selection commits the actual manifest version"
