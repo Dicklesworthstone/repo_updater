@@ -14462,6 +14462,11 @@ cmd_sync() {
 
 cmd_status() {
     local status_exit=0
+    if ! git_routing_environment_safe; then
+        log_error "Inherited Git routing overrides prevent status from inspecting the configured checkout"
+        [[ "$JSON_OUTPUT" != true ]] || emit_structured "$(build_json_envelope status '{"error":{"reason":"unsafe_git_environment"}}' '{"exit_code":4}')"
+        return 4
+    fi
     # Ensure config exists
     if [[ ! -d "$RU_CONFIG_DIR" ]]; then
         log_info "No configuration found. Run: ru init"
@@ -14492,7 +14497,7 @@ cmd_status() {
     fi
 
     local repo_spec url branch custom_name local_path repo_id
-    local status ahead behind dirty freshness branch_name mismatch status_info status_display
+    local status ahead behind dirty freshness branch_name mismatch status_info status_display fetch
     local -a rows=()
     if [[ "$JSON_OUTPUT" != true ]]; then
         log_info "Repository Status ($total repos)"
@@ -14516,14 +14521,24 @@ cmd_status() {
         resolve_repo_spec "$repo_spec" "$PROJECTS_DIR" "$LAYOUT" url branch custom_name local_path repo_id || continue
         status=missing ahead=0 behind=0 dirty=false freshness=unavailable branch_name="" mismatch=false
         if [[ -d "$local_path" ]]; then
-            status_info=$(get_repo_status "$local_path" "$FETCH_REMOTES" "$branch") || :
+            fetch="$FETCH_REMOTES"
+            # A fetch writes refs and FETCH_HEAD. Verify origin before allowing
+            # it, even when another checkout now occupies the configured path.
+            if check_remote_mismatch "$local_path" "$url"; then
+                mismatch=true
+                fetch=false
+            fi
+            status_info=$(get_repo_status "$local_path" "$fetch" "$branch") || :
             # Read by position. Valid Git branch names can contain equals signs
             # and text that resembles an internal status field.
             run_with_input "$status_info" read -r status ahead behind dirty freshness branch_name
             status=${status#STATUS=} ahead=${ahead#AHEAD=} behind=${behind#BEHIND=}
             dirty=${dirty#DIRTY=} freshness=${freshness#FRESHNESS=} branch_name=${branch_name#BRANCH=}
-            if [[ "$status" != not_git ]] && check_remote_mismatch "$local_path" "$url"; then
-                mismatch=true
+            if [[ "$status" == not_git ]]; then
+                mismatch=false
+            elif [[ "$mismatch" == true && "$FETCH_REMOTES" == true ]]; then
+                status=mismatch freshness=unavailable ahead=-1 behind=-1
+                status_exit=1
             fi
             [[ "$status" != fetch_failed ]] || status_exit=1
         elif [[ -e "$local_path" ]]; then

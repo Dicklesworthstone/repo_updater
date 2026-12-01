@@ -396,7 +396,7 @@ test_status_requested_fetch_failure_is_visible() {
     local remote repo output rc=0 before
     remote=$(create_remote_repo fetch-error)
     repo=$(clone_to_projects "$remote" fetch-error)
-    git -C "$repo" remote set-url origin "$E2E_TEMP_DIR/missing-remote.git"
+    git -C "$repo" config "url.$E2E_TEMP_DIR/missing-remote.git.insteadOf" "https://github.com/testowner/fetch-error"
     before=$(git -C "$repo" rev-parse HEAD)
     init_test_config
     add_repo_to_config fetch-error
@@ -421,6 +421,42 @@ test_status_requested_fetch_failure_is_visible() {
     output=$("$E2E_RU_SCRIPT" status --no-fetch --json --non-interactive 2> "$E2E_LOG_DIR/cached-status.stderr") || rc=$?
     assert_equals 0 "$rc" "Explicit cached status succeeds without fetching"
     assert_equals cached "$(jq -r '.data.repos[0].freshness' <<< "$output")" "No-fetch data is labeled cached"
+    e2e_preserve_on_failure
+    e2e_cleanup
+}
+
+test_status_fetch_verifies_checkout_ownership() {
+    setup_status_env
+    init_test_config
+    local remote repo before fetch_file output rc=0
+    remote=$(create_remote_repo ownership)
+    repo=$(clone_to_projects "$remote" ownership)
+    add_repo_to_config ownership
+    before=$(git -C "$repo" rev-parse refs/remotes/origin/main)
+    add_remote_commit "$E2E_TEMP_DIR/work/ownership" "Unfetched change"
+    fetch_file="$repo/.git/FETCH_HEAD"
+    printf 'preserve this fetch record\n' > "$fetch_file"
+    git -C "$repo" remote set-url origin https://github.com/other/ownership
+    git -C "$repo" config "url.$remote.insteadOf" https://github.com/other/ownership
+    output=$("$E2E_RU_SCRIPT" status --fetch --json --non-interactive) || rc=$?
+    assert_equals 1 "$rc" "Status cannot refresh the requested identity from a replacement checkout"
+    assert_equals '["mismatch",true,"unavailable",-1,-1]' \
+        "$(jq -c '.data.repos[0] | [.status,.mismatch,.freshness,.ahead,.behind]' <<< "$output")" "Replacement has no fresh counts"
+    assert_equals "$before" "$(git -C "$repo" rev-parse refs/remotes/origin/main)" "Refusal preserves replacement tracking refs"
+    assert_equals 'preserve this fetch record' "$(cat "$fetch_file")" "Refusal preserves replacement FETCH_HEAD"
+
+    git -C "$repo" remote set-url origin https://github.com/testowner/ownership
+    git -C "$repo" config --replace-all "url.$remote.insteadOf" https://github.com/testowner/ownership
+    rc=0
+    output=$(GIT_INDEX_FILE="$E2E_TEMP_DIR/alternate.index" "$E2E_RU_SCRIPT" status --fetch --json --non-interactive) || rc=$?
+    assert_equals 4 "$rc" "An inherited index cannot stand in for the configured checkout"
+    assert_equals unsafe_git_environment "$(jq -r '.data.error.reason' <<< "$output")" "Routing refusal is machine-readable"
+    assert_equals 'preserve this fetch record' "$(cat "$fetch_file")" "Routing refusal precedes fetch"
+    rc=0
+    output=$("$E2E_RU_SCRIPT" status --fetch --json --non-interactive) || rc=$?
+    assert_equals 0 "$rc" "Verified origin can be refreshed"
+    assert_equals '["behind",false,"fetched",1]' \
+        "$(jq -c '.data.repos[0] | [.status,.mismatch,.freshness,.behind]' <<< "$output")" "Verified checkout sees its remote update"
     e2e_preserve_on_failure
     e2e_cleanup
 }
@@ -587,6 +623,7 @@ run_test test_status_uses_only_the_configured_checkout
 run_test test_status_checks_configured_branch_and_tag
 run_test test_status_no_fetch_uses_cache
 run_test test_status_requested_fetch_failure_is_visible
+run_test test_status_fetch_verifies_checkout_ownership
 run_test test_status_fetch_updates_refs
 run_test test_status_shows_missing
 run_test test_status_json_output
