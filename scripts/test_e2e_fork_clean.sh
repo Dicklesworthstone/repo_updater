@@ -382,6 +382,346 @@ test_push_failure_is_not_success() {
     e2e_cleanup
 }
 
+test_reset_publication_can_be_retried_without_repeating_cleanup() {
+    e2e_setup
+    mkdir -p "$E2E_TEMP_DIR/remotes"
+    local UPSTREAM_DIR ORIGIN_DIR LOCAL_DIR
+    setup_fork_env retrypushrepo
+    add_local_commit "$LOCAL_DIR" 'work retained by the rescue branch'
+    git -C "$LOCAL_DIR" push --quiet origin refs/heads/main:refs/heads/main
+    init_fork_config test_owner/retrypushrepo
+
+    local original upstream out rc=0 rescue_refs cleanup_reflog original_head
+    original=$(git -C "$LOCAL_DIR" rev-parse refs/heads/main)
+    upstream=$(git -C "$UPSTREAM_DIR" rev-parse refs/heads/main)
+    printf '%s\n' '#!/usr/bin/env bash' \
+        'printf "push\n" >> "$RU_FORK_TEST_PUSH_LOG"' \
+        '[[ "${RU_FORK_TEST_REJECT:-false}" != true ]]' > "$ORIGIN_DIR/hooks/pre-receive"
+    chmod +x "$ORIGIN_DIR/hooks/pre-receive"
+    local push_log="$E2E_TEMP_DIR/push.calls"
+
+    out=$(RU_FORK_TEST_PUSH_LOG="$push_log" RU_FORK_TEST_REJECT=true \
+        "$E2E_RU_SCRIPT" fork-clean --reset --force --push --no-fetch --json 2> "$E2E_LOG_DIR/retry-first.stderr") || rc=$?
+    assert_equals 1 "$rc" "Receiver failure is reported after local cleanup"
+    assert_equals "$upstream" "$(git -C "$LOCAL_DIR" rev-parse refs/heads/main)" "Local cleanup finishes before publication fails"
+    assert_equals "$original" "$(git -C "$ORIGIN_DIR" rev-parse refs/heads/main)" "Rejected receiver keeps its previous branch"
+    rescue_refs=$(git -C "$LOCAL_DIR" for-each-ref --format='%(refname) %(objectname)' refs/heads/rescue/)
+    assert_contains "$rescue_refs" "$original" "Rescue branch retains the original local work"
+    cleanup_reflog=$(git -C "$LOCAL_DIR" reflog show --format='%H %gs' refs/heads/main)
+
+    rc=0
+    out=$(RU_FORK_TEST_PUSH_LOG="$push_log" RU_FORK_TEST_REJECT=true \
+        "$E2E_RU_SCRIPT" fork-clean --reset --force --push --no-fetch --json 2> "$E2E_LOG_DIR/retry-failed.stderr") || rc=$?
+    assert_equals 1 "$rc" "A clean local branch cannot hide a repeated publication failure"
+    assert_equals failed "$(jq -r '.data.results[0].status' <<< "$out")" "Repeated publication failure remains visible in JSON"
+    assert_equals 2 "$(wc -l < "$push_log" | tr -d ' ')" "Retry reaches the receiver again"
+
+    # Publication concerns main, but the user's current branch and work must
+    # remain intact. A push-only continuation needs no checkout or reset.
+    git -C "$LOCAL_DIR" checkout --quiet -b feature
+    add_local_commit "$LOCAL_DIR" 'independent feature work'
+    original_head=$(git -C "$LOCAL_DIR" rev-parse HEAD)
+    rc=0
+    out=$(RU_FORK_TEST_PUSH_LOG="$push_log" \
+        "$E2E_RU_SCRIPT" fork-clean --reset --force --push --no-fetch --dry-run --json 2> "$E2E_LOG_DIR/retry-preview.stderr") || rc=$?
+    assert_equals 0 "$rc" "Pending publication can be previewed"
+    assert_equals dry-run "$(jq -r '.data.results[0].status' <<< "$out")" "Preview reports the pending publication"
+    assert_contains "$(jq -r '.data.results[0].message' <<< "$out")" 'push to origin/main' "Preview identifies the receiver branch"
+    assert_equals 2 "$(wc -l < "$push_log" | tr -d ' ')" "Preview never invokes the receiver hook"
+
+    rc=0
+    out=$(RU_FORK_TEST_PUSH_LOG="$push_log" \
+        "$E2E_RU_SCRIPT" fork-clean --reset --force --push --no-fetch --json 2> "$E2E_LOG_DIR/retry-success.stderr") || rc=$?
+    assert_equals 0 "$rc" "Publication succeeds when the receiver recovers"
+    assert_equals "$upstream" "$(git -C "$ORIGIN_DIR" rev-parse refs/heads/main)" "Retry actually updates the receiver to the cleaned branch"
+    assert_equals 3 "$(wc -l < "$push_log" | tr -d ' ')" "Exactly one successful publication follows the two rejections"
+    assert_success "Push-only completion reports publication without inventing local cleanup" jq -e \
+        '.data.results[0].status == "published" and .data.summary.published == 1 and .data.summary.cleaned == 0 and .data.summary.rescued == 0 and .data.summary.failed == 0 and .data.summary.removed_commits == 0' <<< "$out"
+    assert_equals "$original_head" "$(git -C "$LOCAL_DIR" rev-parse HEAD)" "Feature work remains checked out"
+    assert_equals refs/heads/feature "$(git -C "$LOCAL_DIR" symbolic-ref HEAD)" "Original branch identity is preserved"
+    assert_equals "$cleanup_reflog" "$(git -C "$LOCAL_DIR" reflog show --format='%H %gs' refs/heads/main)" "Retries never repeat the local reset"
+    assert_equals "$rescue_refs" "$(git -C "$LOCAL_DIR" for-each-ref --format='%(refname) %(objectname)' refs/heads/rescue/)" "Retries preserve the original rescue evidence without creating duplicate refs"
+
+    # A successful retry is idempotent: inspect the receiver, then report it
+    # already published without running a client or receiver push hook again.
+    printf '%s\n' '#!/usr/bin/env bash' 'exit 73' > "$LOCAL_DIR/.git/hooks/pre-push"
+    chmod +x "$LOCAL_DIR/.git/hooks/pre-push"
+    rc=0
+    out=$(RU_FORK_TEST_PUSH_LOG="$push_log" \
+        "$E2E_RU_SCRIPT" fork-clean --reset --force --push --no-fetch --json 2> "$E2E_LOG_DIR/retry-idempotent.stderr") || rc=$?
+    assert_equals 0 "$rc" "Verified completed publication needs no redundant push"
+    assert_contains "$(jq -r '.data.results[0].message' <<< "$out")" 'already published' "Repeat reports observed receiver completion"
+    assert_equals 3 "$(wc -l < "$push_log" | tr -d ' ')" "Repeat invokes no receiver mutation"
+    e2e_cleanup
+}
+
+test_partial_publication_retries_only_unfinished_receivers() {
+    e2e_setup
+    mkdir -p "$E2E_TEMP_DIR/remotes"
+    local UPSTREAM_DIR ORIGIN_DIR LOCAL_DIR
+    setup_fork_env multipushrepo
+    add_local_commit "$LOCAL_DIR" 'local work before partial publication'
+    git -C "$LOCAL_DIR" push --quiet origin refs/heads/main:refs/heads/main
+    local mirror="$E2E_TEMP_DIR/remotes/mirror.git" original upstream out rc=0 rescue_refs
+    local first_log="$E2E_TEMP_DIR/first.calls" second_log="$E2E_TEMP_DIR/second.calls"
+    git clone --quiet --bare "$ORIGIN_DIR" "$mirror"
+    git -C "$LOCAL_DIR" remote set-url --add --push origin "$ORIGIN_DIR"
+    git -C "$LOCAL_DIR" remote set-url --add --push origin "$mirror"
+    git -C "$LOCAL_DIR" remote set-url --add --push origin "$mirror"
+    original=$(git -C "$LOCAL_DIR" rev-parse refs/heads/main)
+    upstream=$(git -C "$UPSTREAM_DIR" rev-parse refs/heads/main)
+    git -C "$LOCAL_DIR" tag --annotate --message 'must remain local' unrelated-tag "$upstream"
+    git -C "$LOCAL_DIR" config push.followTags true
+    printf '%s\n' '#!/usr/bin/env bash' \
+        'printf "push\n" >> "$RU_FORK_TEST_FIRST_LOG"' > "$ORIGIN_DIR/hooks/pre-receive"
+    printf '%s\n' '#!/usr/bin/env bash' \
+        'printf "push\n" >> "$RU_FORK_TEST_SECOND_LOG"' \
+        '[[ "${RU_FORK_TEST_REJECT_SECOND:-false}" != true ]]' > "$mirror/hooks/pre-receive"
+    chmod +x "$ORIGIN_DIR/hooks/pre-receive" "$mirror/hooks/pre-receive"
+    init_fork_config test_owner/multipushrepo
+
+    out=$(RU_FORK_TEST_FIRST_LOG="$first_log" RU_FORK_TEST_SECOND_LOG="$second_log" RU_FORK_TEST_REJECT_SECOND=true \
+        "$E2E_RU_SCRIPT" fork-clean --reset --force --push --no-fetch --json 2> "$E2E_LOG_DIR/multi-first.stderr") || rc=$?
+    assert_equals 1 "$rc" "Failure at one receiver prevents overall publication success"
+    assert_equals "$upstream" "$(git -C "$ORIGIN_DIR" rev-parse refs/heads/main)" "First receiver accepts the exact cleaned branch"
+    assert_equals "$original" "$(git -C "$mirror" rev-parse refs/heads/main)" "Rejecting receiver preserves its original branch"
+    assert_equals "$upstream" "$(git -C "$LOCAL_DIR" rev-parse refs/heads/main)" "Local cleanup remains available for retry"
+    assert_equals 1 "$(wc -l < "$first_log" | tr -d ' ')" "First receiver was published once"
+    assert_equals 1 "$(wc -l < "$second_log" | tr -d ' ')" "Explicit per-receiver lease reaches the second receiver despite updated origin tracking"
+    rescue_refs=$(git -C "$LOCAL_DIR" for-each-ref --format='%(refname) %(objectname)' refs/heads/rescue/)
+
+    rc=0
+    out=$(RU_FORK_TEST_FIRST_LOG="$first_log" RU_FORK_TEST_SECOND_LOG="$second_log" \
+        "$E2E_RU_SCRIPT" fork-clean --reset --force --push --no-fetch --json 2> "$E2E_LOG_DIR/multi-retry.stderr") || rc=$?
+    assert_equals 0 "$rc" "Partial publication converges after the remaining receiver recovers"
+    assert_equals "$upstream" "$(git -C "$mirror" rev-parse refs/heads/main)" "Retry publishes the exact branch to the remaining receiver"
+    assert_equals 1 "$(wc -l < "$first_log" | tr -d ' ')" "Completed receiver is never republished"
+    assert_equals 2 "$(wc -l < "$second_log" | tr -d ' ')" "Remaining receiver is retried exactly once despite its duplicate push URL"
+    assert_equals "$rescue_refs" "$(git -C "$LOCAL_DIR" for-each-ref --format='%(refname) %(objectname)' refs/heads/rescue/)" "Partial retry creates no duplicate rescue refs"
+    assert_success "Multi-receiver recovery reports verified publication without repeating cleanup" jq -e \
+        '.data.results[0].status == "published" and .data.summary.published == 1 and .data.summary.cleaned == 0 and .data.summary.rescued == 0 and .data.summary.failed == 0' <<< "$out"
+    assert_equals '' "$(git -C "$ORIGIN_DIR" for-each-ref --format='%(refname)' refs/tags)" "Origin receives no unrelated tags from push.followTags"
+    assert_equals '' "$(git -C "$mirror" for-each-ref --format='%(refname)' refs/tags)" "Mirror receives no unrelated tags from push.followTags"
+    e2e_cleanup
+}
+
+test_publication_lease_preserves_concurrent_receiver_work() {
+    e2e_setup
+    mkdir -p "$E2E_TEMP_DIR/remotes"
+    local UPSTREAM_DIR ORIGIN_DIR LOCAL_DIR
+    setup_fork_env receiveracerepo
+    add_local_commit "$LOCAL_DIR" 'local work before cleanup'
+    git -C "$LOCAL_DIR" push --quiet origin refs/heads/main:refs/heads/main
+    local original upstream concurrent out rc=0
+    local peer="$E2E_TEMP_DIR/peer" hook_log="$E2E_TEMP_DIR/pre-push.calls"
+    original=$(git -C "$LOCAL_DIR" rev-parse refs/heads/main)
+    upstream=$(git -C "$UPSTREAM_DIR" rev-parse refs/heads/main)
+    git clone --quiet "$ORIGIN_DIR" "$peer"
+    printf 'concurrent receiver work\n' > "$peer/concurrent.txt"
+    git -C "$peer" add concurrent.txt
+    git -C "$peer" commit --quiet -m 'concurrent receiver work'
+    concurrent=$(git -C "$peer" rev-parse HEAD)
+    # Transfer the new object under another ref. The local pre-push hook moves
+    # receiver main after Git advertises its old tip to the cleanup push.
+    git -C "$peer" push --quiet origin HEAD:refs/heads/concurrent-work
+    git -C "$LOCAL_DIR" fetch --quiet origin refs/heads/concurrent-work:refs/remotes/origin/concurrent-work
+    printf '%s\n' '#!/usr/bin/env bash' \
+        'printf "hook\n" >> "$RU_FORK_TEST_HOOK_LOG"' \
+        'git --git-dir="$RU_FORK_TEST_RECEIVER" update-ref refs/heads/main "$RU_FORK_TEST_CONCURRENT" "$RU_FORK_TEST_OLD"' \
+        'git update-ref refs/remotes/origin/main "$RU_FORK_TEST_CONCURRENT" "$RU_FORK_TEST_OLD"' > "$LOCAL_DIR/.git/hooks/pre-push"
+    chmod +x "$LOCAL_DIR/.git/hooks/pre-push"
+    init_fork_config test_owner/receiveracerepo
+
+    out=$(RU_FORK_TEST_HOOK_LOG="$hook_log" RU_FORK_TEST_RECEIVER="$ORIGIN_DIR" \
+        RU_FORK_TEST_CONCURRENT="$concurrent" RU_FORK_TEST_OLD="$original" \
+        "$E2E_RU_SCRIPT" fork-clean --reset --force --push --no-fetch --json 2> "$E2E_LOG_DIR/receiver-race.stderr") || rc=$?
+    assert_equals 1 "$rc" "Concurrent receiver change rejects the destructive publication"
+    assert_equals 1 "$(wc -l < "$hook_log" | tr -d ' ')" "The real project hook ran after receiver inspection"
+    assert_equals "$concurrent" "$(git -C "$ORIGIN_DIR" rev-parse refs/heads/main)" "Receiver keeps the concurrent commit"
+    assert_equals "$concurrent" "$(git -C "$LOCAL_DIR" rev-parse refs/remotes/origin/main)" "A newly refreshed tracking ref cannot weaken the captured lease"
+    assert_equals "$upstream" "$(git -C "$LOCAL_DIR" rev-parse refs/heads/main)" "Verified local cleanup remains intact for inspection"
+    assert_contains "$(git -C "$LOCAL_DIR" for-each-ref --format='%(objectname)' refs/heads/rescue/)" "$original" "The original local work remains reachable through its rescue ref"
+    assert_success "Concurrent receiver failure never claims publication" jq -e \
+        '.data.summary.failed == 1 and .data.summary.published == 0 and .data.results[0].status == "failed" and ._meta.exit_code == 1' <<< "$out"
+    e2e_cleanup
+}
+
+test_publication_refuses_unretained_receiver_history() {
+    local mode
+    for mode in unknown tracking mirror no-rescue; do
+        e2e_setup
+        mkdir -p "$E2E_TEMP_DIR/remotes"
+        local UPSTREAM_DIR ORIGIN_DIR LOCAL_DIR
+        setup_fork_env "unretained-${mode}"
+        add_local_commit "$LOCAL_DIR" 'known local pollution'
+        git -C "$LOCAL_DIR" push --quiet origin refs/heads/main:refs/heads/main
+        local receiver="$ORIGIN_DIR" mirror="$E2E_TEMP_DIR/remotes/mirror.git"
+        local peer="$E2E_TEMP_DIR/peer" before remote_tip index_before bytes_before reflog_before out rc=0
+        local push_log="$E2E_TEMP_DIR/push.calls"
+        before=$(git -C "$LOCAL_DIR" rev-parse refs/heads/main)
+        if [[ "$mode" == mirror ]]; then
+            git clone --quiet --bare "$ORIGIN_DIR" "$mirror"
+            git -C "$LOCAL_DIR" remote set-url --add --push origin "$ORIGIN_DIR"
+            git -C "$LOCAL_DIR" remote set-url --add --push origin "$mirror"
+            receiver="$mirror"
+        fi
+        git clone --quiet "$receiver" "$peer"
+        printf 'remote work not in local main\n' > "$peer/remote-work.txt"
+        git -C "$peer" add remote-work.txt
+        git -C "$peer" commit --quiet -m 'remote work not retained locally'
+        git -C "$peer" push --quiet origin refs/heads/main:refs/heads/main
+        remote_tip=$(git -C "$receiver" rev-parse refs/heads/main)
+        if [[ "$mode" == tracking ]]; then
+            git -C "$LOCAL_DIR" fetch --quiet origin
+            assert_equals "$remote_tip" "$(git -C "$LOCAL_DIR" rev-parse refs/remotes/origin/main)" "Fixture has the remote object through a tracking ref only"
+            assert_equals '' "$(git -C "$LOCAL_DIR" for-each-ref --contains="$remote_tip" --format='%(refname)' refs/heads refs/tags)" "No local branch or tag retains remote work"
+        else
+            assert_failure "Fixture receiver history is unknown locally: $mode" git -C "$LOCAL_DIR" cat-file -e "$remote_tip^{commit}"
+        fi
+        printf '%s\n' '#!/usr/bin/env bash' 'printf "push\n" >> "$RU_FORK_TEST_PUSH_LOG"' > "$ORIGIN_DIR/hooks/pre-receive"
+        chmod +x "$ORIGIN_DIR/hooks/pre-receive"
+        if [[ "$mode" == mirror ]]; then
+            cp "$ORIGIN_DIR/hooks/pre-receive" "$mirror/hooks/pre-receive"
+        fi
+        index_before=$(git -C "$LOCAL_DIR" write-tree)
+        bytes_before=$(git hash-object "$LOCAL_DIR/local_file.txt")
+        reflog_before=$(git -C "$LOCAL_DIR" reflog show --format='%H %gs' refs/heads/main)
+        init_fork_config "test_owner/unretained-${mode}"
+        local -a extra_args=()
+        [[ "$mode" != no-rescue ]] || extra_args+=(--no-rescue)
+
+        out=$(RU_FORK_TEST_PUSH_LOG="$push_log" "$E2E_RU_SCRIPT" fork-clean --reset --force --push --no-fetch --json \
+            ${extra_args[@]+"${extra_args[@]}"} 2> "$E2E_LOG_DIR/unretained-$mode.stderr") || rc=$?
+        assert_equals 1 "$rc" "Destructive publication refuses unretained receiver history: $mode"
+        assert_equals "$before" "$(git -C "$LOCAL_DIR" rev-parse refs/heads/main)" "Refusal precedes local cleanup: $mode"
+        assert_equals "$index_before" "$(git -C "$LOCAL_DIR" write-tree)" "Refusal preserves the original index: $mode"
+        assert_equals "$bytes_before" "$(git hash-object "$LOCAL_DIR/local_file.txt")" "Refusal preserves committed file bytes: $mode"
+        assert_equals "$reflog_before" "$(git -C "$LOCAL_DIR" reflog show --format='%H %gs' refs/heads/main)" "Refusal leaves the local branch reflog unchanged: $mode"
+        assert_equals '' "$(git -C "$LOCAL_DIR" for-each-ref --format='%(refname)' refs/heads/rescue/)" "Refusal precedes rescue creation: $mode"
+        assert_equals "$remote_tip" "$(git -C "$receiver" rev-parse refs/heads/main)" "Unretained remote work survives: $mode"
+        assert_file_not_exists "$push_log" "All receivers are checked before the first push: $mode"
+        if [[ "$mode" == mirror ]]; then
+            assert_equals "$before" "$(git -C "$ORIGIN_DIR" rev-parse refs/heads/main)" "Unsafe second receiver prevents publication to the first receiver"
+        fi
+        assert_success "JSON reports no cleanup or publication after retention refusal: $mode" jq -e \
+            '.data.summary.failed == 1 and .data.summary.cleaned == 0 and .data.summary.rescued == 0 and .data.summary.published == 0 and .data.results[0].status == "failed" and ._meta.exit_code == 1' <<< "$out"
+        e2e_cleanup
+    done
+}
+
+test_publication_accepts_receiver_history_retained_by_local_refs() {
+    local mode
+    for mode in branch tag; do
+        e2e_setup
+        mkdir -p "$E2E_TEMP_DIR/remotes"
+        local UPSTREAM_DIR ORIGIN_DIR LOCAL_DIR
+        setup_fork_env "retained-${mode}"
+        add_local_commit "$LOCAL_DIR" 'local work to clean'
+        git -C "$LOCAL_DIR" push --quiet origin refs/heads/main:refs/heads/main
+        local peer="$E2E_TEMP_DIR/peer" remote_tip upstream retained_ref out rc=0
+        git clone --quiet "$ORIGIN_DIR" "$peer"
+        printf 'remote work with a durable local reference\n' > "$peer/retained.txt"
+        git -C "$peer" add retained.txt
+        git -C "$peer" commit --quiet -m 'retained remote work'
+        git -C "$peer" push --quiet origin refs/heads/main:refs/heads/main
+        git -C "$LOCAL_DIR" fetch --quiet origin
+        remote_tip=$(git -C "$ORIGIN_DIR" rev-parse refs/heads/main)
+        upstream=$(git -C "$UPSTREAM_DIR" rev-parse refs/heads/main)
+        if [[ "$mode" == branch ]]; then
+            retained_ref=refs/heads/retained-remote-work
+            git -C "$LOCAL_DIR" branch retained-remote-work "$remote_tip"
+        else
+            retained_ref=refs/tags/retained-remote-work
+            git -C "$LOCAL_DIR" tag --annotate --message 'keep remote work' retained-remote-work "$remote_tip"
+        fi
+        init_fork_config "test_owner/retained-${mode}"
+
+        out=$("$E2E_RU_SCRIPT" fork-clean --reset --force --push --no-fetch --json 2> "$E2E_LOG_DIR/retained-$mode.stderr") || rc=$?
+        assert_equals 0 "$rc" "Publication can proceed when a local $mode preserves receiver history"
+        assert_equals "$upstream" "$(git -C "$LOCAL_DIR" rev-parse refs/heads/main)" "Local cleanup reaches upstream with retained $mode"
+        assert_equals "$upstream" "$(git -C "$ORIGIN_DIR" rev-parse refs/heads/main)" "Publication reaches upstream with retained $mode"
+        assert_equals "$remote_tip" "$(git -C "$LOCAL_DIR" rev-parse "$retained_ref^{commit}")" "Remote work remains reachable through the original local $mode"
+        assert_success "Retained-history publication reports verified completion: $mode" jq -e \
+            '.data.summary.cleaned == 1 and .data.summary.published == 1 and .data.summary.failed == 0 and ._meta.exit_code == 0' <<< "$out"
+        e2e_cleanup
+    done
+}
+
+test_publication_destination_change_prevents_local_cleanup() {
+    e2e_setup
+    mkdir -p "$E2E_TEMP_DIR/remotes"
+    local UPSTREAM_DIR ORIGIN_DIR LOCAL_DIR
+    setup_fork_env destinationchange
+    add_local_commit "$LOCAL_DIR" 'local work must survive destination change'
+    git -C "$LOCAL_DIR" push --quiet origin refs/heads/main:refs/heads/main
+    local mirror="$E2E_TEMP_DIR/remotes/mirror.git" upload_pack="$E2E_TEMP_DIR/upload-pack" before out rc=0
+    git clone --quiet --bare "$ORIGIN_DIR" "$mirror"
+    before=$(git -C "$LOCAL_DIR" rev-parse refs/heads/main)
+    printf '%s\n' '#!/usr/bin/env bash' \
+        'git -C "$RU_FORK_TEST_REPO" remote set-url --push origin "$RU_FORK_TEST_NEW_DEST" || exit 1' \
+        'exec git-upload-pack "$@"' > "$upload_pack"
+    chmod +x "$upload_pack"
+    git -C "$LOCAL_DIR" config remote.origin.uploadpack "$upload_pack"
+    init_fork_config test_owner/destinationchange
+
+    out=$(RU_FORK_TEST_REPO="$LOCAL_DIR" RU_FORK_TEST_NEW_DEST="$mirror" \
+        "$E2E_RU_SCRIPT" fork-clean --reset --force --push --no-fetch --json 2> "$E2E_LOG_DIR/destination-change.stderr") || rc=$?
+    assert_equals 1 "$rc" "Changing push destinations during inspection refuses cleanup"
+    assert_equals "$mirror" "$(git -C "$LOCAL_DIR" remote get-url --push origin)" "Native upload-pack fixture actually changed the destination"
+    assert_equals "$before" "$(git -C "$LOCAL_DIR" rev-parse refs/heads/main)" "Destination change preserves local history"
+    assert_equals "$before" "$(git -C "$ORIGIN_DIR" rev-parse refs/heads/main)" "Original receiver stays unchanged"
+    assert_equals "$before" "$(git -C "$mirror" rev-parse refs/heads/main)" "Replacement receiver stays unchanged"
+    assert_equals '' "$(git -C "$LOCAL_DIR" for-each-ref --format='%(refname)' refs/heads/rescue/)" "Destination refusal precedes rescue creation"
+    assert_success "JSON identifies the changed publication destination" jq -e \
+        '.data.summary.failed == 1 and .data.summary.cleaned == 0 and .data.summary.published == 0 and (.data.results[0].message | contains("destinations changed"))' <<< "$out"
+    e2e_cleanup
+}
+
+test_clean_publication_refuses_dirty_checkout_and_stale_local_branch() {
+    local mode
+    for mode in dirty behind; do
+        e2e_setup
+        mkdir -p "$E2E_TEMP_DIR/remotes"
+        local UPSTREAM_DIR ORIGIN_DIR LOCAL_DIR
+        setup_fork_env "refuse${mode}repo"
+        local seed="$E2E_TEMP_DIR/tmp_clone_refuse${mode}repo" upstream old_head out rc=0 index_before
+        old_head=$(git -C "$LOCAL_DIR" rev-parse HEAD)
+        printf 'upstream change\n' >> "$seed/README.md"
+        git -C "$seed" commit --quiet -am 'upstream change'
+        git -C "$seed" push --quiet origin main
+        git -C "$LOCAL_DIR" fetch --quiet upstream
+        upstream=$(git -C "$UPSTREAM_DIR" rev-parse refs/heads/main)
+        if [[ "$mode" == dirty ]]; then
+            git -C "$LOCAL_DIR" merge --quiet --ff-only refs/remotes/upstream/main
+            printf 'uncommitted work\n' >> "$LOCAL_DIR/README.md"
+            printf 'staged work\n' > "$LOCAL_DIR/staged.txt"
+            git -C "$LOCAL_DIR" add staged.txt
+        else
+            git -C "$seed" push --quiet "$ORIGIN_DIR" main
+            # Keep the origin tracking ref current: an ordinary force lease
+            # would allow a stale local branch to rewind this receiver.
+            git -C "$LOCAL_DIR" fetch --quiet origin
+        fi
+        index_before=$(git -C "$LOCAL_DIR" write-tree)
+        init_fork_config "test_owner/refuse${mode}repo"
+        out=$("$E2E_RU_SCRIPT" fork-clean --reset --force --push --no-fetch --json 2> "$E2E_LOG_DIR/refuse-$mode.stderr") || rc=$?
+        assert_equals 1 "$rc" "Unmet publication is reported as a failure: $mode"
+        assert_equals failed "$(jq -r '.data.results[0].status' <<< "$out")" "JSON never reports a successful clean publication: $mode"
+        assert_equals "$index_before" "$(git -C "$LOCAL_DIR" write-tree)" "Refusal preserves the index: $mode"
+        assert_equals '' "$(git -C "$LOCAL_DIR" for-each-ref --format='%(refname)' refs/heads/rescue/)" "Refusal creates no unnecessary rescue branch: $mode"
+        if [[ "$mode" == dirty ]]; then
+            assert_equals "$old_head" "$(git -C "$ORIGIN_DIR" rev-parse refs/heads/main)" "Dirty checkout is never published"
+            assert_file_contains "$LOCAL_DIR/README.md" 'uncommitted work' "Dirty worktree bytes survive"
+            assert_file_contains "$LOCAL_DIR/staged.txt" 'staged work' "Staged file survives"
+        else
+            assert_equals "$old_head" "$(git -C "$LOCAL_DIR" rev-parse HEAD)" "Behind checkout is not reset during push-only recovery"
+            assert_equals "$upstream" "$(git -C "$ORIGIN_DIR" rev-parse refs/heads/main)" "A stale local branch cannot rewind an up-to-date receiver"
+            assert_contains "$(jq -r '.data.results[0].message' <<< "$out")" 'behind upstream' "Refusal explains the required synchronization"
+        fi
+        e2e_cleanup
+    done
+}
+
 #==============================================================================
 # Run Tests
 #==============================================================================
@@ -503,6 +843,13 @@ run_test test_reset_uses_exact_refs_from_detached_checkout
 run_test test_dirty_working_tree_skipped
 run_test test_diverged_default_preserves_history
 run_test test_push_failure_is_not_success
+run_test test_reset_publication_can_be_retried_without_repeating_cleanup
+run_test test_partial_publication_retries_only_unfinished_receivers
+run_test test_publication_lease_preserves_concurrent_receiver_work
+run_test test_publication_refuses_unretained_receiver_history
+run_test test_publication_accepts_receiver_history_retained_by_local_refs
+run_test test_publication_destination_change_prevents_local_cleanup
+run_test test_clean_publication_refuses_dirty_checkout_and_stale_local_branch
 run_test test_empty_and_uninitialized_json_results
 run_test test_missing_repository_reports_unknown_counts
 run_test test_nested_config_cannot_reset_enclosing_checkout

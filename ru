@@ -5542,7 +5542,15 @@ run_commit_publication_transport() {
             # A release pushes its annotated tag object (source) while HEAD
             # stays the tagged commit (candidate); a commit push uses neither.
             local target_ref="$1" expected_head="$2" expected_old="${3:-}"
-            local source="${4:-$2}" candidate="${5:-$2}"
+            local source="${4:-$2}" candidate="${5:-$2}" force_with_lease="${6:-false}"
+            local -a lease_args=()
+            if [[ "$force_with_lease" == true ]]; then
+                # Destructive branch maintenance must name the inspected tip
+                # of this receiver, never infer a lease from a tracking ref.
+                lease_args+=("--force-with-lease=$target_ref:$expected_old")
+            elif [[ "$force_with_lease" != false ]]; then
+                return 1
+            fi
             local guard_dir original_hooks hook
             guard_dir=$(mktemp -d "${TMPDIR:-/tmp}/ru-publication-guard.XXXXXX") || return 1
             original_hooks=$(git -C "$repo_path" rev-parse --git-path hooks) || return 1
@@ -5585,7 +5593,7 @@ fi' > "$guard_dir/hooks/pre-push"
             RU_PUBLICATION_EXPECTED_OLD="$expected_old" RU_PUBLICATION_EXPECTED_DESTINATION="$destination" \
             RU_PUBLICATION_EXPECTED_CANDIDATE="$candidate" RU_PUBLICATION_HOOK_REMOTE="$hook_remote" \
                 run_network_command git -C "$repo_path" "${transport_config[@]}" \
-                -c core.hooksPath="$guard_dir/hooks" push "$transport_remote" "$source:$target_ref"
+                -c core.hooksPath="$guard_dir/hooks" push ${lease_args[@]+"${lease_args[@]}"} "$transport_remote" "$source:$target_ref"
             ;;
         *) return 1 ;;
     esac
@@ -27346,7 +27354,7 @@ cmd_fork_sync() {
 # cmd_fork_clean: Clean main branch pollution with rescue branch backup
 #------------------------------------------------------------------------------
 cmd_fork_clean() {
-    local total=0 cleaned=0 rescued=0 skipped=0 failed=0 checked=0 removed_total=0 retained_total=0 counts_complete=true
+    local total=0 cleaned=0 rescued=0 skipped=0 failed=0 checked=0 published=0 removed_total=0 retained_total=0 counts_complete=true
     emit_fork_clean_result() {
         [[ "$JSON_OUTPUT" == true ]] || return 0
         local result_code="$1" reason="${2:-}" results_json='[]' data_json error_json=null
@@ -27361,8 +27369,8 @@ cmd_fork_clean() {
             results_json+="]"
         fi
         [[ -z "$reason" ]] || error_json="\"$(json_escape "$reason")\""
-        data_json=$(printf '{"summary":{"configured":%d,"checked":%d,"cleaned":%d,"rescued":%d,"failed":%d,"skipped":%d,"removed_commits":%d,"retained_commits":%d,"counts_complete":%s},"dry_run":%s,"results":%s,"error":%s}' \
-            "$total" "$checked" "$cleaned" "$rescued" "$failed" "$skipped" "$removed_total" "$retained_total" "$counts_complete" "$DRY_RUN" "$results_json" "$error_json")
+        data_json=$(printf '{"summary":{"configured":%d,"checked":%d,"cleaned":%d,"rescued":%d,"failed":%d,"skipped":%d,"published":%d,"removed_commits":%d,"retained_commits":%d,"counts_complete":%s},"dry_run":%s,"results":%s,"error":%s}' \
+            "$total" "$checked" "$cleaned" "$rescued" "$failed" "$skipped" "$published" "$removed_total" "$retained_total" "$counts_complete" "$DRY_RUN" "$results_json" "$error_json")
         emit_structured "$(build_json_envelope fork-clean "$data_json" "{\"exit_code\":$result_code}")"
     }
     if [[ ! -d "$RU_CONFIG_DIR" ]]; then
@@ -27424,6 +27432,76 @@ cmd_fork_clean() {
         fi
         [[ "$_fc_details" == *'"counts_available":false'* ]] && counts_complete=false
         write_result "$_fc_repo" fork-clean "$_fc_status" 0 "$_fc_message" "$_fc_path" "$_fc_details"
+    }
+
+    # Inspect one exact receiver without changing tracking refs. Empty output
+    # means the branch does not yet exist; unreadable/malformed state is unknown.
+    fork_clean_receiver_tip() {
+        local path="$1" destination="$2" target_ref="$3"
+        local remote_refs remote_sha remote_ref extra
+        if ! remote_refs=$(run_commit_publication_transport "$path" origin "$destination" inspect "$target_ref"); then
+            return 2
+        fi
+        [[ -n "$remote_refs" ]] || return 0
+        [[ "$remote_refs" != *$'\n'* ]] || return 2
+        IFS=$'\t' run_with_input "$remote_refs" read -r remote_sha remote_ref extra
+        [[ "$remote_sha" =~ ^([0-9a-f]{40}|[0-9a-f]{64})$ && "$remote_ref" == "$target_ref" && -z "$extra" ]] || return 2
+        printf '%s\n' "$remote_sha"
+    }
+
+    # Check the actual push receivers without changing tracking refs. A clean
+    # local branch does not prove that a previous publication succeeded, and
+    # verified receivers need no repeated push (or repeated project hooks).
+    # Returns 0 if every receiver matches, 1 if publication remains, 2 if unknown.
+    fork_clean_receivers_match() {
+        local path="$1" destinations="$2" target_ref="$3" expected_sha="$4"
+        local destination remote_sha matches=true checked_receivers=0
+        while IFS= read -r destination; do
+            [[ -n "$destination" ]] || return 2
+            checked_receivers=$((checked_receivers + 1))
+            if ! remote_sha=$(fork_clean_receiver_tip "$path" "$destination" "$target_ref"); then
+                return 2
+            fi
+            [[ "$remote_sha" == "$expected_sha" ]] || matches=false
+        done < <(printf '%s\n' "$destinations")
+        (( checked_receivers > 0 )) || return 2
+        [[ "$matches" == true ]]
+    }
+
+    # An exact receiver lease prevents races; it does not authorize erasing
+    # previously unseen history. Every discarded receiver commit must already
+    # be preserved by the target, the inspected local tip (normally rescued),
+    # or an explicit local branch/tag. Tracking refs alone are not backups.
+    fork_clean_receiver_history_retained() {
+        local path="$1" receiver_tip="$2" target_sha="$3" local_tip="$4"
+        local ancestry_status retaining_refs
+        [[ -n "$receiver_tip" && "$receiver_tip" != "$target_sha" ]] || return 0
+        if ! git -C "$path" cat-file -e "$receiver_tip^{commit}" 2>/dev/null; then
+            printf '%s' 'cannot inspect receiver history locally; fetch and preserve it before resetting origin'
+            return 1
+        fi
+        if git -C "$path" merge-base --is-ancestor "$receiver_tip" "$target_sha"; then
+            return 0
+        else
+            ancestry_status=$?
+        fi
+        if [[ "$ancestry_status" != 1 ]]; then
+            printf '%s' 'cannot verify receiver ancestry; local cleanup was refused'
+            return 1
+        fi
+        if git -C "$path" merge-base --is-ancestor "$receiver_tip" "$local_tip"; then
+            return 0
+        else
+            ancestry_status=$?
+        fi
+        if [[ "$ancestry_status" != 1 ]] ||
+           ! retaining_refs=$(git -C "$path" for-each-ref --contains="$receiver_tip" --format='%(refname)' refs/heads refs/tags); then
+            printf '%s' 'cannot verify local retention of receiver history; local cleanup was refused'
+            return 1
+        fi
+        [[ -z "$retaining_refs" ]] || return 0
+        printf '%s' 'receiver history is not retained locally; preserve it on a local branch or tag before resetting origin'
+        return 1
     }
 
     [[ "$DRY_RUN" == "true" ]] && log_info "Dry run — no changes will be made"
@@ -27502,27 +27580,41 @@ cmd_fork_clean() {
             continue
         fi
 
-        # Check if polluted
-        if [[ "$ahead" == 0 ]]; then
+        # Local cleanup and requested publication are independent. After a
+        # failed push, the branch can already be clean while origin is stale.
+        if [[ "$ahead" == 0 && "$do_push" != true ]]; then
             log_verbose "$repo_id is clean (no local commits on $up_branch)"
             skipped=$((skipped + 1))
             record_fork_clean_result "$repo_id" clean "no pollution" "$local_path"
+            continue
+        fi
+        if [[ "$ahead" == 0 && "$before_sha" != "$upstream_sha" ]]; then
+            log_warn "$repo_id is behind upstream; run fork-sync before publishing"
+            failed=$((failed + 1))
+            record_fork_clean_result "$repo_id" failed "local branch is behind upstream; run fork-sync before publishing" "$local_path"
             continue
         fi
 
         # Check for dirty working tree
         if repo_is_dirty "$local_path"; then
             log_warn "$repo_id has uncommitted changes, skipping"
-            skipped=$((skipped + 1))
-            record_fork_clean_result "$repo_id" skipped "dirty working tree" "$local_path"
+            if [[ "$do_push" == true ]]; then
+                failed=$((failed + 1))
+                record_fork_clean_result "$repo_id" failed "dirty working tree; requested push was not completed" "$local_path"
+            else
+                skipped=$((skipped + 1))
+                record_fork_clean_result "$repo_id" skipped "dirty working tree" "$local_path"
+            fi
             continue
         fi
 
         if [[ "$DRY_RUN" == "true" ]]; then
             local action_desc="fast-forward while preserving local commits"
             [[ "$do_reset" == "true" ]] && action_desc="hard reset"
+            [[ "$ahead" != 0 ]] || action_desc="keep the already clean local branch"
+            [[ "$do_push" != true ]] || action_desc+=" and push to origin/$up_branch"
             log_step "[dry-run] Would clean $repo_id ($up_branch): $ahead local commit(s), $action_desc to ${upstream_remote}/${up_branch}"
-            [[ "$no_rescue" != "true" ]] && log_step "[dry-run] Would create rescue branch for $repo_id"
+            [[ "$no_rescue" == true || "$ahead" == 0 ]] || log_step "[dry-run] Would create rescue branch for $repo_id"
             record_fork_clean_result "$repo_id" dry-run "$ahead local commit(s); $action_desc" "$local_path"
             continue
         fi
@@ -27535,8 +27627,48 @@ cmd_fork_clean() {
             continue
         fi
 
+        # Freeze each receiver before local cleanup. A tracking ref can be
+        # stale or belong to another push URL, so it cannot define our lease.
+        local -a origin_destinations=() origin_tips=()
+        if [[ "$do_push" == true ]]; then
+            local destination receiver_tip receiver_error=false seen_destination receiver_reason=""
+            while IFS= read -r destination; do
+                [[ -n "$destination" ]] || { receiver_error=true; break; }
+                seen_destination=false
+                for url in "${origin_destinations[@]+"${origin_destinations[@]}"}"; do
+                    [[ "$url" != "$destination" ]] || seen_destination=true
+                done
+                [[ "$seen_destination" != true ]] || continue
+                if ! receiver_tip=$(fork_clean_receiver_tip "$local_path" "$destination" "$branch_ref"); then
+                    receiver_error=true
+                    break
+                fi
+                if [[ "$do_reset" == true ]] &&
+                   ! receiver_reason=$(fork_clean_receiver_history_retained "$local_path" "$receiver_tip" "$upstream_sha" "$before_sha"); then
+                    receiver_error=true
+                    break
+                fi
+                origin_destinations+=("$destination")
+                origin_tips+=("$receiver_tip")
+            done < <(printf '%s\n' "$origin_urls")
+            if [[ "$receiver_error" == true || ${#origin_destinations[@]} -eq 0 ]]; then
+                receiver_reason="${receiver_reason:-cannot inspect publication receivers}"
+                log_warn "Cannot push $repo_id to origin: $receiver_reason"
+                failed=$((failed + 1))
+                record_fork_clean_result "$repo_id" failed "$receiver_reason; local cleanup was not started" "$local_path"
+                continue
+            fi
+        fi
+
+        if [[ "$do_push" == true ]] &&
+           [[ "$(git -C "$local_path" remote get-url --push --all origin)" != "$origin_urls" ]]; then
+            failed=$((failed + 1))
+            record_fork_clean_result "$repo_id" failed "publication destinations changed during inspection; local cleanup was not started" "$local_path"
+            continue
+        fi
+
         # Create rescue branch before any destructive operation
-        if [[ "$no_rescue" != "true" ]]; then
+        if [[ "$no_rescue" != true && "$ahead" != 0 ]]; then
             local rescue_branch
             if rescue_branch=$(create_rescue_branch "$local_path" "$up_branch" "$before_sha"); then
                 log_success "$repo_id: rescue branch created: $rescue_branch"
@@ -27553,14 +27685,19 @@ cmd_fork_clean() {
         local current_tip
         if ! checkout_error=$(fork_check_checkout "$local_path" "$checkout_git_dir" "$checkout_head" "$checkout_ref" true) ||
            ! current_tip=$(git -C "$local_path" rev-parse --verify "$branch_ref^{commit}") ||
-           [[ "$current_tip" != "$before_sha" ]]; then
+           [[ "$current_tip" != "$before_sha" ]] ||
+           { [[ "$do_push" == true ]] && [[ "$(git -C "$local_path" remote get-url --push --all origin)" != "$origin_urls" ]]; }; then
             log_error "$repo_id: $up_branch changed during inspection"
             failed=$((failed + 1))
-            record_fork_clean_result "$repo_id" failed "${checkout_error:-branch changed before cleanup}" "$local_path"
+            record_fork_clean_result "$repo_id" failed "${checkout_error:-branch or publication destinations changed before cleanup}" "$local_path"
             continue
         fi
         local current_ref="$checkout_ref" clean_ok=false
-        if [[ "$current_ref" == "$branch_ref" ]]; then
+        if [[ "$ahead" == 0 ]]; then
+            # This is publication recovery, not a second reset. In particular,
+            # preserve ORIG_HEAD, reflog, rescue refs and the current checkout.
+            clean_ok=true
+        elif [[ "$current_ref" == "$branch_ref" ]]; then
             if [[ "$do_reset" == true ]]; then
                 git -C "$local_path" reset --hard --quiet "$upstream_sha" >&2 && clean_ok=true
             else
@@ -27595,19 +27732,54 @@ cmd_fork_clean() {
                 record_fork_clean_result "$repo_id" failed "${checkout_error:-unexpected cleanup branch tip}" "$local_path"
                 continue
             fi
+            local publication_note=""
             if [[ "$do_push" == "true" ]]; then
-                local -a push_options=()
-                [[ "$do_reset" == "true" ]] && push_options+=(--force-with-lease)
-                if [[ "$(git -C "$local_path" remote get-url --push --all origin)" != "$origin_urls" ]] ||
-                   ! run_network_command git -C "$local_path" push --quiet ${push_options[@]+"${push_options[@]}"} origin "$after_sha:$branch_ref" >&2; then
+                local publication_failed=false receiver_index publication_changed=false
+                for ((receiver_index=0; receiver_index<${#origin_destinations[@]}; receiver_index++)); do
+                    destination="${origin_destinations[receiver_index]}"
+                    if [[ "$(git -C "$local_path" remote get-url --push --all origin)" != "$origin_urls" ]] ||
+                       ! checkout_error=$(fork_check_checkout "$local_path" "$checkout_git_dir" "$expected_head" "$checkout_ref" true) ||
+                       [[ "$(git -C "$local_path" rev-parse --verify "$branch_ref^{commit}")" != "$after_sha" ]] ||
+                       ! receiver_tip=$(fork_clean_receiver_tip "$local_path" "$destination" "$branch_ref"); then
+                        publication_failed=true
+                        break
+                    fi
+                    # A receiver that already has the exact result needs no
+                    # replay, including after another receiver rejected a push.
+                    [[ "$receiver_tip" != "$after_sha" ]] || continue
+                    if [[ "$receiver_tip" != "${origin_tips[receiver_index]}" ]] ||
+                       ! run_commit_publication_transport "$local_path" origin "$destination" push \
+                           "$branch_ref" "$after_sha" "${origin_tips[receiver_index]}" "$after_sha" "$expected_head" "$do_reset" >&2; then
+                        publication_failed=true
+                        break
+                    fi
+                    publication_changed=true
+                done
+                if [[ "$publication_failed" == true ]]; then
                     log_warn "Failed to push $repo_id to origin"
                     failed=$((failed + 1))
-                    record_fork_clean_result "$repo_id" failed "local operation completed; push failed" "$local_path"
+                    record_fork_clean_result "$repo_id" failed "${checkout_error:-local operation completed; receiver changed or push failed}" "$local_path"
+                    continue
+                elif [[ "$publication_changed" == true ]]; then
+                    publication_note="pushed to origin/$up_branch"
+                else
+                    publication_note="already published to origin/$up_branch"
+                fi
+                if ! fork_clean_receivers_match "$local_path" "$origin_urls" "$branch_ref" "$after_sha" ||
+                   [[ "$(git -C "$local_path" remote get-url --push --all origin)" != "$origin_urls" ]] ||
+                   ! checkout_error=$(fork_check_checkout "$local_path" "$checkout_git_dir" "$expected_head" "$checkout_ref" true) ||
+                   [[ "$(git -C "$local_path" rev-parse --verify "$branch_ref^{commit}")" != "$after_sha" ]]; then
+                    failed=$((failed + 1))
+                    record_fork_clean_result "$repo_id" failed "${checkout_error:-publication could not be verified at every receiver}" "$local_path"
                     continue
                 fi
-                log_verbose "Pushed $repo_id to origin/$up_branch"
+                published=$((published + 1))
+                log_verbose "$repo_id: $publication_note"
             fi
-            if [[ "$after_sha" == "$before_sha" ]]; then
+            if [[ "$ahead" == 0 && "$do_push" == true ]]; then
+                log_success "$repo_id: $publication_note; local branch unchanged"
+                record_fork_clean_result "$repo_id" published "no local cleanup needed; $publication_note" "$local_path"
+            elif [[ "$after_sha" == "$before_sha" ]]; then
                 log_info "$repo_id: preserved $retained local commit(s); $up_branch unchanged"
                 skipped=$((skipped + 1))
                 record_fork_clean_result "$repo_id" preserved "removed $removed local commit(s); preserved $retained; branch unchanged" "$local_path"
@@ -27624,7 +27796,7 @@ cmd_fork_clean() {
     done
 
     echo "" >&2
-    log_info "Summary: $cleaned cleaned, $rescued rescue branches created, $failed failed, $skipped skipped"
+    log_info "Summary: $cleaned cleaned, $rescued rescue branches created, $published published, $failed failed, $skipped skipped"
 
     local result_code=0
     [[ "$failed" -gt 0 ]] && result_code=1
@@ -31522,6 +31694,7 @@ _robot_docs_schemas() {
           "summary":{"type":"object","required":["configured","checked","cleaned","rescued","failed","skipped","removed_commits","retained_commits","counts_complete"],"properties":{
             "configured":{"type":"integer","minimum":0},"checked":{"type":"integer","minimum":0},"cleaned":{"type":"integer","minimum":0},
             "rescued":{"type":"integer","minimum":0},"failed":{"type":"integer","minimum":0},"skipped":{"type":"integer","minimum":0},
+            "published":{"type":"integer","minimum":0},
             "removed_commits":{"type":"integer","minimum":0},"retained_commits":{"type":"integer","minimum":0},"counts_complete":{"type":"boolean"}
           }},
           "dry_run":{"type":"boolean"},
