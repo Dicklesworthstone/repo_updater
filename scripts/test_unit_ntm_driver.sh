@@ -520,6 +520,242 @@ test_sweep_ntm_prompt_delivery_is_atomic() {
     assert_contains "$(cat "$fixture_dir/send.stderr")" "$NTM_REPLY_WARNING" "Native diagnostics remain on stderr"
 }
 
+create_native_sweep_ntm_fixture() {
+    local fixture_dir
+    fixture_dir=$(create_temp_dir) || return 1
+    : > "$fixture_dir/ntm.calls"
+    : > "$fixture_dir/tmux.calls"
+    cat > "$fixture_dir/ntm" <<'NTM_SWEEP'
+#!/usr/bin/env bash
+set -uo pipefail
+printf '%s\n' "$*" >> "$SWEEP_NATIVE_ROOT/ntm.calls"
+case "${1:-}" in
+    --robot-spawn=*)
+        session=${1#--robot-spawn=}
+        printf '%s\n' "$session" > "$SWEEP_NATIVE_ROOT/session"
+        case "$SWEEP_NATIVE_SCENARIO" in
+            resource_busy)
+                printf 'replaced\n' > "$SWEEP_NATIVE_ROOT/replaced"
+                jq -cn --arg session "$session" '{success:false,session:$session,error_code:"RESOURCE_BUSY",agents:[{pane:"0.1",pane_id:"%201",type:"claude",ready:false}]}'
+                exit 1 ;;
+            partial_unknown)
+                printf '%s\n' '{"success":false,"error_code":"INTERNAL_ERROR","error":"created without attributable pane evidence"}'
+                exit 3 ;;
+            partial_owned)
+                jq -cn --arg session "$session" '{success:false,session:$session,error_code:"INTERNAL_ERROR",agents:[{pane:"0.1",pane_id:"%101",type:"claude",ready:false}]}'
+                exit 3 ;;
+            missing_uid)
+                jq -cn --arg session "$session" '{success:true,session:$session,agents:[{pane:"0.1",type:"claude",ready:true}]}'
+                exit 0 ;;
+            replace_spawn) printf 'replaced\n' > "$SWEEP_NATIVE_ROOT/replaced" ;;
+        esac
+        jq -cn --arg session "$session" '{success:true,session:$session,agents:[{pane:"0.0",pane_id:"%100",type:"user",ready:true},{pane:"0.1",pane_id:"%101",type:"claude",ready:true}]}'
+        ;;
+    --robot-send=*)
+        [[ "$#" == 4 && "$2" == --msg-file=- && "$3" == --panes=%101 && "$4" == --type=claude ]] || exit 4
+        [[ ! -f "$SWEEP_NATIVE_ROOT/replaced" && ! -f "$SWEEP_NATIVE_ROOT/stopped" ]] || exit 3
+        cat > "$SWEEP_NATIVE_ROOT/delivered"
+        if [[ "$SWEEP_NATIVE_SCENARIO" == replace_send ]]; then printf 'replaced\n' > "$SWEEP_NATIVE_ROOT/replaced"; fi
+        printf '%s\n' '{"success":true,"targets":["0.1"],"successful":["0.1"],"failed":[]}'
+        ;;
+    --robot-wait=*)
+        if [[ "$SWEEP_NATIVE_SCENARIO" == replace_wait ]]; then printf 'replaced\n' > "$SWEEP_NATIVE_ROOT/replaced"; fi
+        printf '%s\n' '{"success":true,"condition":"idle","agents_pending":[]}'
+        ;;
+    *) printf 'unowned endpoint operation\n' > "$SWEEP_NATIVE_ROOT/forbidden"; exit 4 ;;
+esac
+NTM_SWEEP
+    cat > "$fixture_dir/tmux" <<'TMUX_SWEEP'
+#!/usr/bin/env bash
+set -uo pipefail
+printf '%s\n' "$*" >> "$SWEEP_NATIVE_ROOT/tmux.calls"
+case "${1:-}" in
+    has-session)
+        [[ "$SWEEP_NATIVE_SCENARIO" != unknown ]] || exit 2
+        [[ "$SWEEP_NATIVE_SCENARIO" != existing ]] || exit 0
+        [[ -f "$SWEEP_NATIVE_ROOT/session" && ! -f "$SWEEP_NATIVE_ROOT/stopped" ]] || exit 1
+        [[ "${3#=}" == "$(cat "$SWEEP_NATIVE_ROOT/session")" ]] || exit 1
+        ;;
+    display-message)
+        [[ -f "$SWEEP_NATIVE_ROOT/session" && ! -f "$SWEEP_NATIVE_ROOT/stopped" ]] || exit 1
+        server_pid=7777
+        [[ ! -f "$SWEEP_NATIVE_ROOT/restarted" ]] || server_pid=8888
+        if [[ "${4:-}" == %101 && ! -f "$SWEEP_NATIVE_ROOT/replaced" ]]; then
+            printf '%s %s 0.1 %%101 %s\n' '$42' "$(cat "$SWEEP_NATIVE_ROOT/session")" "$server_pid"
+        elif [[ "${4:-}" == %201 && -f "$SWEEP_NATIVE_ROOT/replaced" ]]; then
+            printf '%s %s 0.1 %%201 %s\n' '$43' "$(cat "$SWEEP_NATIVE_ROOT/session")" "$server_pid"
+        else exit 1; fi
+        ;;
+    capture-pane)
+        [[ "${2:-}" == -t && "${3:-}" == %101 && ! -f "$SWEEP_NATIVE_ROOT/replaced" && ! -f "$SWEEP_NATIVE_ROOT/stopped" ]] || exit 2
+        printf 'owned sweep pane\n'
+        if [[ "$SWEEP_NATIVE_SCENARIO" == replace_capture ]]; then printf 'replaced\n' > "$SWEEP_NATIVE_ROOT/replaced"; fi
+        ;;
+    kill-session)
+        printf 'unguarded kill\n' > "$SWEEP_NATIVE_ROOT/forbidden"
+        exit 2
+        ;;
+    if-shell)
+        [[ "${2:-}" == -F && "${3:-}" == -t && "${4:-}" == '$42:' ]] || exit 2
+        if [[ "$SWEEP_NATIVE_SCENARIO" == restart_cleanup ]]; then printf 'restarted\n' > "$SWEEP_NATIVE_ROOT/restarted"; fi
+        [[ ! -f "$SWEEP_NATIVE_ROOT/replaced" && ! -f "$SWEEP_NATIVE_ROOT/stopped" ]] || exit 1
+        server_pid=7777
+        [[ ! -f "$SWEEP_NATIVE_ROOT/restarted" ]] || server_pid=8888
+        session=$(cat "$SWEEP_NATIVE_ROOT/session")
+        expected="#{&&:#{==:#{pid},$server_pid},#{&&:#{==:#{session_id},\$42},#{==:#{session_name},$session}}}"
+        [[ "${5:-}" == "$expected" ]] || exit 0
+        [[ "${6:-}" == "kill-session -t '\$42'" ]] || { printf 'unowned kill\n' > "$SWEEP_NATIVE_ROOT/forbidden"; exit 2; }
+        cat "$SWEEP_NATIVE_ROOT/session" > "$SWEEP_NATIVE_ROOT/stopped"
+        printf '%s\n' '{"cleanup":"owned"}'
+        ;;
+    list-sessions)
+        server_pid=7777
+        [[ ! -f "$SWEEP_NATIVE_ROOT/restarted" ]] || server_pid=8888
+        if [[ -f "$SWEEP_NATIVE_ROOT/replaced" ]]; then printf '%s %s %s\n' "$server_pid" '$43' "$(cat "$SWEEP_NATIVE_ROOT/session")";
+        elif [[ -f "$SWEEP_NATIVE_ROOT/session" && ! -f "$SWEEP_NATIVE_ROOT/stopped" ]]; then printf '%s %s %s\n' "$server_pid" '$42' "$(cat "$SWEEP_NATIVE_ROOT/session")"; fi
+        ;;
+    *) printf 'unowned tmux operation\n' > "$SWEEP_NATIVE_ROOT/forbidden"; exit 4 ;;
+esac
+TMUX_SWEEP
+    chmod +x "$fixture_dir/ntm" "$fixture_dir/tmux" || return 1
+    printf '%s\n' "$fixture_dir"
+}
+
+test_sweep_refused_spawn_never_adopts_existing_session() {
+    local fixture_dir mode rc original_path="$PATH"
+    local PATH="$original_path" SWEEP_NATIVE_ROOT SWEEP_NATIVE_SCENARIO
+    local RUN_ID=native-sweep RUN_ARTIFACTS_DIR SWEEP_SESSION_DIR SWEEP_CANCEL_FILE
+    local SWEEP_JOURNAL_FAILED=false AGENT_SWEEP_KEEP_SESSIONS=false AGENT_SWEEP_KEEP_SESSIONS_ON_FAIL=false
+    local rp="$PROJECT_DIR" rn=ownership repo_key=native_fixture artifact_dir session_name SWEEP_LAST_SESSION_NAME
+    export PATH SWEEP_NATIVE_ROOT SWEEP_NATIVE_SCENARIO
+    for mode in existing unknown resource_busy partial_unknown missing_uid replace_spawn; do
+        fixture_dir=$(create_native_sweep_ntm_fixture) || return 1
+        PATH="$fixture_dir:$original_path" SWEEP_NATIVE_ROOT="$fixture_dir" SWEEP_NATIVE_SCENARIO="$mode"
+        RUN_ARTIFACTS_DIR="$fixture_dir/artifacts" SWEEP_SESSION_DIR="$fixture_dir/sessions" SWEEP_CANCEL_FILE="$fixture_dir/cancelled"
+        mkdir -p "$RUN_ARTIFACTS_DIR" "$SWEEP_SESSION_DIR" || return 1
+        artifact_dir=$(setup_repo_artifact_dir "$rp") || return 1
+        session_name='' SWEEP_LAST_SESSION_NAME=''
+        rc=0
+        start_sweep_workflow_session > "$fixture_dir/start.stdout" 2> "$fixture_dir/start.stderr" || rc=$?
+        assert_equals 1 "$rc" "$mode cannot start an owned sweep session"
+        assert_equals '' "$SWEEP_LAST_SESSION_NAME" "$mode never records an unowned session as its own"
+        assert_file_not_exists "$SWEEP_SESSION_DIR/$session_name.json" "$mode leaves no ownership record"
+        assert_fails "$mode cannot send to the requested name" sweep_send_prompt "$session_name" 'Unowned instruction'
+        assert_fails "$mode cannot capture the requested name" sweep_capture_pane_output "$session_name"
+        cleanup_agent_sweep_sessions true
+        : > "$SWEEP_CANCEL_FILE"
+        assert_fails "$mode cancellation remains a failure" agent_sweep_check_cancelled "$rp" "$session_name"
+        assert_file_not_exists "$fixture_dir/delivered" "$mode sends no instruction"
+        assert_file_not_exists "$fixture_dir/stopped" "$mode preserves the existing or unconfirmed session"
+        assert_file_not_exists "$fixture_dir/forbidden" "$mode performs no name-based fallback"
+        assert_not_contains "$(cat "$fixture_dir/tmux.calls")" 'capture-pane' "$mode never reads an unowned pane"
+        assert_not_contains "$(cat "$fixture_dir/tmux.calls")" 'kill-session' "$mode never kills an unowned session"
+        if [[ "$mode" == existing || "$mode" == unknown ]]; then
+            assert_equals '' "$(cat "$fixture_dir/ntm.calls")" "$mode refuses before any native spawn"
+        fi
+    done
+}
+
+test_sweep_partial_spawn_cleanup_uses_confirmed_identity() {
+    local fixture_dir rc=0
+    fixture_dir=$(create_native_sweep_ntm_fixture) || return 1
+    local PATH="$fixture_dir:$PATH" SWEEP_NATIVE_ROOT="$fixture_dir" SWEEP_NATIVE_SCENARIO=partial_owned
+    local RUN_ID=native-sweep RUN_ARTIFACTS_DIR="$fixture_dir/artifacts" SWEEP_SESSION_DIR="$fixture_dir/sessions" SWEEP_CANCEL_FILE=''
+    local SWEEP_JOURNAL_FAILED=false AGENT_SWEEP_KEEP_SESSIONS=false AGENT_SWEEP_KEEP_SESSIONS_ON_FAIL=false
+    local rp="$PROJECT_DIR" rn=ownership repo_key=native_fixture artifact_dir session_name='' SWEEP_LAST_SESSION_NAME=''
+    export PATH SWEEP_NATIVE_ROOT SWEEP_NATIVE_SCENARIO
+    mkdir -p "$RUN_ARTIFACTS_DIR" "$SWEEP_SESSION_DIR" || return 1
+    artifact_dir=$(setup_repo_artifact_dir "$rp") || return 1
+    start_sweep_workflow_session > "$fixture_dir/start.stdout" 2> "$fixture_dir/start.stderr" || rc=$?
+    assert_equals 1 "$rc" "A partially created session remains a failed workflow"
+    assert_equals '' "$(cat "$fixture_dir/start.stdout")" "Cleanup output cannot corrupt the sweep JSON stream"
+    assert_equals "$session_name" "$(cat "$fixture_dir/stopped")" "Only the explicitly identified partial session is stopped"
+    assert_success "The retained ownership record binds stable identities" jq -e \
+        '.tmux_session_id == "$42" and .server_pid == "7777" and .pane_uid == "%101" and .pane == "0.1"' "$SWEEP_SESSION_DIR/$session_name.json"
+    assert_contains "$(cat "$fixture_dir/tmux.calls")" 'capture-pane -t %101' "Partial creation captures only its identified pane"
+    assert_contains "$(cat "$fixture_dir/tmux.calls")" "kill-session -t '\$42'" "Partial cleanup uses the stable session ID"
+    assert_file_not_exists "$fixture_dir/delivered" "An unready partial session receives no prompt"
+    assert_file_not_exists "$fixture_dir/forbidden" "Partial cleanup never falls back to a session name"
+}
+
+test_sweep_replacement_cannot_receive_work_or_cleanup() {
+    local fixture_dir mode rc expected_rc record original_path="$PATH"
+    local PATH="$original_path" SWEEP_NATIVE_ROOT SWEEP_NATIVE_SCENARIO
+    local RUN_ID=native-sweep RUN_ARTIFACTS_DIR SWEEP_SESSION_DIR SWEEP_CANCEL_FILE
+    local SWEEP_JOURNAL_FAILED=false AGENT_SWEEP_KEEP_SESSIONS=false AGENT_SWEEP_KEEP_SESSIONS_ON_FAIL=false
+    local rp="$PROJECT_DIR" rn=ownership repo_key=native_fixture artifact_dir session_name SWEEP_LAST_SESSION_NAME
+    export PATH SWEEP_NATIVE_ROOT SWEEP_NATIVE_SCENARIO
+    for mode in replace_before_send replace_send replace_wait replace_capture restart_before_send restart_cleanup; do
+        fixture_dir=$(create_native_sweep_ntm_fixture) || return 1
+        PATH="$fixture_dir:$original_path" SWEEP_NATIVE_ROOT="$fixture_dir" SWEEP_NATIVE_SCENARIO="$mode"
+        RUN_ARTIFACTS_DIR="$fixture_dir/artifacts" SWEEP_SESSION_DIR="$fixture_dir/sessions" SWEEP_CANCEL_FILE="$fixture_dir/cancelled"
+        mkdir -p "$RUN_ARTIFACTS_DIR" "$SWEEP_SESSION_DIR" || return 1
+        artifact_dir=$(setup_repo_artifact_dir "$rp") || return 1
+        session_name='' SWEEP_LAST_SESSION_NAME=''
+        assert_success "$mode initially owns its ready session" start_sweep_workflow_session
+        record=$(sweep_session_record "$session_name") || return 1
+        assert_equals '$42' "$(printf '%s' "$record" | jq -r .tmux_session_id)" "$mode retains the original session ID"
+        rc=0 expected_rc=1
+        case "$mode" in
+            replace_before_send)
+                printf 'replaced\n' > "$fixture_dir/replaced"
+                sweep_send_prompt "$session_name" 'Complete instruction' > "$fixture_dir/result" || rc=$?
+                assert_file_not_exists "$fixture_dir/delivered" "A replacement before send receives no prompt"
+                ;;
+            replace_send)
+                sweep_send_prompt "$session_name" 'Complete instruction' > "$fixture_dir/result" || rc=$?
+                assert_equals 'Complete instruction' "$(cat "$fixture_dir/delivered")" "The original pane receives the one complete instruction"
+                assert_contains "$(cat "$fixture_dir/ntm.calls")" '--panes=%101' "Delivery is restricted to the owned stable pane"
+                ;;
+            replace_wait) sweep_wait_completion "$session_name" 1 > "$fixture_dir/result" || rc=$? ;;
+            replace_capture)
+                sweep_capture_pane_output "$session_name" > "$fixture_dir/result" || rc=$?
+                assert_equals '' "$(cat "$fixture_dir/result")" "Replaced capture cannot release stale pane output"
+                ;;
+            restart_before_send)
+                printf 'restarted\n' > "$fixture_dir/restarted"
+                sweep_send_prompt "$session_name" 'Complete instruction' > "$fixture_dir/result" || rc=$?
+                assert_file_not_exists "$fixture_dir/delivered" "Reused pane/session IDs on a new server receive no prompt"
+                ;;
+            restart_cleanup)
+                expected_rc=0
+                sweep_stop_session "$session_name" || rc=$?
+                assert_file_exists "$fixture_dir/restarted" "The fixture restarts the server inside the cleanup request"
+                ;;
+        esac
+        assert_equals "$expected_rc" "$rc" "$mode acts only on the original server and session"
+        cleanup_agent_sweep_sessions true
+        : > "$SWEEP_CANCEL_FILE"
+        assert_fails "$mode cancellation refuses further work" agent_sweep_check_cancelled "$rp" "$session_name"
+        assert_file_not_exists "$fixture_dir/stopped" "$mode preserves the replacement session"
+        assert_file_not_exists "$fixture_dir/forbidden" "$mode never kills a name or replacement ID"
+        assert_contains "$(cat "$fixture_dir/tmux.calls")" "kill-session -t '\$42'" "$mode cleanup remains pinned to the original session ID"
+    done
+}
+
+test_sweep_worker_registry_survives_parallel_shell_scope() {
+    local fixture_dir
+    fixture_dir=$(create_native_sweep_ntm_fixture) || return 1
+    local PATH="$fixture_dir:$PATH" SWEEP_NATIVE_ROOT="$fixture_dir" SWEEP_NATIVE_SCENARIO=ok
+    local RUN_ID=native-sweep RUN_ARTIFACTS_DIR="$fixture_dir/artifacts" SWEEP_SESSION_DIR="$fixture_dir/sessions" SWEEP_CANCEL_FILE="$fixture_dir/cancelled"
+    local SWEEP_JOURNAL_FAILED=false AGENT_SWEEP_KEEP_SESSIONS=true AGENT_SWEEP_KEEP_SESSIONS_ON_FAIL=false
+    local rp="$PROJECT_DIR" rn=ownership repo_key=native_fixture artifact_dir session_name='' SWEEP_LAST_SESSION_NAME=''
+    export PATH SWEEP_NATIVE_ROOT SWEEP_NATIVE_SCENARIO
+    mkdir -p "$RUN_ARTIFACTS_DIR" "$SWEEP_SESSION_DIR" || return 1
+    artifact_dir=$(setup_repo_artifact_dir "$rp") || return 1
+    assert_success "A worker shell records its confirmed ownership" bash -c '
+        source "$1/ru"
+        RUN_ID=native-sweep RUN_ARTIFACTS_DIR="$2/artifacts" SWEEP_SESSION_DIR="$2/sessions"
+        rp="$1" rn=ownership repo_key=native_fixture artifact_dir="$2/artifacts" session_name=""
+        start_sweep_workflow_session
+    ' _ "$PROJECT_DIR" "$fixture_dir"
+    cleanup_agent_sweep_sessions
+    assert_file_not_exists "$fixture_dir/stopped" "Normal parent cleanup honors session retention"
+    cleanup_agent_sweep_sessions true
+    assert_equals "$(cat "$fixture_dir/session")" "$(cat "$fixture_dir/stopped")" "Cancellation finds the worker record and stops exactly its session"
+    assert_file_not_exists "$fixture_dir/forbidden" "Parent cleanup never enumerates or stops unrelated names"
+}
+
 create_native_review_ntm_fixture() {
     local fixture_dir
     fixture_dir=$(create_temp_dir) || return 1
@@ -2587,6 +2823,10 @@ run_test test_ntm_check_available_broken
 run_test test_sweep_ntm_requires_confirmed_robot_results
 run_test test_sweep_ntm_preserves_success_and_process_errors
 run_test test_sweep_ntm_prompt_delivery_is_atomic
+run_test test_sweep_refused_spawn_never_adopts_existing_session
+run_test test_sweep_partial_spawn_cleanup_uses_confirmed_identity
+run_test test_sweep_replacement_cannot_receive_work_or_cleanup
+run_test test_sweep_worker_registry_survives_parallel_shell_scope
 run_test test_ntm_review_driver_atomic_start_and_reply
 run_test test_ntm_review_driver_refusal_preserves_session_ownership
 run_test test_ntm_review_driver_reads_native_activity_and_sessions

@@ -2601,6 +2601,12 @@ to both JSON delimiters. Only one complete response carrying that request's ID
 can be executed; old pane history and echoed example plans are ignored. The checkpoint
 and original work remain available for inspection and retry.
 
+Sweep sessions are bound to the stable pane and tmux session identities returned
+at startup. Prompt delivery and output capture verify that ownership; cleanup
+uses the recorded session ID. A refused spawn never authorizes operations on an
+existing session with the same name. Partial startup is cleaned up only when its
+returned pane proves which session was created, including during cancellation.
+
 Continuation requires the original checkout, branch, policy, and publication
 destination. Before resuming release work, ru checks that HEAD matches the
 recorded work or release commit and that the index, worktree, and submodules

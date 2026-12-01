@@ -14,6 +14,21 @@ load_session() {
     fi
 }
 
+resolve_session() {
+    local target="$1"
+    case "$target" in
+        \%*|\$*) identity="${target:1}" ;;
+        *)
+            session="${target#=}" session="${session%%:*}"
+            identity=$(printf '%s' "$session" | cksum)
+            identity="${identity%% *}"
+            ;;
+    esac
+    [[ "$identity" =~ ^[0-9]+$ && -f "$state_file.sessions/$identity" &&
+       "$(cat "$state_file.sessions/$identity.status")" == active ]] || return 1
+    session=$(cat "$state_file.sessions/$identity")
+}
+
 emit_ok_output() {
     cat <<'EOF'
 I have read the AGENTS.md and README.md files carefully.
@@ -73,11 +88,18 @@ EOF
 }
 
 cmd="${1:-}"
+if [[ -n "${NTM_MOCK_TMUX_ARGS_LOG:-}" ]]; then
+    printf '%s\n' "$*" >> "$NTM_MOCK_TMUX_ARGS_LOG"
+fi
 case "$cmd" in
     capture-pane)
         target="${3:-}"
-        session="${target#=}"
-        session="${session%:0.1}"
+        if [[ "$target" == %* || "$target" == \$* ]]; then
+            resolve_session "$target" || exit 1
+        else
+            session="${target#=}"
+            session="${session%:0.1}"
+        fi
         sent="${NTM_MOCK_LAST_PROMPT:-/tmp/ntm_mock_last_prompt}.$session"
         reply_id=""
         if [[ -f "$sent" ]]; then
@@ -126,18 +148,49 @@ EOF
             *) echo "0.1" ;;
         esac
         ;;
+    display-message)
+        [[ "${2:-}" == -p && "${3:-}" == -t ]] || exit 2
+        resolve_session "${4:-}" || exit 1
+        case "${5:-}" in
+            '#{session_id} #{session_name} #{window_index}.#{pane_index} #{pane_id}')
+                printf '$%s %s 0.1 %%%s\n' "$identity" "$session" "$identity" ;;
+            '#{session_id} #{session_name} #{window_index}.#{pane_index} #{pane_id} #{pid}')
+                printf '$%s %s 0.1 %%%s 7777\n' "$identity" "$session" "$identity" ;;
+            '#{session_id}') printf '$%s\n' "$identity" ;;
+            *) exit 2 ;;
+        esac
+        ;;
     list-sessions)
-        session="$(load_session)"
-        echo "$session"
+        for record in "$state_file.sessions"/[0-9]*; do
+            [[ -f "$record" && "$record" != *.status && "$(cat "$record.status")" == active ]] || continue
+            if [[ "${3:-}" == '#{session_id}' ]]; then
+                printf '$%s\n' "${record##*/}"
+            elif [[ "${3:-}" == '#{pid} #{session_id} #{session_name}' ]]; then
+                printf '7777 $%s %s\n' "${record##*/}" "$(cat "$record")"
+            else
+                cat "$record"
+            fi
+        done
         ;;
     has-session)
-        exit 0
+        resolve_session "${3:-}" || exit 1
         ;;
     send-keys)
         exit 0
         ;;
     kill-session)
-        exit 0
+        resolve_session "${3:-}" || exit 1
+        printf 'stopped\n' > "$state_file.sessions/$identity.status"
+        printf '%s\n' "$session" > "$state_file.stopped"
+        ;;
+    if-shell)
+        [[ "${2:-}" == -F && "${3:-}" == -t ]] || exit 2
+        resolve_session "${4%:}" || exit 1
+        expected="#{&&:#{==:#{pid},7777},#{&&:#{==:#{session_id},\$$identity},#{==:#{session_name},$session}}}"
+        [[ "${5:-}" == "$expected" ]] || exit 0
+        [[ "${6:-}" == "kill-session -t '\$$identity'" ]] || exit 2
+        printf 'stopped\n' > "$state_file.sessions/$identity.status"
+        printf '%s\n' "$session" > "$state_file.stopped"
         ;;
     new-session)
         exit 0

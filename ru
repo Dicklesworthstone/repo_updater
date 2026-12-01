@@ -7603,6 +7603,7 @@ declare -g SWEEP_OPTIONS='{}'
 declare -g SWEEP_RESUMING="false"
 declare -ga SWEEP_WORKER_PIDS=()
 declare -g SWEEP_CANCEL_FILE=""
+declare -g SWEEP_SESSION_DIR=""
 declare -g SWEEP_SPAWNING_WORKERS="false"
 declare -g SWEEP_JOURNAL_FAILED="false"
 
@@ -8262,7 +8263,12 @@ capture_final_artifacts() {
 
     # Capture pane output before session is killed (CRITICAL)
     if [[ -n "$session_name" ]]; then
-        capture_pane_tail "$session_name" "${artifact_dir}/pane_tail.txt" 400
+        local pane_tail
+        if pane_tail=$(sweep_capture_pane_output "$session_name" 400); then
+            printf '%s\n' "$pane_tail" > "${artifact_dir}/pane_tail.txt"
+        else
+            printf '(owned session unavailable: %s)\n' "$session_name" > "${artifact_dir}/pane_tail.txt"
+        fi
     fi
 
     # Capture final git state
@@ -8341,7 +8347,7 @@ agent_sweep_check_cancelled() {
     fi
     local repo_path="${1:-}" session="${2:-}"
     [[ -z "$repo_path" ]] || capture_final_artifacts "$repo_path" "$session"
-    [[ -z "$session" ]] || ntm_kill_session "$session"
+    [[ -z "$session" ]] || sweep_stop_session "$session"
     return 1
 }
 
@@ -19349,27 +19355,153 @@ ntm_interrupt_session() {
     return 0
 }
 
-# Cleanup all agent-sweep sessions owned by this process.
+# Read only this invocation's confirmed ownership records. A session name
+# alone (including a matching PID suffix) never authorizes a sweep operation.
+sweep_session_record() {
+    local session="$1" file
+    [[ "$session" =~ ^ru_sweep_[A-Za-z0-9_]+$ && -n "${SWEEP_SESSION_DIR:-}" &&
+       -d "$SWEEP_SESSION_DIR" && ! -L "$SWEEP_SESSION_DIR" ]] || return 1
+    file="$SWEEP_SESSION_DIR/$session.json"
+    [[ -f "$file" && ! -L "$file" ]] || return 1
+    jq -ces --arg session "$session" --arg run "$RUN_ID" '
+        select(length == 1) | .[0] |
+        select(.session == $session and .run_id == $run and
+               (.tmux_session_id | type == "string" and test("^[$][0-9]+$")) and
+               (.server_pid | type == "string" and test("^[1-9][0-9]*$")) and
+               (.pane | type == "string" and test("^[0-9]+[.][0-9]+$")) and
+               (.pane_uid | type == "string" and test("^%[0-9]+$")))
+    ' "$file"
+}
+
+sweep_session_binding_ok() {
+    local record="$1" session tmux_id pane pane_uid server_pid observed
+    session=$(run_with_input "$record" jq -r .session) || return 1
+    tmux_id=$(run_with_input "$record" jq -r .tmux_session_id) || return 1
+    pane=$(run_with_input "$record" jq -r .pane) || return 1
+    pane_uid=$(run_with_input "$record" jq -r .pane_uid) || return 1
+    server_pid=$(run_with_input "$record" jq -r .server_pid) || return 1
+    observed=$(tmux display-message -p -t "$pane_uid" \
+        '#{session_id} #{session_name} #{window_index}.#{pane_index} #{pane_id} #{pid}' 2>/dev/null) || return 1
+    [[ "$observed" == "$tmux_id $session $pane $pane_uid $server_pid" ]]
+}
+
+# A failed spawn may still identify the pane it created. Bind through that
+# returned stable pane, never by discovering whatever now occupies the name.
+# RESOURCE_BUSY explicitly refuses ownership, even if it includes topology.
+sweep_register_session() {
+    local session="$1" response="$2" agent pane pane_uid observed tmux_id server_pid record file
+    [[ "$session" =~ ^ru_sweep_[A-Za-z0-9_]+$ && -n "${SWEEP_SESSION_DIR:-}" &&
+       -d "$SWEEP_SESSION_DIR" && ! -L "$SWEEP_SESSION_DIR" ]] || return 1
+    file="$SWEEP_SESSION_DIR/$session.json"
+    [[ ! -e "$file" && ! -L "$file" ]] || return 1
+    agent=$(run_with_input "$response" jq -ces --arg session "$session" '
+        select(length == 1) | .[0] |
+        select(type == "object" and .session == $session and
+               (.error_code // "") != "RESOURCE_BUSY" and (.dry_run // false) == false) |
+        [.agents[] | select(.type == "claude")] | select(length == 1) | .[0] |
+        select((.pane | type == "string" and test("^[0-9]+[.][0-9]+$")) and
+               (.pane_id | type == "string" and test("^%[0-9]+$")))
+    ' 2>/dev/null) || return 1
+    pane=$(run_with_input "$agent" jq -r .pane) || return 1
+    pane_uid=$(run_with_input "$agent" jq -r .pane_id) || return 1
+    observed=$(tmux display-message -p -t "$pane_uid" \
+        '#{session_id} #{session_name} #{window_index}.#{pane_index} #{pane_id} #{pid}' 2>/dev/null) || return 1
+    tmux_id="${observed%% *}"
+    server_pid="${observed##* }"
+    [[ "$tmux_id" =~ ^\$[0-9]+$ && "$server_pid" =~ ^[1-9][0-9]*$ &&
+       "$observed" == "$tmux_id $session $pane $pane_uid $server_pid" ]] || return 1
+    record=$(jq -cn --arg session "$session" --arg run "$RUN_ID" --arg id "$tmux_id" \
+        --arg pane "$pane" --arg uid "$pane_uid" --arg server "$server_pid" \
+        '{session:$session,run_id:$run,tmux_session_id:$id,server_pid:$server,pane:$pane,pane_uid:$uid}') || return 1
+    if ! write_json_atomic "$file" "$record"; then
+        log_error "Cannot retain ownership of sweep session $session; stopping its confirmed session ID"
+        sweep_stop_session_identity "$session" "$tmux_id" "$server_pid" || true
+        return 1
+    fi
+}
+
+sweep_send_prompt() {
+    local session="$1" prompt="$2" record pane_uid output rc=0
+    record=$(sweep_session_record "$session") && sweep_session_binding_ok "$record" || return 1
+    pane_uid=$(run_with_input "$record" jq -r .pane_uid) || return 1
+    output=$(ntm_send_prompt "$session" "$prompt" "$pane_uid") || rc=$?
+    printf '%s\n' "$output"
+    [[ "$rc" -eq 0 ]] || return "$rc"
+    sweep_session_binding_ok "$record"
+}
+
+sweep_wait_completion() {
+    local session="$1" timeout="${2:-300}" record output rc=0
+    record=$(sweep_session_record "$session") && sweep_session_binding_ok "$record" || return 1
+    output=$(ntm_wait_completion "$session" "$timeout") || rc=$?
+    printf '%s\n' "$output"
+    [[ "$rc" -eq 0 ]] || return "$rc"
+    sweep_session_binding_ok "$record"
+}
+
+sweep_capture_pane_output() {
+    local session="$1" lines="${2:-10000}" record pane_uid output
+    record=$(sweep_session_record "$session") && sweep_session_binding_ok "$record" || return 1
+    pane_uid=$(run_with_input "$record" jq -r .pane_uid) || return 1
+    output=$(tmux capture-pane -t "$pane_uid" -J -p -S -"$lines" 2>/dev/null) || return 1
+    sweep_session_binding_ok "$record" || return 1
+    printf '%s\n' "$output"
+}
+
+sweep_stop_session() {
+    local session="$1" record tmux_id server_pid
+    record=$(sweep_session_record "$session") || return 0
+    tmux_id=$(run_with_input "$record" jq -r .tmux_session_id) || return 1
+    server_pid=$(run_with_input "$record" jq -r .server_pid) || return 1
+    sweep_stop_session_identity "$session" "$tmux_id" "$server_pid"
+}
+
+sweep_stop_session_identity() {
+    local session="$1" tmux_id="$2" server_pid="$3" condition observed line rc
+    [[ "$session" =~ ^ru_sweep_[A-Za-z0-9_]+$ && "$tmux_id" =~ ^\$[0-9]+$ &&
+       "$server_pid" =~ ^[1-9][0-9]*$ ]] || return 1
+    # IDs restart with the tmux server. Check the server, name and ID inside
+    # the same server request that kills the session, without a shell race.
+    condition="#{&&:#{==:#{pid},$server_pid},#{&&:#{==:#{session_id},$tmux_id},#{==:#{session_name},$session}}}"
+    if tmux if-shell -F -t "$tmux_id:" "$condition" "kill-session -t '$tmux_id'" >/dev/null 2>&1; then
+        return 0
+    fi
+    rc=0
+    observed=$(LC_ALL=C tmux list-sessions -F '#{pid} #{session_id} #{session_name}' 2>&1) || rc=$?
+    if [[ "$rc" -ne 0 ]]; then
+        [[ "$rc" == 1 && "$observed" != *$'\n'* ]] || return 1
+        case "$observed" in
+            'no server running on /'?*|'error connecting to /'?*' (No such file or directory)') return 0 ;;
+            *) return 1 ;;
+        esac
+    fi
+    while IFS= read -r line; do
+        [[ "$line" != "$server_pid $tmux_id $session" ]] || return 1
+    done < <(printf '%s\n' "$observed")
+    return 0
+}
+
+sweep_maybe_stop_session() {
+    local session="$1" failed="${2:-false}"
+    [[ -n "$session" ]] || return 0
+    [[ "${AGENT_SWEEP_KEEP_SESSIONS:-false}" != true ]] || return 0
+    [[ "$failed" != true || "${AGENT_SWEEP_KEEP_SESSIONS_ON_FAIL:-false}" != true ]] || return 0
+    sweep_stop_session "$session"
+}
+
+# Cleanup only confirmed sessions recorded by this invocation's workers.
 # Respects AGENT_SWEEP_KEEP_SESSIONS for debugging.
 # Usage: cleanup_agent_sweep_sessions
 cleanup_agent_sweep_sessions() {
     local force="${1:-false}"
     [[ "$force" != true && "${AGENT_SWEEP_KEEP_SESSIONS:-false}" == "true" ]] && return 0
-
-    local sessions session
-    # Find sessions matching our naming pattern with our PID
-    sessions=$(ntm --robot-status 2>/dev/null | \
-        grep -oE '"name":"ru_sweep_[^"]*"' | cut -d'"' -f4) || true
-
-    # Disable glob expansion for safe iteration over session names
-    set -f
-    for session in $sessions; do
-        # Only kill sessions from this PID (pattern: ru_sweep_*_$$)
-        if [[ "$session" == *"_$$" ]]; then
-            ntm_kill_session "$session"
-        fi
+    [[ -n "${SWEEP_SESSION_DIR:-}" && -d "$SWEEP_SESSION_DIR" && ! -L "$SWEEP_SESSION_DIR" ]] || return 0
+    local file session
+    for file in "$SWEEP_SESSION_DIR"/*.json; do
+        [[ -f "$file" && ! -L "$file" ]] || continue
+        session="${file##*/}" session="${session%.json}"
+        sweep_stop_session "$session" || log_warn "Could not confirm cleanup of sweep session $session"
     done
-    set +f
 }
 
 # Release agent-sweep instance lock (if held).
@@ -30621,6 +30753,7 @@ cmd_agent_sweep() {
     SWEEP_WORKER_PIDS=()
     SWEEP_SPAWNING_WORKERS=false
     SWEEP_CANCEL_FILE=""
+    SWEEP_SESSION_DIR=""
 
     # Concurrent instance lock
     local lock_dir="$state_dir/instance.lock"
@@ -30786,6 +30919,8 @@ cmd_agent_sweep() {
     local invocation_dir
     invocation_dir=$(mktemp -d "$RUN_ARTIFACTS_DIR/invocation.XXXXXX") || { release_lock; return 3; }
     SWEEP_CANCEL_FILE="$invocation_dir/cancelled"
+    SWEEP_SESSION_DIR="$invocation_dir/sessions"
+    ensure_dir "$SWEEP_SESSION_DIR" || { release_lock; return 3; }
     SWEEP_STATE_ACTIVE=true
     setup_agent_sweep_traps
 
@@ -31185,20 +31320,6 @@ run_single_agent_workflow() {
         sweep_receipt_update '.phase="pre_hook_done" | .pre_hook_head=$head' --arg head "$expected_head" || return 1
     fi
 
-    # Session cleanup helper (honor keep-sessions flags)
-    _maybe_kill_session() {
-        local session_name="$1"
-        local failed="${2:-false}"
-        [[ -z "$session_name" ]] && return 0
-        if [[ "${AGENT_SWEEP_KEEP_SESSIONS:-false}" == "true" ]]; then
-            return 0
-        fi
-        if [[ "$failed" == "true" && "${AGENT_SWEEP_KEEP_SESSIONS_ON_FAIL:-false}" == "true" ]]; then
-            return 0
-        fi
-        ntm_kill_session "$session_name"
-    }
-
     local needs_release=false release_strategy=never saved_strategy
     if [[ "$with_release" == true ]]; then
         release_strategy=$(get_release_strategy "$rp") || return 1
@@ -31229,10 +31350,10 @@ run_single_agent_workflow() {
     run_sweep_workflow_phases || result=$?
     capture_final_artifacts "$rp" "$session_name"
     if [[ "$result" -ne 0 ]]; then
-        _maybe_kill_session "$session_name" true
+        sweep_maybe_stop_session "$session_name" true
         return "$result"
     fi
-    _maybe_kill_session "$session_name"
+    sweep_maybe_stop_session "$session_name"
     local duration=$(( $(date +%s) - start_time ))
     write_result "$rn" "agent-sweep" "success" "$duration" "" "$rp"
     return 0
@@ -31245,6 +31366,14 @@ start_sweep_workflow_session() {
     local session_label
     session_label=$(sanitize_session_name "$rn")
     session_name="ru_sweep_${session_label:0:24}_${repo_key}_$$"
+    local ownership_exit=0
+    tmux has-session -t "=$session_name" >/dev/null 2>&1 || ownership_exit=$?
+    if [[ "$ownership_exit" -ne 1 ]]; then
+        log_error "Sweep session already exists or its ownership cannot be checked: $session_name"
+        write_result "$rn" "spawn" "failed" 0 "session ownership unavailable" "$rp"
+        capture_final_artifacts "$rp" ""
+        return 1
+    fi
     local spawn_result spawn_exit
     if spawn_result=$(ntm_spawn_session "$session_name" "$rp"); then
         spawn_exit=0
@@ -31252,14 +31381,25 @@ start_sweep_workflow_session() {
         spawn_exit=$?
     fi
     [[ -n "$artifact_dir" ]] && capture_spawn_response "$rp" "$spawn_result" || true
+    local owned=false
+    if sweep_register_session "$session_name" "$spawn_result"; then
+        owned=true
+        SWEEP_LAST_SESSION_NAME="$session_name"
+    elif [[ "$spawn_exit" -eq 0 ]]; then
+        log_error "NTM did not provide stable ownership of sweep session $session_name"
+        spawn_exit=1
+    fi
     if [[ $spawn_exit -ne 0 ]]; then
         log_error "Session spawn failed for $rn: $spawn_result"
         write_result "$rn" "spawn" "failed" 0 "session spawn failed" "$rp"
-        capture_final_artifacts "$rp" "$session_name"
-        _maybe_kill_session "$session_name" "true"
+        if [[ "$owned" == true ]]; then
+            capture_final_artifacts "$rp" "$session_name"
+            sweep_maybe_stop_session "$session_name" true
+        else
+            capture_final_artifacts "$rp" ""
+        fi
         return 1
     fi
-    SWEEP_LAST_SESSION_NAME="$session_name"
     write_result "$rn" "spawn" "ok" 0 "" "$rp"
 
     return 0
@@ -31282,14 +31422,14 @@ run_sweep_workflow_phases() {
 
         phase_start=$(date +%s)
         log_activity_snapshot "$rp" "phase1" "start"
-        if ! ntm_send_prompt "$session_name" "$phase1_prompt" >/dev/null 2>&1; then
+        if ! sweep_send_prompt "$session_name" "$phase1_prompt" >/dev/null 2>&1; then
             log_error "Failed to send Phase 1 prompt for $rn"
             write_result "$rn" "phase1" "failed" 0 "send prompt failed" "$rp"
             return 1
         fi
 
         progress_update_phase "wait"
-        if ! ntm_wait_completion "$session_name" "${AGENT_SWEEP_PHASE1_TIMEOUT:-300}" >/dev/null 2>&1; then
+        if ! sweep_wait_completion "$session_name" "${AGENT_SWEEP_PHASE1_TIMEOUT:-300}" >/dev/null 2>&1; then
             phase_duration=$(( $(date +%s) - phase_start ))
             log_error "Phase 1 timed out for $rn"
             write_result "$rn" "phase1" "timeout" "$phase_duration" "" "$rp"
@@ -31298,7 +31438,7 @@ run_sweep_workflow_phases() {
         fi
 
         phase_duration=$(( $(date +%s) - phase_start ))
-        pane_output=$(capture_pane_output "$session_name" 10000 2>/dev/null || true)
+        pane_output=$(sweep_capture_pane_output "$session_name" 10000 2>/dev/null || true)
         local understanding_json=""
         if understanding_json=$(extract_plan_json "$pane_output" "UNDERSTANDING"); then
             [[ -n "$artifact_dir" ]] && printf '%s\n' "$understanding_json" > "${artifact_dir}/understanding.json"
@@ -31330,14 +31470,14 @@ run_sweep_workflow_phases() {
 
         phase_start=$(date +%s)
         log_activity_snapshot "$rp" "phase2" "start"
-        if ! ntm_send_prompt "$session_name" "$phase2_prompt" >/dev/null 2>&1; then
+        if ! sweep_send_prompt "$session_name" "$phase2_prompt" >/dev/null 2>&1; then
             log_error "Failed to send Phase 2 prompt for $rn"
             write_result "$rn" "phase2" "failed" 0 "send prompt failed" "$rp"
             return 1
         fi
 
         progress_update_phase "wait"
-        if ! ntm_wait_completion "$session_name" "${AGENT_SWEEP_PHASE2_TIMEOUT:-600}" >/dev/null 2>&1; then
+        if ! sweep_wait_completion "$session_name" "${AGENT_SWEEP_PHASE2_TIMEOUT:-600}" >/dev/null 2>&1; then
             phase_duration=$(( $(date +%s) - phase_start ))
             log_error "Phase 2 timed out for $rn"
             write_result "$rn" "phase2" "timeout" "$phase_duration" "" "$rp"
@@ -31346,7 +31486,7 @@ run_sweep_workflow_phases() {
         fi
 
         phase_duration=$(( $(date +%s) - phase_start ))
-        pane_output=$(capture_pane_output "$session_name" 10000 2>/dev/null || true)
+        pane_output=$(sweep_capture_pane_output "$session_name" 10000 2>/dev/null || true)
         local commit_plan=""
         if ! commit_plan=$(extract_plan_json "$pane_output" COMMIT_PLAN "$commit_reply_id"); then
             log_error "Commit plan JSON not found for $rn"
@@ -31444,14 +31584,14 @@ RU_SWEEP_RESUME_CONTEXT_JSON_END
 
         phase_start=$(date +%s)
         log_activity_snapshot "$rp" "phase3" "start"
-        if ! ntm_send_prompt "$session_name" "$phase3_prompt" >/dev/null 2>&1; then
+        if ! sweep_send_prompt "$session_name" "$phase3_prompt" >/dev/null 2>&1; then
             log_error "Failed to send Phase 3 prompt for $rn"
             write_result "$rn" "phase3" "failed" 0 "send prompt failed" "$rp"
             return 1
         fi
 
         progress_update_phase "wait"
-        if ! ntm_wait_completion "$session_name" "${AGENT_SWEEP_PHASE3_TIMEOUT:-300}" >/dev/null 2>&1; then
+        if ! sweep_wait_completion "$session_name" "${AGENT_SWEEP_PHASE3_TIMEOUT:-300}" >/dev/null 2>&1; then
             phase_duration=$(( $(date +%s) - phase_start ))
             log_error "Phase 3 timed out for $rn"
             write_result "$rn" "phase3" "timeout" "$phase_duration" "" "$rp"
@@ -31460,7 +31600,7 @@ RU_SWEEP_RESUME_CONTEXT_JSON_END
         fi
 
         phase_duration=$(( $(date +%s) - phase_start ))
-        pane_output=$(capture_pane_output "$session_name" 10000 2>/dev/null || true)
+        pane_output=$(sweep_capture_pane_output "$session_name" 10000 2>/dev/null || true)
         if ! release_plan=$(extract_plan_json "$pane_output" RELEASE_PLAN "$release_reply_id"); then
             log_error "Release plan JSON not found for $rn"
             write_result "$rn" "phase3" "failed" "$phase_duration" "missing release plan json" "$rp"
