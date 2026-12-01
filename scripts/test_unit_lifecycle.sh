@@ -861,6 +861,148 @@ test_sweep_release_continues_only_its_exact_plan_and_receivers() {
     log_test_pass "sweep release continuation verifies its commit, plan and receivers"
 }
 
+test_sweep_release_rechecks_final_observation_before_post_hook() {
+    log_test_start "sweep release: final CI observations cannot adopt changed checkout, policy or receiver"
+    local scenario output rc
+    for scenario in unchanged head receiver policy; do
+        rc=0
+        output=$(
+            reset_subshell_counters
+            # Earlier lifecycle cases deliberately replace individual helpers.
+            # Exercise the actual workflow, executor and receipt graph here.
+            source "$PROJECT_DIR/ru"
+            trap - EXIT
+            local fixture_root release_repo release_remote alternate_remote original_head release_head intervening_head
+            local plan state_file original_receipt tag_object receiver_calls
+            local rn=repo rp repo_spec=demo/repo repo_key artifact_dir workflow_receipt workflow_state
+            local entry_phase=release_applying exec_mode=agent needs_release=true session_name='' expected_head=''
+            local sweep_bound_hook_env_root='' sweep_bound_hook_env_identity='' sweep_bound_hook_env_field
+            local -a sweep_bound_hook_env_snapshot=()
+            fixture_root=$(create_temp_dir) || exit 1
+            release_repo="$fixture_root/repo"
+            release_remote="$fixture_root/receiver.git"
+            alternate_remote="$fixture_root/alternate.git"
+            mkdir -p "$release_repo/.ru" "$release_repo/.github/workflows" "$fixture_root/state" || exit 1
+            git -C "$release_repo" init --quiet -b main || exit 1
+            git -C "$release_repo" config user.name Test || exit 1
+            git -C "$release_repo" config user.email test@example.invalid || exit 1
+            printf '1.1.0\n' > "$release_repo/VERSION"
+            printf 'AGENT_SWEEP_RELEASE_STRATEGY=tag-only\n' > "$release_repo/.ru/agent-sweep.conf"
+            # This file only satisfies local discovery. No Actions run or
+            # provider command is invoked; gh below is an offline CI reader.
+            printf 'name: offline fixture\n' > "$release_repo/.github/workflows/ci.yml"
+            printf '%s\n' '{"agent_sweep":{"hook_inputs":[".git/release-policy"],"post_hook":"git rev-parse HEAD >> .git/post-hook-head"}}' > "$release_repo/.ru-agent.json"
+            printf 'original policy\n' > "$release_repo/.git/release-policy"
+            git -C "$release_repo" add . || exit 1
+            git -C "$release_repo" commit --quiet -m 'Confirmed work baseline' || exit 1
+            git init --bare --quiet "$release_remote" || exit 1
+            git -C "$release_repo" remote add origin "$release_remote" || exit 1
+            git -C "$release_repo" push --quiet -u origin main || exit 1
+            git clone --quiet --bare "$release_remote" "$alternate_remote" || exit 1
+            original_head=$(git -C "$release_repo" rev-parse HEAD) || exit 1
+            printf '#!/bin/sh\nprintf "%%s\\n" "$1" >> "%s"\n' "$fixture_root/receiver-calls" > "$release_remote/hooks/update"
+            chmod +x "$release_remote/hooks/update" || exit 1
+
+            gh() {
+                [[ "${1:-} ${2:-}" == 'run list' ]] || return 99
+                printf 'ci query\n' >> "$fixture_root/ci-calls"
+                # A user can change the checkout while ru awaits CI. Make
+                # that real Git/filesystem change once, after publication.
+                if [[ ! -e "$fixture_root/observed" ]]; then
+                    : > "$fixture_root/observed"
+                    case "$scenario" in
+                        head) git -C "$release_repo" commit --quiet --allow-empty -m 'Intervening manual work during CI wait' || return 1 ;;
+                        receiver) git -C "$release_repo" config remote.origin.pushurl "$alternate_remote" || return 1 ;;
+                        policy) printf 'changed policy\n' > "$release_repo/.git/release-policy" ;;
+                    esac
+                fi
+                printf '%s\n' '[{"name":"offline fixture","status":"completed","conclusion":"success"}]'
+            }
+
+            RU_CONFIG_DIR="$fixture_root/config"
+            AGENT_SWEEP_STATE_DIR="$fixture_root/state"
+            RUN_ARTIFACTS_DIR="$fixture_root/artifacts"
+            RUN_ID="final-observation-$scenario"
+            RESULTS_LOCK_DIR="$fixture_root/results.lock"
+            mkdir -p "$RUN_ARTIFACTS_DIR" || exit 1
+            printf '{"type":"header","run_id":"%s"}\n' "$RUN_ID" > "$AGENT_SWEEP_STATE_DIR/results.ndjson"
+            AGENT_SWEEP_EXECUTION_MODE=agent
+            AGENT_SWEEP_PUSH_STRATEGY=none
+            AGENT_SWEEP_SECRET_SCAN=warn
+            AGENT_SWEEP_WITH_RELEASE=true
+            AGENT_SWEEP_RELEASE_CI_TIMEOUT=5
+            AGENT_SWEEP_RELEASE_CI_POLL_SECONDS=0
+            SWEEP_RESUMING=true
+            rp="$release_repo"
+            repo_key=$(agent_sweep_repo_key "$rp") || exit 1
+            git -C "$rp" update-ref "refs/agent-sweep/pre-run-$RUN_ID-$repo_key" "$original_head" || exit 1
+            load_repo_agent_config "$rp" || exit 1
+            artifact_dir=$(setup_repo_artifact_dir "$rp") || exit 1
+            workflow_receipt="$artifact_dir/workflow.json"
+            workflow_state=''
+            sweep_receipt_open "$workflow_receipt" "$repo_spec" "$rp" "$repo_key" || exit 1
+            plan='{"version":"1.2.0","tag":"v1.2.0","version_files":[{"path":"VERSION","old":"1.1.0","new":"1.2.0"}],"checks":["ci"]}'
+            sweep_receipt_update '.phase="release_applying" | .commit_head=$base | .commit_tree=$tree | .release_base=$base | .release_plan=$plan | .release_strategy="tag-only"' \
+                --arg base "$original_head" --arg tree "$(git -C "$rp" rev-parse 'HEAD^{tree}')" --arg plan "$plan" || exit 1
+            original_receipt=$(git hash-object "$workflow_receipt") || exit 1
+            sweep_capture_hook_environment "$rp" || exit 1
+            rc=0
+            run_sweep_workflow_phases > "$fixture_root/workflow.stdout" 2> "$fixture_root/workflow.stderr" || rc=$?
+            state_file=$(release_state_file "$rp" v1.2.0) || exit 1
+            release_head=$(jq -r .commit "$state_file") || exit 1
+            intervening_head=$(git -C "$rp" rev-parse HEAD) || exit 1
+            tag_object=$(git -C "$rp" rev-parse refs/tags/v1.2.0) || exit 1
+            receiver_calls=$(cat "$fixture_root/receiver-calls") || exit 1
+            assert_equals "$release_head" "$(git -C "$release_remote" rev-parse refs/heads/main)" "$scenario retains the published release commit" || exit 1
+            assert_equals "$tag_object" "$(git -C "$release_remote" rev-parse refs/tags/v1.2.0)" "$scenario retains the published annotated tag" || exit 1
+            assert_equals "$original_head" "$(git -C "$alternate_remote" rev-parse refs/heads/main)" "$scenario never publishes to the alternate receiver" || exit 1
+            assert_equals "$original_head" "$(git -C "$rp" rev-parse "$release_head^")" "$scenario creates exactly one release commit" || exit 1
+
+            if [[ "$scenario" == unchanged ]]; then
+                assert_equals 0 "$rc" "Unchanged final observation completes normally" || exit 1
+            else
+                assert_equals 1 "$rc" "$scenario during the final wait stops continuation" || exit 1
+                assert_equals release_applying "$(jq -r .phase "$workflow_receipt")" "$scenario cannot mint a release completion receipt" || exit 1
+                assert_equals "$original_receipt" "$(git hash-object "$workflow_receipt")" "$scenario retains the original workflow receipt bytes" || exit 1
+                assert_equals false "$(jq -r .complete "$state_file")" "$scenario leaves release execution pending" || exit 1
+                assert_fails "$scenario cannot run the post-hook" test -e "$rp/.git/post-hook-head" || exit 1
+                assert_equals "$intervening_head" "$(git -C "$rp" rev-parse HEAD)" "$scenario refusal preserves the user's HEAD" || exit 1
+                if [[ "$scenario" == head ]]; then
+                    assert_not_equals "$release_head" "$intervening_head" "The CI observation really created an unrelated descendant" || exit 1
+                    # Preserve the manual commit under its own branch, then
+                    # recreate the original branch at the recorded release.
+                    git -C "$rp" branch -m preserved-manual-work || exit 1
+                    git -C "$rp" checkout --quiet -b main "$release_head" || exit 1
+                    git -C "$rp" branch --set-upstream-to=origin/main main >/dev/null || exit 1
+                    assert_equals "$intervening_head" "$(git -C "$rp" rev-parse preserved-manual-work)" "Recovery retains the intervening commit" || exit 1
+                elif [[ "$scenario" == receiver ]]; then
+                    git -C "$rp" config --unset remote.origin.pushurl || exit 1
+                else
+                    assert_equals 'changed policy' "$(cat "$rp/.git/release-policy")" "Refusal leaves changed policy available for inspection" || exit 1
+                    printf 'original policy\n' > "$rp/.git/release-policy"
+                fi
+                sweep_receipt_open "$workflow_receipt" "$repo_spec" "$rp" "$repo_key" || exit 1
+                run_sweep_workflow_phases > "$fixture_root/retry.stdout" 2> "$fixture_root/retry.stderr" || {
+                    cat "$fixture_root/retry.stderr"
+                    exit 1
+                }
+                assert_equals "$receiver_calls" "$(cat "$fixture_root/receiver-calls")" "$scenario retry repeats no accepted publication" || exit 1
+            fi
+            assert_equals complete "$(jq -r .phase "$workflow_receipt")" "$scenario completes after the exact binding is available" || exit 1
+            assert_equals true "$(jq -r .complete "$state_file")" "$scenario records verified release completion" || exit 1
+            assert_equals "$release_head" "$(jq -r .final_head "$workflow_receipt")" "$scenario final receipt names the recorded release commit" || exit 1
+            assert_equals "$release_head" "$(cat "$rp/.git/post-hook-head")" "$scenario executes the post-hook exactly once on the release commit" || exit 1
+            assert_equals "$release_head" "$(git -C "$rp" rev-parse HEAD)" "$scenario recovery adds no commit" || exit 1
+            assert_equals "$tag_object" "$(git -C "$rp" rev-parse refs/tags/v1.2.0)" "$scenario recovery keeps the exact annotated tag" || exit 1
+            assert_equals 1 "$(grep -c '^refs/heads/main$' "$fixture_root/receiver-calls")" "$scenario publishes the branch once" || exit 1
+            assert_equals 1 "$(grep -c '^refs/tags/v1.2.0$' "$fixture_root/receiver-calls")" "$scenario publishes the tag once" || exit 1
+        ) || rc=$?
+        [[ "$rc" -eq 0 ]] || printf '%s\n' "$output"
+        assert_equals 0 "$rc" "$scenario final observation preserves the original release boundary"
+    done
+    log_test_pass "sweep release: final CI observations cannot adopt changed checkout, policy or receiver"
+}
+
 test_release_requires_exact_github_tag_and_repository() {
     log_test_start "release recovery binds the GitHub repository and annotated tag"
     setup_release_test gh-release
@@ -2134,6 +2276,7 @@ run_test test_release_preserves_unowned_draft_and_adopts_a_published_release
 run_test test_release_recovers_owned_draft_after_lost_create_response
 run_test test_release_requires_exact_github_tag_and_repository
 run_test test_sweep_release_continues_only_its_exact_plan_and_receivers
+run_test test_sweep_release_rechecks_final_observation_before_post_hook
 run_test test_sweep_release_preserves_ambiguous_commit_when_receipt_write_fails
 run_test test_sweep_release_rejects_hook_changes_to_prepared_content
 run_test test_release_preserves_hook_edits_when_commit_fails

@@ -128,6 +128,18 @@ handle_send() {
             printf '%s' "$msg" > "$prompt_file.${cmd#--robot-send=}"
         fi
     fi
+    if [[ "$msg" == *RU_RELEASE_PLAN_JSON_BEGIN* ]]; then
+        case "${NTM_MOCK_PHASE3_MUTATION:-}" in
+            receiver)
+                git -C "$NTM_MOCK_REPO" remote set-url --push origin "$NTM_MOCK_PHASE3_RECEIVER" || return 2
+                printf 'receiver\n' > "$state_file.phase3-mutation"
+                ;;
+            policy)
+                cp "$NTM_MOCK_REPO/.git/changed-post-hook.sh" "$NTM_MOCK_REPO/.git/post-hook.sh" || return 2
+                printf 'policy\n' > "$state_file.phase3-mutation"
+                ;;
+        esac
+    fi
     echo '{"success":true,"delivered":true,"chunks":1}'
 }
 

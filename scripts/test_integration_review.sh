@@ -166,7 +166,10 @@ inject_plan_files() {
                  metadata:{started_at:"2026-10-13T10:00:00Z",completed_at:"2026-10-13T10:01:00Z",model:"controlled",driver:"local"}}
             ' > "$wt_path/.ru/review-plan.json"
             printf '{"type":"result","status":"success"}\n' > "$wt_path/.ru/session.log"
-            printf '0\n' > "$wt_path/.ru/session.exit"
+            # Match the real runner: readers must never observe a present
+            # exit receipt before its complete numeric status is available.
+            printf '0\n' > "$wt_path/.ru/session.exit.tmp" &&
+                mv -- "$wt_path/.ru/session.exit.tmp" "$wt_path/.ru/session.exit" || return 1
         fi
     done
 }

@@ -6217,14 +6217,22 @@ release_check_sweep_checkout() {
         log_error "Checkout, branch, HEAD or release receiver changed; preserving sweep evidence"
         return 1
     fi
-    if [[ "${SWEEP_RESUMING:-false}" == true ]]; then
-        if [[ -n "${workflow_state:-}" ]]; then
+    if [[ -n "${workflow_state:-}" ]]; then
+        # Fresh runs retain the original policy and receiver just as retries
+        # do. An identity captured after planning cannot authorize a change
+        # to the checkout that the workflow originally claimed.
+        if [[ "${SWEEP_RESUMING:-false}" == true ]] ||
+           run_with_input "$workflow_state" jq -e '.commit_head != null' >/dev/null; then
             sweep_receipt_require_clean "$repo_path" "$head" || return 1
         else
-            local ref
-            ref=$(git -C "$repo_path" symbolic-ref --quiet HEAD) || return 1
-            sweep_resume_checkout_ok "$repo_path" "$ref" "$head" || return 1
+            # A fresh run may deliberately skip committing unrelated work.
+            # Keep that behavior while binding all release mutations.
+            sweep_receipt_require_binding "$repo_path" || return 1
         fi
+    elif [[ "${SWEEP_RESUMING:-false}" == true ]]; then
+        local ref
+        ref=$(git -C "$repo_path" symbolic-ref --quiet HEAD) || return 1
+        sweep_resume_checkout_ok "$repo_path" "$ref" "$head" || return 1
     fi
     return 0
 }
@@ -6232,8 +6240,12 @@ release_check_sweep_checkout() {
 # Inspect the per-tag evidence without running any release steps. A missing
 # record starts at the confirmed base; a partial record pins the one allowed
 # release commit, even if tests failed before the local tag was created.
+# The optional fifth argument "head" returns the verified completed release
+# commit (or the unchanged base when no release was requested).
 sweep_release_progress() {
     local plan_json="$1" repo_path="$2" context="$3" identity="${4:-}"
+    local output="${5:-progress}"
+    [[ "$output" == progress || "$output" == head ]] || return 1
     local base ref version tag file hash state expected tree parents tag_object actual_tag
     base=$(run_with_input "$context" jq -er '.commit_head | select(type == "string" and test("^([0-9a-f]{40}|[0-9a-f]{64})$"))') || return 1
     ref=$(run_with_input "$context" jq -er '.workflow.ref | select(startswith("refs/heads/"))') || return 1
@@ -6241,7 +6253,7 @@ sweep_release_progress() {
     version=$(run_with_input "$plan_json" jq -r '.version // empty') || return 1
     if [[ -z "$version" ]]; then
         [[ "$(git -C "$repo_path" rev-parse --verify HEAD)" == "$base" ]] || return 1
-        echo pending
+        if [[ "$output" == head ]]; then printf '%s\n' "$base"; else echo pending; fi
         return 0
     fi
     [[ -n "$identity" ]] || identity=$(release_checkout_identity "$repo_path") || return 1
@@ -6293,7 +6305,15 @@ sweep_release_progress() {
         return 1
     fi
     release_check_sweep_checkout "$repo_path" "$expected" "$identity" || return 1
-    printf '%s\n' "$progress"
+    if [[ "$output" == head ]]; then
+        [[ "$progress" == complete ]] || {
+            log_error "Release $tag has no verified completion receipt"
+            return 1
+        }
+        printf '%s\n' "$expected"
+    else
+        printf '%s\n' "$progress"
+    fi
 }
 
 # Apply a jq filter (after any jq options) to a release state file.
@@ -7299,6 +7319,10 @@ execute_release_plan() {
         release_state_set "$state_file" '.steps.checksums = "verified"' || return 1
     fi
 
+    # Publication and its final observations can take long enough for another
+    # actor to change the checkout. Completion still belongs to the recorded
+    # release commit and the original workflow binding.
+    release_check_sweep_checkout "$repo_path" "$commit" "$sweep_identity" || return 1
     release_state_set "$state_file" '.complete = true' || return 1
     log_info "Release $tag_name of $commit is complete"
     return 0
@@ -31925,10 +31949,16 @@ RU_SWEEP_RESUME_CONTEXT_JSON_END
             agent_sweep_check_cancelled "$rp" "$session_name" || return 1
             local base release_binding progress
             if [[ "$entry_phase" != release_applying ]]; then
+                sweep_receipt_require_binding "$rp" || return 1
                 base=$(run_with_input "$workflow_state" jq -r '.commit_head // empty') || return 1
-                [[ -n "$base" ]] || base=$(git -C "$rp" rev-parse --verify HEAD) || return 1
-                if [[ "$entry_phase" == commit_done ]]; then
+                if [[ -n "$base" ]]; then
                     sweep_receipt_require_clean "$rp" "$base" || return 1
+                else
+                    base=$(run_with_input "$workflow_state" jq -er '.pre_hook_head // .binding.anchor') || return 1
+                    if [[ "$(git -C "$rp" rev-parse --verify HEAD)" != "$base" ]]; then
+                        log_error "HEAD changed during release planning for $rn"
+                        return 1
+                    fi
                 fi
                 sweep_receipt_update '.phase="release_applying" | .release_plan=$plan | .release_base=$base' \
                     --arg plan "$release_plan" --arg base "$base" || return 1
@@ -31942,7 +31972,8 @@ RU_SWEEP_RESUME_CONTEXT_JSON_END
                 log_activity_snapshot "$rp" "phase3" "execution_failed"
                 return 1
             fi
-            expected_head=$(git -C "$rp" rev-parse --verify HEAD) || return 1
+            expected_head=$(sweep_release_progress "$release_plan" "$rp" "$release_binding" "" head) || return 1
+            sweep_receipt_require_binding "$rp" || return 1
             sweep_receipt_update '.phase="release_done" | .final_head=$head' --arg head "$expected_head" || return 1
             write_result "$rn" "release" "ok" 0 "" "$rp"
         fi
@@ -31956,9 +31987,16 @@ RU_SWEEP_RESUME_CONTEXT_JSON_END
     agent_sweep_check_cancelled "$rp" "$session_name" || return 1
     if [[ -n "$AGENT_SWEEP_POST_HOOK" ]]; then
         local post_output post_exit
-        if [[ "$entry_phase" == commit_done || "$entry_phase" == release_applying || "$entry_phase" == release_done ]]; then
-            expected_head=$(run_with_input "$workflow_state" jq -er '.final_head // .commit_head') || return 1
+        sweep_receipt_require_binding "$rp" || return 1
+        expected_head=$(run_with_input "$workflow_state" jq -r '.final_head // .commit_head // empty') || return 1
+        if [[ -n "$expected_head" ]]; then
             sweep_receipt_require_clean "$rp" "$expected_head" || return 1
+        else
+            expected_head=$(run_with_input "$workflow_state" jq -er '.pre_hook_head // .binding.anchor') || return 1
+            if [[ "$(git -C "$rp" rev-parse --verify HEAD)" != "$expected_head" ]]; then
+                log_error "HEAD changed before the post-hook for $rn"
+                return 1
+            fi
         fi
         sweep_receipt_update '.phase="post_hook_applying"' || return 1
         if post_output=$(sweep_run_hook "$rp" "$AGENT_SWEEP_POST_HOOK" "$@" 2>&1); then

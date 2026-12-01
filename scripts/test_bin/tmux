@@ -193,7 +193,21 @@ EOF
         printf '%s\n' "$session" > "$state_file.stopped"
         ;;
     new-session)
-        exit 0
+        session=""
+        while [[ $# -gt 0 ]]; do
+            case "$1" in
+                -s) shift; session="${1:-}"; break ;;
+                -s?*) session="${1#-s}"; break ;;
+            esac
+            shift
+        done
+        [[ -n "$session" ]] || exit 2
+        identity=$(printf '%s' "$session" | cksum) || exit 1
+        identity="${identity%% *}"
+        mkdir -p "$state_file.sessions" || exit 1
+        printf '%s\n' "$session" > "$state_file"
+        printf '%s\n' "$session" > "$state_file.sessions/$identity"
+        printf 'active\n' > "$state_file.sessions/$identity.status"
         ;;
     *)
         echo "mock tmux: unhandled args: $*" >&2

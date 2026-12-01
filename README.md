@@ -2613,7 +2613,11 @@ existing session with the same name. Partial startup is cleaned up only when its
 returned pane proves which session was created, including during cancellation.
 
 Continuation requires the original checkout, branch, policy, and publication
-destination. Before resuming release work, ru checks that HEAD matches the
+destination. Fresh sweeps also recheck the original binding after release
+planning, before release publication, and before the post-hook. A changed
+receiver or policy leaves the confirmed commit available for recovery rather
+than authorizing the next phase with the new settings.
+Before resuming release work, ru checks that HEAD matches the
 recorded work or release commit and that the index, worktree, and submodules
 are clean. This includes nested submodules: inspection bypasses filesystem-monitor
 hints and refuses hidden index entries or unfinished Git operations, preserving

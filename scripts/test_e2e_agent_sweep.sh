@@ -514,6 +514,87 @@ test_agent_sweep_with_release_publishes_versioned_tag() {
     log_test_pass "$test_name"
 }
 
+test_agent_sweep_fresh_execution_retains_original_binding() {
+    local test_name="agent-sweep: fresh release and post-hook execution retain the original policy and receiver"
+    log_test_start "$test_name"
+
+    local change repo_dir remote_dir other_remote base committed receipt exit_code out
+    local -a args=()
+    for change in receiver policy post_hook; do
+        e2e_setup
+        e2e_create_mock_ntm ok_with_release
+        e2e_init_ru
+        mkdir -p "$XDG_CONFIG_HOME/ru/agent-sweep.d"
+        printf 'AGENT_SWEEP_RELEASE_STRATEGY=tag-only\n' > "$XDG_CONFIG_HOME/ru/agent-sweep.d/testrepo.conf"
+        repo_dir=$(create_dirty_repo testrepo)
+        remote_dir="$E2E_TEMP_DIR/remotes/testrepo.git"
+        other_remote="$E2E_TEMP_DIR/remotes/other.git"
+        printf '1.0.0\n' > "$repo_dir/VERSION"
+        printf '# Changelog\n\n## v1.0.0\n\n- First\n' > "$repo_dir/CHANGELOG.md"
+        printf 'test:\n\ttest "$$(cat VERSION)" = 1.1.0\n' > "$repo_dir/Makefile"
+        git -C "$repo_dir" add VERSION CHANGELOG.md Makefile
+        git -C "$repo_dir" commit --quiet -m 'Version 1.0.0'
+        git -C "$repo_dir" push --quiet origin HEAD 2>/dev/null
+        git clone --quiet --bare "$remote_dir" "$other_remote"
+        base=$(git -C "$repo_dir" rev-parse HEAD)
+        printf '.ru-agent.json\n' >> "$repo_dir/.git/info/exclude"
+        printf '%s\n' '{"agent_sweep":{"post_hook":"bash .git/post-hook.sh"}}' > "$repo_dir/.ru-agent.json"
+        printf 'printf "original\\n" > .git/post-hook-ran\n' > "$repo_dir/.git/post-hook.sh"
+        printf 'printf "changed\\n" > .git/post-hook-ran\n' > "$repo_dir/.git/changed-post-hook.sh"
+        cp "$repo_dir/.git/post-hook.sh" "$E2E_TEMP_DIR/original-post-hook.sh"
+        e2e_add_repo example/testrepo
+        args=()
+        export NTM_MOCK_REPO="$repo_dir"
+        if [[ "$change" == post_hook ]]; then
+            # A real Git hook changes the later post-hook after the work commit.
+            printf '#!/bin/sh\ncp .git/changed-post-hook.sh .git/post-hook.sh\n' > "$repo_dir/.git/hooks/post-commit"
+            chmod +x "$repo_dir/.git/hooks/post-commit"
+        else
+            args=(--with-release)
+            export NTM_MOCK_PHASE3_MUTATION="$change" NTM_MOCK_PHASE3_RECEIVER="$other_remote"
+        fi
+
+        exit_code=0
+        "$E2E_RU_SCRIPT" agent-sweep "${args[@]}" --json >"$E2E_TEMP_DIR/refused.json" 2>"$E2E_TEMP_DIR/refused.stderr" || exit_code=$?
+        assert_equals 1 "$exit_code" "$change cannot authorize the next fresh workflow phase"
+        committed=$(git -C "$repo_dir" rev-parse HEAD)
+        assert_equals "$base" "$(git -C "$repo_dir" rev-parse HEAD^)" "$change preserves exactly the confirmed work commit"
+        assert_equals dirty "$(git -C "$repo_dir" show HEAD:modified.txt)" "$change preserves the requested work"
+        receipt=$(find "$XDG_STATE_HOME/ru/agent-sweep/runs" -name workflow.json -type f)
+        assert_equals commit_done "$(jq -r .phase "$receipt")" "$change remains recoverable at the confirmed commit"
+        assert_equals "$base" "$(git -C "$remote_dir" rev-parse HEAD)" "$change leaves the original receiver unchanged"
+        assert_equals "$base" "$(git -C "$other_remote" rev-parse HEAD)" "$change leaves the alternate receiver unchanged"
+        assert_true "! git -C \"$repo_dir\" rev-parse --verify --quiet refs/tags/v1.1.0" "$change creates no release tag"
+        assert_equals 1.0.0 "$(cat "$repo_dir/VERSION")" "$change does not edit release files"
+        assert_equals "" "$(git -C "$repo_dir" status --porcelain)" "$change leaves the index and worktree clean"
+        assert_true "[[ ! -e \"$repo_dir/.git/post-hook-ran\" ]]" "$change does not run the changed post-hook"
+        if [[ "$change" != post_hook ]]; then
+            assert_equals "$change" "$(cat "$NTM_MOCK_STATE_FILE.phase3-mutation")" "$change happened during real phase-3 prompt delivery"
+        fi
+
+        cp "$E2E_TEMP_DIR/original-post-hook.sh" "$repo_dir/.git/post-hook.sh"
+        if [[ "$change" == receiver ]]; then
+            git -C "$repo_dir" config --unset remote.origin.pushurl
+        fi
+        unset NTM_MOCK_PHASE3_MUTATION NTM_MOCK_PHASE3_RECEIVER
+        exit_code=0
+        out=$("$E2E_RU_SCRIPT" agent-sweep --resume --json 2>"$E2E_TEMP_DIR/resumed.stderr") || exit_code=$?
+        assert_equals 0 "$exit_code" "$change resumes after restoring the original binding"
+        assert_equals 1 "$(printf '%s' "$out" | jq -r .data.summary.succeeded)" "$change reports the completed original workflow"
+        assert_equals original "$(cat "$repo_dir/.git/post-hook-ran")" "$change runs only the restored post-hook"
+        if [[ "$change" == post_hook ]]; then
+            assert_equals "$committed" "$(git -C "$repo_dir" rev-parse HEAD)" "post-hook recovery does not repeat a commit"
+        else
+            assert_equals "$committed" "$(git -C "$repo_dir" rev-parse 'v1.1.0^')" "$change releases exactly the confirmed work"
+            assert_equals "$(git -C "$repo_dir" rev-parse HEAD)" "$(git -C "$remote_dir" rev-parse HEAD)" "$change publishes to the restored original receiver"
+            assert_equals "$base" "$(git -C "$other_remote" rev-parse HEAD)" "$change never publishes to the alternate receiver"
+        fi
+        unset NTM_MOCK_REPO
+        e2e_cleanup
+    done
+    log_test_pass "$test_name"
+}
+
 # The README's documented agent-sweep flags, run through the full CLI. Globs
 # are passed as quoted arguments, never word-split by this shell.
 test_agent_sweep_repos_glob_selects_matching() {
@@ -1143,6 +1224,7 @@ run_test test_agent_sweep_single_repo_success
 run_test test_preflight_rebase_in_progress
 run_test test_agent_sweep_json_run_is_one_object
 run_test test_agent_sweep_with_release_publishes_versioned_tag
+run_test test_agent_sweep_fresh_execution_retains_original_binding
 run_test test_agent_sweep_repos_glob_selects_matching
 run_test test_agent_sweep_parallel_flags_reach_sweep
 run_test test_agent_sweep_show_denylist
