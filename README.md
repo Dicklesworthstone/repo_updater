@@ -1062,6 +1062,12 @@ When a timeout is detected, the conflict resolution output provides retry sugges
 
 ### Resuming Interrupted Syncs
 
+Sync refuses inherited Git routing overrides before changing repositories,
+configuration or saved progress. This includes `GIT_DIR`, `GIT_WORK_TREE`,
+`GIT_INDEX_FILE`, shared Git directories, object directories and namespaces.
+Run sync from a shell with those overrides unset so each configured checkout
+uses its own Git state. JSON refusals report `unsafe_git_environment` with exit 4.
+
 If a sync is interrupted (Ctrl+C, network failure, etc.), ru saves progress state and can resume where it left off:
 
 ```bash

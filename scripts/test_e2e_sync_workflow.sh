@@ -1368,6 +1368,75 @@ test_autostash_conflict_cannot_report_updated() {
     e2e_cleanup
 }
 
+test_sync_refuses_inherited_git_routing() {
+    local mode first twin expected state path code
+    local -a options=()
+    for mode in serial parallel adhoc resume; do
+        sync_test_setup
+        create_test_remote routing shared 1
+        configure_ru_repos 'routing/shared as first' 'routing/shared as second'
+        sync_test_finalize_mock
+        run_ru_sync --json
+        assert_equals 0 "$RU_EXIT_CODE" "$mode fixture clones the configured checkouts"
+        first="$RU_PROJECTS_DIR/first"
+        twin="$E2E_TEMP_DIR/unselected"
+        git clone -q "$first" "$twin"
+        git -C "$twin" remote set-url origin https://github.com/routing/shared
+        git -C "$twin" config "url.${REMOTE_REGISTRY[routing/shared]}.insteadOf" https://github.com/routing/shared
+
+        options=(-j1)
+        case "$mode" in
+            parallel) options=(-j2) ;;
+            adhoc) options=('routing/shared as first') ;;
+            resume)
+                printf 'unfinished local work\n' > "$first/unfinished"
+                run_ru_sync --json
+                assert_equals 2 "$RU_EXIT_CODE" "Dirty checkout produces a real pending sync"
+                state="$XDG_STATE_HOME/ru/sync_state.json"
+                assert_equals "$first" "$(jq -r '.pending | join(",")' "$state")" "The checkpoint records the unresolved checkout"
+                mv "$first/unfinished" "$E2E_TEMP_DIR/unfinished.saved"
+                options=(--resume)
+                ;;
+        esac
+        add_commit_to_remote routing/shared 'New upstream bytes'
+        expected=$(git -C "${REMOTE_REGISTRY[routing/shared]}" rev-parse HEAD)
+        for path in "$first" "$RU_PROJECTS_DIR/second" "$twin" "$XDG_CONFIG_HOME" "$XDG_STATE_HOME"; do
+            cp -a "$path" "$path.before"
+        done
+        GIT_DIR="$twin/.git" run_ru_sync "${options[@]}" --json
+        assert_equals 4 "$RU_EXIT_CODE" "$mode refuses Git metadata routed to an unselected checkout"
+        assert_equals 'sync:4:unsafe_git_environment' \
+            "$(jq -r '"\(.command):\(._meta.exit_code):\(.data.error.reason)"' <<< "$RU_STDOUT")" \
+            "$mode emits one typed JSON refusal"
+        assert_contains "$RU_STDERR" "Git routing" "$mode explains the conflicting environment"
+        for path in "$first" "$RU_PROJECTS_DIR/second" "$twin" "$XDG_CONFIG_HOME" "$XDG_STATE_HOME"; do
+            assert_true "diff -r '$path.before' '$path' >/dev/null" \
+                "$mode preserves ${path##*/} contents, including refs and index"
+        done
+
+        # Restore ordinary routing and run through the same CLI path. The
+        # previously pending checkout must still reach the real upstream tip.
+        run_ru_sync "${options[@]}" --json
+        assert_equals 0 "$RU_EXIT_CODE" "$mode continues when the routing override is absent"
+        assert_equals "$expected" "$(git -C "$first" rev-parse HEAD)" "$mode updates the selected checkout to the actual upstream"
+        assert_true "diff -r '$twin.before' '$twin' >/dev/null" "$mode ordinary sync leaves the unselected checkout intact"
+        e2e_preserve_on_failure
+        e2e_cleanup
+    done
+
+    # Even empty-but-set overrides must stop before first-run auto-init.
+    sync_test_setup
+    local new_config="$E2E_TEMP_DIR/new-config" new_projects="$E2E_TEMP_DIR/new-projects"
+    code=0
+    RU_CONFIG_DIR="$new_config" RU_PROJECTS_DIR="$new_projects" GIT_INDEX_FILE='' \
+        "$RU_SCRIPT" sync --json > "$E2E_TEMP_DIR/first-run.json" 2> "$E2E_TEMP_DIR/first-run.log" || code=$?
+    assert_equals 4 "$code" "An empty inherited index override cannot authorize first-run setup"
+    assert_true "[[ ! -e '$new_config' && ! -e '$new_projects' ]]" "Refused auto-init creates neither configuration nor projects"
+    assert_equals unsafe_git_environment "$(jq -r '.data.error.reason' "$E2E_TEMP_DIR/first-run.json")" "First-run refusal has the same typed reason"
+    e2e_preserve_on_failure
+    e2e_cleanup
+}
+
 test_serial_sync_requires_worker_receipts() {
     sync_test_setup
     configure_ru_repos receipt/a receipt/b
@@ -1518,6 +1587,7 @@ test_resume_rechecks_changed_pin_and_clone_mode() {
 
 log_suite_start "E2E Tests: Sync Workflow Scenarios (bd-h0m0)"
 
+run_test test_sync_refuses_inherited_git_routing
 run_test test_serial_sync_requires_worker_receipts
 run_test test_failed_sync_resumes_only_pending_repos
 run_test test_parallel_interruption_checkpoints_completed_work

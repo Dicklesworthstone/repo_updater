@@ -13493,6 +13493,14 @@ compute_exit_code() {
 #==============================================================================
 
 cmd_sync() {
+    # Git -C does not cancel inherited repository, index or object routing.
+    # Check before auto-init or checkpoint setup, including positional syncs.
+    if ! git_routing_environment_safe; then
+        log_error "Inherited Git routing overrides prevent sync from verifying the configured checkout"
+        [[ "$JSON_OUTPUT" != true ]] || emit_structured "$(build_json_envelope sync '{"error":{"reason":"unsafe_git_environment"}}' '{"exit_code":4}')"
+        return 4
+    fi
+
     # Check for required dependencies
     if ! command -v git &>/dev/null; then
         log_error "git is not installed"
