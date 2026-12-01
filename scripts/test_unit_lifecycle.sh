@@ -503,6 +503,143 @@ release_plan_json() {
         checks: $checks}'
 }
 
+# Stateful GitHub fixture for the asset endpoints. Uploaded content and
+# draft state live outside the checkout, as they would on a real receiver.
+release_asset_gh_mock() {
+    if [[ "$1" != api || "$4" == repos/owner/repo/git/ref/* ]]; then release_gh_mock "$@"; return; fi
+    local endpoint="" input="" method=GET arg name record draft=true
+    shift
+    while (($#)); do
+        arg="$1"
+        shift
+        case "$arg" in
+            --hostname|-H|-f|-F) shift ;;
+            -X) method="$1"; shift ;;
+            --input) input="$1"; shift ;;
+            --paginate) ;;
+            *) endpoint="$arg" ;;
+        esac
+    done
+    printf '%s %s\n' "$method" "$endpoint" >> "$RELEASE_GH_DIR/asset-calls"
+    local root=repos/owner/repo/releases base=https://uploads.github.com/repos/owner/repo/releases/42/assets
+    case "$method $endpoint" in
+        "GET $root/tags/v1.2.0")
+            [[ -e "$RELEASE_GH_DIR/public" ]] || { echo 'gh: Not Found (HTTP 404)' >&2; return 1; } ;;
+        "GET graphql")
+            if [[ -e "$RELEASE_GH_DIR/draft" ]]; then
+                printf '%s\n' '{"data":{"repository":{"release":{"isDraft":true}}}}'
+            else
+                printf '%s\n' '{"data":{"repository":{"release":null}}}'
+            fi
+            return 0 ;;
+        "POST $root") : > "$RELEASE_GH_DIR/draft" ;;
+        "PATCH $root/42") : > "$RELEASE_GH_DIR/public"; return 0 ;;
+        "GET $root/42") ;;
+        "GET $root/42/assets?per_page=100")
+            # Supply two pages. The first asset predates server-side digests.
+            for record in 'app.tgz:101' 'extra.zip:102'; do
+                name=${record%:*}
+                if [[ -f "$RELEASE_GH_DIR/assets/$name" ]]; then
+                    local digest=""
+                    [[ "$name" == app.tgz ]] || digest=$(release_asset_digest < "$RELEASE_GH_DIR/assets/$name") || return 1
+                    jq -cn --arg name "$name" --argjson id "${record#*:}" --arg digest "$digest" \
+                        '[{name:$name,id:$id,state:"uploaded",digest:$digest}]'
+                else printf '[]\n'; fi
+            done
+            return 0 ;;
+        "GET $root/assets/101") cat "$RELEASE_GH_DIR/assets/app.tgz"; return ;;
+        "POST $base?name="*)
+            name="${endpoint##*=}"
+            if [[ "$name" == extra.zip && -f "$RELEASE_GH_DIR/block-extra" ]]; then return 1; fi
+            [[ ! -e "$RELEASE_GH_DIR/assets/$name" ]] && cp "$input" "$RELEASE_GH_DIR/assets/$name" || return 1
+            return 0 ;;
+        *) return 98 ;;
+    esac
+    [[ ! -f "$RELEASE_GH_DIR/public" ]] || draft=false
+    jq -cn --argjson draft "$draft" --arg base "$base" '{id:42,tag_name:"v1.2.0",draft:$draft,
+        upload_url:($base+"{?name,label}"),html_url:"https://github.com/owner/repo/releases/tag/v1.2.0"}'
+}
+
+test_release_resumes_only_missing_verified_assets() {
+    log_test_start "partial GitHub asset publication verifies bytes and resumes its own draft"
+    setup_release_test gh-release
+    gh() { release_asset_gh_mock "$@"; }
+    local plan rc=0 state commit tag calls
+    mkdir -p "$RELEASE_REPO/build files"
+    printf '\0app\377\n' > "$RELEASE_REPO/build files/app.tgz"
+    plan=$(release_plan_json '[]' | jq -c '.files=["build files/app.tgz","build files/extra.zip"]')
+    execute_release_plan "$plan" "$RELEASE_REPO" || rc=$?
+    assert_equals 1 "$rc" "A missing requested artifact refuses the release"
+    assert_equals "$RELEASE_BASE" "$(git -C "$RELEASE_REPO" rev-parse HEAD)" "Missing assets prevent preparation and tagging"
+    printf '\0extra\n' > "$RELEASE_REPO/build files/extra.zip"
+    local bad bad_plan
+    for bad in '[".git/config"]' '["build files/app.tgz","./build files/app.tgz"]' \
+               '["build files/./app.tgz"]' '["build files/app.tgz\nwrong"]' '"build files/app.tgz"'; do
+        bad_plan=$(run_with_input "$plan" jq -c --argjson files "$bad" '.files=$files')
+        rc=0; execute_release_plan "$bad_plan" "$RELEASE_REPO" || rc=$?
+        assert_equals 1 "$rc" "Malformed or ambiguous asset list is refused: $bad"
+        assert_equals "$RELEASE_BASE" "$(git -C "$RELEASE_REPO" rev-parse HEAD)" "Invalid assets preserve the base commit"
+    done
+    : > "$RELEASE_GH_DIR/block-extra"
+    rc=0; execute_release_plan "$plan" "$RELEASE_REPO" || rc=$?
+    assert_equals 1 "$rc" "A partial upload is incomplete"
+    state=$(release_state_file "$RELEASE_REPO" v1.2.0)
+    assert_success "The exact draft ID and expected assets are durable" jq -e \
+        '.asset_release_id == 42 and .owns_asset_draft and .complete == false and (.asset_manifest | length == 2)' "$state"
+    assert_success "The first binary reached the draft intact" cmp "$RELEASE_REPO/build files/app.tgz" "$RELEASE_GH_DIR/assets/app.tgz"
+    assert_fails "Partial assets are not published" test -f "$RELEASE_GH_DIR/public"
+    commit=$(git -C "$RELEASE_REPO" rev-parse HEAD)
+    tag=$(git -C "$RELEASE_REMOTE" rev-parse refs/tags/v1.2.0)
+
+    printf 'rebuilt\n' > "$RELEASE_REPO/build files/extra.zip"
+    calls=$(wc -l < "$RELEASE_GH_DIR/asset-calls")
+    rc=0; execute_release_plan "$plan" "$RELEASE_REPO" || rc=$?
+    assert_equals 1 "$rc" "Different local bytes cannot enter a retry"
+    assert_equals "$calls" "$(wc -l < "$RELEASE_GH_DIR/asset-calls")" "Changed local artifacts make no release requests"
+    printf '\0extra\n' > "$RELEASE_REPO/build files/extra.zip"
+    printf 'conflicting server bytes\n' > "$RELEASE_GH_DIR/assets/app.tgz"
+    rc=0; execute_release_plan "$plan" "$RELEASE_REPO" || rc=$?
+    assert_equals 1 "$rc" "A conflicting uploaded asset refuses the retry"
+    assert_equals 'conflicting server bytes' "$(cat "$RELEASE_GH_DIR/assets/app.tgz")" "The conflicting asset remains untouched"
+    assert_fails "Conflicts stop the missing upload" test -f "$RELEASE_GH_DIR/assets/extra.zip"
+    cp "$RELEASE_REPO/build files/app.tgz" "$RELEASE_GH_DIR/assets/app.tgz"
+    mv "$RELEASE_GH_DIR/block-extra" "$RELEASE_GH_DIR/allowed-extra"
+    rc=0; execute_release_plan "$plan" "$RELEASE_REPO" || rc=$?
+    assert_equals 0 "$rc" "Retry completes when both expected artifacts are available"
+    assert_success "Both published binary payloads match" cmp "$RELEASE_REPO/build files/extra.zip" "$RELEASE_GH_DIR/assets/extra.zip"
+    assert_success "Complete means the assets were verified" jq -e '.complete and .steps.assets_verified' "$state"
+    assert_equals 1 "$(grep -c '^POST repos/owner/repo/releases$' "$RELEASE_GH_DIR/asset-calls")" "One draft was created"
+    assert_equals 1 "$(grep -c '^POST .*name=app.tgz$' "$RELEASE_GH_DIR/asset-calls")" "The confirmed asset was uploaded once"
+    assert_equals 1 "$(grep -c '^PATCH ' "$RELEASE_GH_DIR/asset-calls")" "One release was published"
+    assert_equals "$commit" "$(git -C "$RELEASE_REPO" rev-parse HEAD)" "Resuming never repeats a release commit"
+    assert_equals "$tag" "$(git -C "$RELEASE_REMOTE" rev-parse refs/tags/v1.2.0)" "Retries retain the exact published tag"
+    teardown_release_test
+    log_test_pass "partial GitHub asset publication verifies bytes and resumes its own draft"
+}
+
+test_release_preserves_unowned_draft_and_adopts_a_published_release() {
+    log_test_start "release assets preserve an unrelated draft and repair a published release"
+    setup_release_test gh-release
+    gh() { release_asset_gh_mock "$@"; }
+    local rc=0 plan
+    printf 'ready\n' > "$RELEASE_REPO/extra.zip"
+    plan=$(release_plan_json '[]' | jq -c '.files=["extra.zip"]')
+    : > "$RELEASE_GH_DIR/draft"
+    execute_release_plan "$plan" "$RELEASE_REPO" || rc=$?
+    assert_equals 1 "$rc" "An existing unrelated draft cannot be adopted"
+    assert_fails "No draft has been published or updated" grep -E '^(POST|PATCH) ' "$RELEASE_GH_DIR/asset-calls"
+    : > "$RELEASE_GH_DIR/public"
+    rc=0; execute_release_plan "$plan" "$RELEASE_REPO" || rc=$?
+    assert_equals 0 "$rc" "An existing published release accepts its requested missing asset"
+    assert_success "Published asset bytes match the plan" cmp "$RELEASE_REPO/extra.zip" "$RELEASE_GH_DIR/assets/extra.zip"
+    assert_fails "The existing release is never redeclared or republished" grep -E '^PATCH |^POST repos/owner/repo/releases$' "$RELEASE_GH_DIR/asset-calls"
+    assert_success "Completion records a verified, previously published release" jq -e \
+        '.complete and .steps.assets_verified and .asset_release_id == 42 and .owns_asset_draft == false' \
+        "$(release_state_file "$RELEASE_REPO" v1.2.0)"
+    teardown_release_test
+    log_test_pass "release assets preserve an unrelated draft and repair a published release"
+}
+
 test_release_applies_version_files_changelog_and_publishes() {
     log_test_start "execute_release_plan: tags a commit holding the version files and changelog, then publishes it"
     setup_release_test auto
@@ -675,7 +812,7 @@ test_release_requires_exact_github_tag_and_repository() {
     state=$(release_state_file "$RELEASE_REPO" v1.2.0)
     assert_success "The intended repository and incomplete outcome are durable" jq -e \
         '.github_repository == "github.com/owner/repo" and .complete == false' "$state"
-    assert_failure "No release was created against the foreign tag" grep -q '^release create' "$RELEASE_GH_DIR/calls"
+    assert_fails "No release was created against the foreign tag" grep -q '^release create' "$RELEASE_GH_DIR/calls"
 
     printf '%s\n' "$object" > "$RELEASE_GH_DIR/tag-object"
     calls=$(wc -l < "$RELEASE_GH_DIR/calls")
@@ -752,7 +889,7 @@ test_sweep_release_rejects_hook_changes_to_prepared_content() {
         assert_equals "$RELEASE_BASE" "$(git -C "$RELEASE_REPO" rev-parse HEAD^)" "The unexpected commit remains available for inspection"
         assert_equals 9.9.9 "$(git -C "$RELEASE_REPO" show HEAD:VERSION)" "The hook's version is preserved rather than silently rewritten"
         assert_equals 'unrelated peer staging' "$(git -C "$RELEASE_REPO" show :peer.txt)" "Unrelated peer staging is preserved"
-        assert_failure "Peer staging never enters the release commit" git -C "$RELEASE_REPO" cat-file -e HEAD:peer.txt
+        assert_fails "Peer staging never enters the release commit" git -C "$RELEASE_REPO" cat-file -e HEAD:peer.txt
         assert_equals "" "$(git -C "$RELEASE_REPO" tag -l)" "No local release tag names the changed candidate"
         assert_equals "$RELEASE_BASE" "$(git -C "$RELEASE_REMOTE" rev-parse refs/heads/main)" "The changed candidate never reaches the receiver"
         assert_equals "" "$(git -C "$RELEASE_REMOTE" tag -l)" "No release tag is published"
@@ -1930,6 +2067,8 @@ run_test test_release_plan_tag_only_strategy
 run_test test_release_applies_version_files_changelog_and_publishes
 run_test test_release_failed_check_publishes_nothing_and_retry_continues
 run_test test_release_resumes_after_github_release_failure
+run_test test_release_resumes_only_missing_verified_assets
+run_test test_release_preserves_unowned_draft_and_adopts_a_published_release
 run_test test_release_requires_exact_github_tag_and_repository
 run_test test_sweep_release_continues_only_its_exact_plan_and_receivers
 run_test test_sweep_release_preserves_ambiguous_commit_when_receipt_write_fails

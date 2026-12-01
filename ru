@@ -5819,6 +5819,15 @@ validate_release_plan() {
     title=$(json_get_field "$plan_json" "title" || echo "")
     body=$(json_get_field "$plan_json" "body" || echo "")
     files_json=$(json_get_field "$plan_json" "files" || echo "")
+    if command -v jq >/dev/null 2>&1; then
+        if ! files_json=$(run_with_input "$plan_json" jq -ce '
+            if .files == null then [] else .files end |
+            select(type == "array" and all(.[]; type == "string" and length > 0 and
+                (explode | all(.[]; . >= 32 and . != 127))))'); then
+            VALIDATION_ERROR="Release files must be an array of nonempty paths without control characters"
+            return 1
+        fi
+    fi
     [[ "$tag_name" != null ]] || tag_name=""
     [[ "$tag_field" != null ]] || tag_field=""
 
@@ -5828,7 +5837,7 @@ validate_release_plan() {
         local declined_files declined_entry
         declined_files=$(json_get_field "$plan_json" "version_files" || echo "")
         declined_entry=$(json_get_field "$plan_json" "changelog_entry" || echo "")
-        if [[ -n "$tag_name" || -n "$tag_field" ]] ||
+        if [[ -n "$tag_name" || -n "$tag_field" || ( -n "$files_json" && "$files_json" != "null" && "$files_json" != "[]" ) ]] ||
            [[ -n "$declined_files" && "$declined_files" != null && "$declined_files" != "[]" ]] ||
            [[ -n "$declined_entry" && "$declined_entry" != null ]]; then
             VALIDATION_ERROR="Missing version in release plan"
@@ -5921,7 +5930,8 @@ validate_release_plan() {
     # 5. Validate files array (release assets)
     if [[ -n "$files_json" && "$files_json" != "null" && "$files_json" != "[]" ]]; then
         if ! command -v jq &>/dev/null; then
-            VALIDATION_WARNINGS+=("jq not available, skipping release files validation")
+            VALIDATION_ERROR="jq is required to validate release assets"
+            return 1
         else
             if ! echo "$files_json" | jq -e 'type == "array"' >/dev/null 2>&1; then
                 VALIDATION_ERROR="Release files must be an array"
@@ -5929,9 +5939,10 @@ validate_release_plan() {
             fi
 
             local -a files=()
-            mapfile -t files < <(echo "$files_json" | jq -r '.[]' 2>/dev/null)
+            mapfile -t files < <(run_with_input "$files_json" jq -r '.[]')
 
-            local file
+            local file name
+            local -A asset_names=()
             for file in "${files[@]}"; do
                 [[ -z "$file" ]] && continue
 
@@ -5953,6 +5964,11 @@ validate_release_plan() {
                 esac
 
                 # Check against denylist
+                case "/${normalized,,}/" in
+                    */.git/*|*/./*|*//*)
+                        VALIDATION_ERROR="Release asset must name a repository file by its canonical relative path: $normalized"
+                        return 1 ;;
+                esac
                 if is_file_denied "$normalized"; then
                     VALIDATION_ERROR="Denied file in release assets: $normalized"
                     return 1
@@ -5966,8 +5982,15 @@ validate_release_plan() {
 
                 # Verify file exists
                 if [[ ! -f "$repo_path/$normalized" ]]; then
-                    VALIDATION_WARNINGS+=("Release asset not found: $normalized")
+                    VALIDATION_ERROR="Release asset not found: $normalized"
+                    return 1
                 fi
+                name=${normalized##*/}
+                if [[ -n "${asset_names[$name]:-}" ]]; then
+                    VALIDATION_ERROR="Release assets have duplicate filenames: $name"
+                    return 1
+                fi
+                asset_names[$name]=1
             done
         fi
     fi
@@ -6227,6 +6250,12 @@ sweep_release_progress() {
         fi
         if run_with_input "$state" jq -e '.complete' >/dev/null; then
             [[ -n "$tag_object" ]] && run_with_input "$state" jq -e '.steps.publish == "done"' >/dev/null || return 1
+            if run_with_input "$plan_json" jq -e '(.files // []) | length > 0' >/dev/null; then
+                run_with_input "$state" jq -e '.steps.assets_verified == true and .asset_release_id > 0 and
+                    (.asset_manifest | type == "object" and length > 0)' >/dev/null || {
+                    log_error "Completed release $tag lacks verification for its requested assets"; return 1
+                }
+            fi
             progress=complete
         fi
     elif [[ -n "$actual_tag" ]]; then
@@ -6670,12 +6699,149 @@ release_publish() {
     log_info "Published $tag and its branch to ${#destinations[@]} receiver(s)"
 }
 
+# Read stdin so the checksum output never includes a path to parse.
+release_asset_digest() {
+    local result
+    if command -v sha256sum >/dev/null; then result=$(sha256sum) || return 1
+    else result=$(shasum -a 256) || return 1; fi
+    result="${result%% *}"
+    [[ "$result" =~ ^[a-f0-9]{64}$ ]] || return 1
+    printf 'sha256:%s\n' "$result"
+}
+
+release_asset_manifest() {
+    local repo_path="$1" files="$2" file digest
+    run_with_input "$files" jq -r '.[]' | while IFS= read -r file; do
+        file="${file#./}"
+        release_path_has_no_symlink "$repo_path" "$file" && [[ -f "$repo_path/$file" ]] || exit 1
+        digest=$(release_asset_digest < "$repo_path/$file") || exit 1
+        jq -cn --arg name "${file##*/}" --arg path "$file" --arg digest "$digest" \
+            '{key:$name,value:{path:$path,digest:$digest}}' || exit 1
+    done | jq -cs 'from_entries'
+}
+
+# Print only missing names. Inspect all conflicts before any upload. Older
+# GHES versions may omit digest; stream the bytes of that exact asset ID.
+release_missing_assets() {
+    local host="$1" endpoint="$2" id="$3" manifest="$4" inventory matches name digest actual asset_id
+    inventory=$(gh api --hostname "$host" --paginate "$endpoint/releases/$id/assets?per_page=100" |
+        jq -ces 'select(length > 0 and all(.[]; type == "array")) | add') || return 1
+    while IFS= read -r name; do
+        matches=$(run_with_input "$inventory" jq -c --arg name "$name" '[.[] | select(.name == $name)]') || return 1
+        if [[ "$matches" == "[]" ]]; then printf '%s\n' "$name"; continue; fi
+        if ! asset_id=$(run_with_input "$matches" jq -er 'select(length == 1) | .[0] |
+            select(.state == "uploaded") | .id | tostring | select(test("^[1-9][0-9]*$"))'); then
+            log_error "Cannot verify existing release asset $name"; return 1
+        fi
+        digest=$(run_with_input "$manifest" jq -er --arg name "$name" '.[$name].digest') || return 1
+        actual=$(run_with_input "$matches" jq -r '.[0].digest // empty') || return 1
+        if [[ -z "$actual" ]]; then
+            actual=$(gh api --hostname "$host" -H 'Accept: application/octet-stream' \
+                "$endpoint/releases/assets/$asset_id" | release_asset_digest) || return 1
+        fi
+        if [[ "$actual" != "$digest" ]]; then
+            log_error "Existing release asset $name differs from the recorded bytes"; return 1
+        fi
+    done < <(run_with_input "$manifest" jq -r 'keys[]')
+}
+
+# Create an asset-bearing release as a draft. Pin its numeric ID before
+# uploads. Existing published releases may acquire missing assets. Only a
+# draft ru created for this release may be published.
+release_publish_assets() (
+    local repo_path="$1" tag="$2" title="$3" body="$4" manifest="$5" state_file="$6"
+    local identity="$7" head="$8" repo="$9" object="${10}"
+    local host="${repo%%/*}" endpoint="repos/${repo#*/}" id release owned=false name draft upload missing path digest tmp encoded
+    local -a notes=(-f "body=$body")
+    [[ -n "$body" ]] || notes=(-F generate_release_notes=true)
+    release_verify_github_tag "$repo" "$tag" "$object" || return 1
+    id=$(jq -r '.asset_release_id // empty' "$state_file") || return 1
+    if [[ -n "$id" ]]; then
+        [[ "$id" =~ ^[1-9][0-9]*$ ]] || return 1
+        release=$(gh api --hostname "$host" "$endpoint/releases/$id") || return 1
+        owned=$(jq -r '.owns_asset_draft // false' "$state_file") || return 1
+    else
+        if jq -e '.asset_draft_creating' "$state_file" >/dev/null; then
+            log_error "Draft creation was interrupted before its identity was recorded; inspect release $tag"
+            return 1
+        fi
+        if release=$(gh api --hostname "$host" "$endpoint/releases/tags/$tag" 2>&1); then
+            run_with_input "$release" jq -e '.draft == false' >/dev/null || {
+                log_error "Refusing to modify an existing draft for $tag"; return 1
+            }
+        elif [[ "$release" == *"gh: Not Found (HTTP 404)"* ]]; then
+            # GitHub's REST lookup by tag omits drafts. GraphQL can resolve a
+            # draft by its pending tag, so rule one out before creating our own.
+            local slug="${repo#*/}" lookup
+            lookup=$(gh api --hostname "$host" graphql -f owner="${slug%/*}" -f name="${slug##*/}" -f tag="$tag" \
+                -f 'query=query($owner:String!,$name:String!,$tag:String!){repository(owner:$owner,name:$name){release(tagName:$tag){isDraft}}}') || return 1
+            run_with_input "$lookup" jq -e '(.errors == null) and (.data.repository |
+                type == "object" and has("release") and .release == null)' >/dev/null || {
+                log_error "Cannot confirm that $tag is available for a new draft"; return 1
+            }
+            release_check_sweep_checkout "$repo_path" "$head" "$identity" || return 1
+            release_state_set "$state_file" '.asset_draft_creating = true' || return 1
+            release=$(gh api --hostname "$host" -X POST "$endpoint/releases" -f "tag_name=$tag" \
+                -f "name=$title" -F draft=true "${notes[@]}") || return 1
+            owned=true
+            run_with_input "$release" jq -e '.draft == true' >/dev/null || return 1
+        else
+            log_error "Cannot inspect the GitHub release for $tag: $release"; return 1
+        fi
+        id=$(run_with_input "$release" jq -er --arg tag "$tag" 'select(.tag_name == $tag) |
+            .id | tostring | select(test("^[1-9][0-9]*$"))') || return 1
+        release_state_set "$state_file" 'del(.asset_draft_creating) | .asset_release_id = $id | .owns_asset_draft = $owned' \
+            --argjson id "$id" --argjson owned "$owned" || return 1
+    fi
+    draft=$(run_with_input "$release" jq -er --argjson id "$id" --arg tag "$tag" \
+        'select(.id == $id and .tag_name == $tag and (.draft | type == "boolean")) | .draft | tostring') || return 1
+    [[ "$draft" == false || "$owned" == true ]] || { log_error "The recorded release is now an unrelated draft"; return 1; }
+    upload=$(run_with_input "$release" jq -er '.upload_url | split("{")[0]') || return 1
+    case "$upload" in
+        "https://uploads.$host/"*|"https://$host/"*|"https://api.$host/"*) ;;
+        *) log_error "Unexpected release upload host"; return 1 ;;
+    esac
+    [[ "$upload" == */"$endpoint/releases/$id/assets" ]] || { log_error "Unexpected release upload destination"; return 1; }
+    missing=$(release_missing_assets "$host" "$endpoint" "$id" "$manifest") || return 1
+    if [[ -n "$missing" ]]; then
+        tmp=$(mktemp_dir) || return 1
+        trap 'rm -rf -- "${tmp:?}"' EXIT
+        while IFS= read -r name; do
+            path=$(run_with_input "$manifest" jq -er --arg k "$name" '.[$k].path') || return 1
+            digest=$(run_with_input "$manifest" jq -er --arg k "$name" '.[$k].digest') || return 1
+            if ! release_path_has_no_symlink "$repo_path" "$path" || [[ ! -f "$repo_path/$path" ]] ||
+               ! cp -- "$repo_path/$path" "$tmp/asset" || [[ "$(release_asset_digest < "$tmp/asset")" != "$digest" ]]; then
+                log_error "Release asset $name changed after it was recorded"; return 1
+            fi
+            release_check_sweep_checkout "$repo_path" "$head" "$identity" &&
+                release_verify_github_tag "$repo" "$tag" "$object" || return 1
+            encoded=$(jq -rn --arg name "$name" '$name | @uri') || return 1
+            gh api --hostname "$host" -X POST -H 'Content-Type: application/octet-stream' \
+                "$upload?name=$encoded" --input "$tmp/asset" >/dev/null || return 1
+        done < <(printf '%s\n' "$missing")
+        missing=$(release_missing_assets "$host" "$endpoint" "$id" "$manifest") || return 1
+        [[ -z "$missing" ]] || { log_error "GitHub has not confirmed all requested assets"; return 1; }
+    fi
+    release_verify_github_tag "$repo" "$tag" "$object" || return 1
+    if [[ "$draft" == true ]]; then
+        release_check_sweep_checkout "$repo_path" "$head" "$identity" || return 1
+        gh api --hostname "$host" -X PATCH "$endpoint/releases/$id" -F draft=false >/dev/null || return 1
+    fi
+    gh api --hostname "$host" "$endpoint/releases/$id" | jq -er --arg tag "$tag" --argjson id "$id" \
+        'select(.id == $id and .draft == false and .tag_name == $tag) | .html_url | select(type == "string" and length > 0)'
+)
+
 # Create the GitHub release for a published tag, or find the one an earlier
 # run created, and confirm GitHub reports it for exactly this tag. Prints the
 # release URL.
 release_publish_github() {
-    local repo_path="$1" tag="$2" title="$3" body="$4" plan_json="$5" view output file
+    local repo_path="$1" tag="$2" title="$3" body="$4" manifest="$5" view output
     local sweep_identity="${6:-}" expected_head="${7:-}" github_repo="$8" tag_object="$9"
+    if [[ "$manifest" != '{}' ]]; then
+        release_publish_assets "$repo_path" "$tag" "$title" "$body" "$manifest" "${10}" \
+            "$sweep_identity" "$expected_head" "$github_repo" "$tag_object"
+        return
+    fi
     local -a gh_args=(release create "$tag" --verify-tag --repo "$github_repo" --title "$title")
     release_verify_github_tag "$github_repo" "$tag" "$tag_object" || return 1
     if view=$(cd "$repo_path" && gh release view "$tag" --repo "$github_repo" --json tagName,url 2>/dev/null) &&
@@ -6687,14 +6853,6 @@ release_publish_github() {
         else
             gh_args+=(--generate-notes)
         fi
-        while IFS= read -r file; do
-            [[ -n "$file" ]] || continue
-            if [[ -f "$repo_path/${file#./}" ]]; then
-                gh_args+=("$repo_path/${file#./}")
-            else
-                log_warn "Release asset not found, skipping: $file"
-            fi
-        done < <(run_with_input "$plan_json" jq -r '(.files // [])[]')
         release_check_sweep_checkout "$repo_path" "$expected_head" "$sweep_identity" || return 1
         if ! output=$(cd "$repo_path" && gh "${gh_args[@]}" 2>&1); then
             log_error "Failed to create GitHub release: $output"
@@ -6896,7 +7054,8 @@ execute_release_plan() {
         log_warn "$warning"
     done
 
-    local version tag_name title body entry checks_json plain_version
+    local version tag_name title body entry checks_json plain_version files manifest='{}'
+    files=$(run_with_input "$plan_json" jq -c '.files // []') || return 1
     version=$(run_with_input "$plan_json" jq -r '.version // empty') || return 1
     tag_name=$(run_with_input "$plan_json" jq -r '.tag // .tag_name // empty') || return 1
     title=$(run_with_input "$plan_json" jq -r '.title // empty') || return 1
@@ -6908,6 +7067,10 @@ execute_release_plan() {
     [[ "$version" == v* && "$tag_name" != v* ]] && tag_name="v$tag_name"
     [[ -n "$title" ]] || title="Release $tag_name"
     if [[ "$strategy" == tag-only ]]; then
+        if [[ "$files" != "[]" ]]; then
+            log_error "Release assets need a GitHub release; tag-only cannot upload files"
+            return 1
+        fi
         log_info "Release strategy is 'tag-only', will create tag but no GitHub release"
     fi
 
@@ -6917,7 +7080,7 @@ execute_release_plan() {
         return 1
     fi
     if ! command -v gh &>/dev/null; then
-        if [[ "$strategy" == gh-release ]] ||
+        if [[ "$strategy" == gh-release || "$files" != "[]" ]] ||
            run_with_input "$checks_json" jq -e 'any(.[]; . == "ci" or . == "checksums")' >/dev/null; then
             log_error "gh is required for this release (strategy $strategy, checks $checks_json) but is not installed"
             return 1
@@ -6994,6 +7157,19 @@ execute_release_plan() {
         release_state_set "$state_file" '.steps.checks = {commit: $commit, result: "passed"}' --arg commit "$commit" || return 1
     fi
 
+    # A version file or changelog can itself be an asset. Freeze its released
+    # bytes after preparation and checks, before tagging or publishing.
+    if [[ "$files" != "[]" ]]; then
+        manifest=$(release_asset_manifest "$repo_path" "$files") || return 1
+    fi
+    if jq -e 'has("asset_manifest")' "$state_file" >/dev/null; then
+        jq -e --argjson expected "$manifest" '.asset_manifest == $expected' "$state_file" >/dev/null || {
+            log_error "Release asset names, paths or bytes differ from the recorded manifest"; return 1
+        }
+    elif [[ "$files" != "[]" ]]; then
+        release_state_set "$state_file" '.asset_manifest = $assets' --argjson assets "$manifest" || return 1
+    fi
+
     if [[ -z "$tag_object" ]]; then
         release_check_sweep_checkout "$repo_path" "$commit" "$sweep_identity" || return 1
         log_info "Creating tag: $tag_name"
@@ -7031,11 +7207,12 @@ execute_release_plan() {
                 return 1
             fi
             release_state_set "$state_file" '.github_repository = $repo' --arg repo "$github_repo" || return 1
-            if ! release_url=$(release_publish_github "$repo_path" "$tag_name" "$title" "$body" "$plan_json" "$sweep_identity" "$commit" "$github_repo" "$tag_object"); then
+            if ! release_url=$(release_publish_github "$repo_path" "$tag_name" "$title" "$body" "$manifest" "$sweep_identity" "$commit" "$github_repo" "$tag_object" "$state_file"); then
                 release_state_set "$state_file" '.steps.github_release = "failed"' || true
                 return 1
             fi
-            release_state_set "$state_file" '.steps.github_release = $url' --arg url "$release_url" || return 1
+            release_state_set "$state_file" '.steps.github_release = $url |
+                if .asset_manifest != null then .steps.assets_verified = true else . end' --arg url "$release_url" || return 1
             log_info "Release created: ${release_url:-$tag_name}"
         fi
     fi

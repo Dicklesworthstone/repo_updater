@@ -2337,6 +2337,7 @@ Each repository goes through a structured three-phase workflow that separates pl
 - Requested checks (`tests`, `lint`, `secrets`) run on a clean checkout of that commit; `secrets` scans every file in it, and a failure publishes nothing
 - The branch and an annotated tag are pushed to the receivers commit plans use, and each receiver is re-read afterwards
 - `auto` and `gh-release` then create the GitHub release with `--verify-tag`; `ci` waits for the commit's Actions runs (failing at once when the commit has no workflows) and `checksums` downloads the assets and checks each against its SHA-256 file (signature files such as `.minisig` are exempt)
+- A release plan can name local build artifacts in `files`. Each path must exist and have a distinct filename. Before publishing the tag, ru records their SHA-256 digests. New GitHub releases with assets stay in draft until every requested file is verified. On retry, ru checks the recorded release ID and uploads only missing assets. A changed local artifact, a conflicting remote file, or an unrelated draft stops the retry for inspection.
 - Progress is recorded in `.git/ru-release/<tag>.json`, so rerunning a failed release continues it without a second commit, tag or release
 - Respects per-repo release strategy configuration (`never`, `auto`, `tag-only`, `gh-release`)
 
