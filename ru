@@ -17260,7 +17260,8 @@ detect_session_state_raw() {
 
     # Interactive NTM agents stay at a prompt after the last turn. Their
     # terminal log may even belong to a previous attempt in this worktree.
-    if [[ "${LOADED_DRIVER:-}" == ntm && -n "${ORCH_NTM_ATTEMPTS[$session_id]:-}" ]]; then
+    if [[ "${LOADED_DRIVER:-}" == ntm ]] && declare -p ORCH_NTM_ATTEMPTS >/dev/null 2>&1 &&
+       [[ -n "${ORCH_NTM_ATTEMPTS[$session_id]:-}" ]]; then
         local observation state pane plan
         observation=$(driver_get_session_state "$session_id") || { echo thinking; return; }
         state=$(run_with_input "$observation" jq -r '.state // "unknown"')
@@ -17570,7 +17571,7 @@ handle_session_complete() {
     # Freeze a live interactive result before validating the artifact. Keep
     # the repository pending if the driver cannot confirm shutdown.
     local ntm_attempt=""
-    if [[ "${LOADED_DRIVER:-}" == ntm ]]; then
+    if [[ "${LOADED_DRIVER:-}" == ntm ]] && declare -p ORCH_NTM_ATTEMPTS >/dev/null 2>&1; then
         ntm_attempt="${ORCH_NTM_ATTEMPTS[$session_id]:-}"
     fi
     if [[ -n "$ntm_attempt" ]]; then
@@ -19379,6 +19380,7 @@ ntm_driver_start_session() {
         return 1
     fi
 
+    declare -gA ORCH_NTM_PANES ORCH_NTM_SESSION_IDS
     ORCH_NTM_PANES["$session_name"]="$pane_id"
     ORCH_NTM_SESSION_IDS["$session_name"]="$tmux_id"
     cat "$state_file"
@@ -19420,7 +19422,10 @@ ntm_driver_get_session_state() {
             '{session_id:$session,state:$state,driver:"ntm",reason:$reason}'
         return 0
     fi
-    local owned_id="${ORCH_NTM_SESSION_IDS[$session_id]:-}" observed_id
+    local owned_id="" observed_id
+    if declare -p ORCH_NTM_SESSION_IDS >/dev/null 2>&1; then
+        owned_id="${ORCH_NTM_SESSION_IDS[$session_id]:-}"
+    fi
     if [[ -n "$owned_id" ]]; then
         if ! observed_id=$(tmux display-message -p -t "=$session_id:" '#{session_id}' 2>/dev/null) ||
            [[ ! "$observed_id" =~ ^\$[0-9]+$ ]]; then
@@ -19458,8 +19463,12 @@ ntm_driver_get_session_state() {
 
 # ntm driver: Stop a session
 ntm_driver_stop_session() {
-    # ntm review sessions are owned by the same tmux server as local reviews.
-    local_driver_stop_session "$1" "${ORCH_NTM_SESSION_IDS[$1]:-}"
+    local session_id="${1:-}" owned_id=""
+    [[ -n "$session_id" ]] || return 1
+    if declare -p ORCH_NTM_SESSION_IDS >/dev/null 2>&1; then
+        owned_id="${ORCH_NTM_SESSION_IDS[$session_id]:-}"
+    fi
+    local_driver_stop_session "$session_id" "$owned_id"
 }
 
 # ntm driver: Interrupt/pause a session
