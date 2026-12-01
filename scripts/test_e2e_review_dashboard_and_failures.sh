@@ -167,6 +167,103 @@ wait_pid() {
 #------------------------------------------------------------------------------
 # Test 1: Session error preserves non-zero exit, checkpoint, and digest isolation
 #------------------------------------------------------------------------------
+test_ntm_review_final_plan_handoff() {
+    require_review_tools || return 0
+    local scenario
+    for scenario in complete partial replaced renamed stop-failed; do
+        setup_review_env 1
+        local NTM_BASE_MOCK="$E2E_PROJECT_DIR/scripts/test_bin/ntm" NTM_HANDOFF_SCENARIO="$scenario"
+        export NTM_BASE_MOCK NTM_HANDOFF_SCENARIO
+        cat > "$E2E_MOCK_BIN/ntm" <<'NTM'
+#!/usr/bin/env bash
+case "$1" in
+    --robot-activity=*)
+        # Return a live, idle Claude pane on every poll. No stream result is
+        # emitted by this interactive driver.
+        pane=0.1
+        if [[ -f "$NTM_MOCK_STATE_FILE.final" && "$NTM_HANDOFF_SCENARIO" == replaced ]]; then pane=0.2; fi
+        if [[ -f "$NTM_MOCK_STATE_FILE.stale" ]]; then
+            if [[ -f "$NTM_MOCK_STATE_FILE.first-stale" ]]; then touch "$NTM_MOCK_STATE_FILE.observed-stale"; fi
+            touch "$NTM_MOCK_STATE_FILE.first-stale"
+        fi
+        if [[ -f "$NTM_MOCK_STATE_FILE.question" ]]; then
+            if [[ -f "$NTM_MOCK_STATE_FILE.first-question" ]]; then touch "$NTM_MOCK_STATE_FILE.observed-question"; fi
+            touch "$NTM_MOCK_STATE_FILE.first-question"
+        fi
+        jq -cn --arg sid "${1#*=}" --arg pane "$pane" \
+            '{success:true,session:$sid,agents:[{pane:$pane,agent_type:"claude",state:"WAITING",velocity:0,confidence:1}]}'
+        ;;
+    *) exec "$NTM_BASE_MOCK" "$@" ;;
+esac
+NTM
+        cat > "$E2E_MOCK_BIN/tmux" <<'TMUX'
+#!/usr/bin/env bash
+case "$1" in
+    has-session) [[ -f "$NTM_MOCK_STATE_FILE" && ! -f "$NTM_MOCK_STATE_FILE.stopped" && "${3#=}" == "$(cat "$NTM_MOCK_STATE_FILE")" ]] ;;
+    display-message)
+        if [[ "$NTM_HANDOFF_SCENARIO" == renamed && -f "$NTM_MOCK_STATE_FILE.final" ]]; then echo '$43'; else echo '$42'; fi ;;
+    kill-session)
+        [[ "$3" == '$42' ]] || exit 2
+        [[ "$NTM_HANDOFF_SCENARIO" != stop-failed ]] || exit 2
+        printf '%s\n' "${3#=}" > "$NTM_MOCK_STATE_FILE.stopped" ;;
+    list-sessions) echo '$42' ;;
+    *) exit 2 ;;
+esac
+TMUX
+        local output="$E2E_LOG_DIR/result" err="$E2E_LOG_DIR/err"
+        "$E2E_RU_SCRIPT" review --mode=ntm --parallel=1 --plan --json --non-interactive > "$output" 2> "$err" &
+        local pid=$! rc=0
+        if ! wait_for_path "$NTM_MOCK_LAST_PROMPT" 25; then
+            cat "$err" >&2
+            assert_equals delivered missing "NTM received the review instructions"
+            wait_pid "$pid" 1 || true
+            e2e_cleanup
+            return 1
+        fi
+        local run_id attempt mapping wt plan
+        run_id=$(jq -r .run_id "$RU_STATE_DIR/review.lock.info")
+        mapping="$RU_STATE_DIR/worktrees/$run_id/mapping.json"
+        wt=$(jq -r '.["owner/repo0"].worktree_path' "$mapping")
+        plan="$wt/.ru/review-plan.json"
+        attempt=$(sed -n 's/.*metadata.review_attempt set to "\([^"]*\)".*/\1/p' "$NTM_MOCK_LAST_PROMPT")
+        assert_not_empty "$attempt" "The delivered prompt identifies this attempt"
+        write_valid_plan_for_repo "$run_id" owner/repo0
+        jq '.metadata += {driver:"ntm",review_attempt:"previous"}' "$plan" > "$plan.next" && mv "$plan.next" "$plan"
+        printf '%s\n' '{"type":"result","status":"success"}' > "$wt/.ru/session.log"
+        touch "$NTM_MOCK_STATE_FILE.stale"
+        assert_success "An idle agent is polled with a stale plan present" wait_for_path "$NTM_MOCK_STATE_FILE.observed-stale" 45
+        if [[ "$scenario" == complete ]]; then
+            jq --arg attempt "$attempt" '.metadata.review_attempt=$attempt |
+                .questions=[{id:"handoff",prompt:"Continue?",answered:false}]' "$plan" > "$plan.next" && mv "$plan.next" "$plan"
+            touch "$NTM_MOCK_STATE_FILE.question"
+            assert_success "An outstanding question keeps the current review live" wait_for_path "$NTM_MOCK_STATE_FILE.observed-question" 45
+            assert_file_not_exists "$NTM_MOCK_STATE_FILE.stopped" "The agent can receive the maintainer answer"
+        fi
+        touch "$NTM_MOCK_STATE_FILE.final"
+        if [[ "$scenario" != replaced && "$scenario" != renamed ]]; then
+            jq --arg attempt "$attempt" --arg mode "$scenario" \
+                '.metadata.review_attempt=$attempt | .items[0].number=42 |
+                 if has("questions") then .questions[0] += {answered:true,answer:"yes",answered_at:"2026-10-13T10:01:00Z"} else . end |
+                 if $mode == "partial" then . else .items += [(.items[0] | .type="pr" | .number=7)] end' \
+                "$plan" > "$plan.next" && mv "$plan.next" "$plan"
+        fi
+        wait_pid "$pid" 20 || rc=$?
+        if [[ "$scenario" == complete ]]; then
+            assert_equals 0 "$rc" "A current completed review exits successfully while the agent is at its prompt"
+            assert_equals completed "$(jq -r '.data.repos["owner/repo0"].status' "$output")" "The validated repository completes"
+        else
+            assert_equals 1 "$rc" "$scenario cannot complete the review"
+            assert_equals owner/repo0 "$(jq -r '.pending_repos[0]' "$RU_STATE_DIR/review/review-checkpoint.json")" "$scenario remains resumable"
+        fi
+        if [[ "$scenario" == complete || "$scenario" == partial ]]; then
+            assert_file_exists "$NTM_MOCK_STATE_FILE.stopped" "The owned idle session is stopped"
+        else
+            assert_file_not_exists "$NTM_MOCK_STATE_FILE.stopped" "$scenario preserves the surviving session"
+        fi
+        e2e_cleanup
+    done
+}
+
 test_session_failure_preserves_nonzero_exit_checkpoint_and_digest_isolation() {
     local test_name="e2e: session failure preserves exit code, checkpoint, and digest isolation"
     log_test_start "$test_name"
@@ -944,6 +1041,7 @@ test_portable_stat_and_date_capability_detection() {
 #------------------------------------------------------------------------------
 log_suite_start "E2E Tests: Review Dashboard, Failure Preservation, Local Driver, Portable Stat/Date"
 
+run_test test_ntm_review_final_plan_handoff
 run_test test_session_failure_preserves_nonzero_exit_checkpoint_and_digest_isolation
 run_test test_runtime_limit_stops_last_active_repo
 run_test test_no_plan_fails_and_resume_skips_completed_repo

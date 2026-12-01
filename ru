@@ -16458,10 +16458,14 @@ local_driver_stop_session() {
     local session_id="$1"
     [[ -n "$session_id" ]] || return 1
 
-    # Exact targeting prevents a vanished session from matching a longer name.
-    tmux kill-session -t "=$session_id" 2>/dev/null && return 0
+    local target="=$session_id" format='#{session_name}' expected="$session_id"
+    if [[ -n "${2:-}" ]]; then
+        [[ "$2" =~ ^\$[0-9]+$ ]] || return 1
+        target="$2" format='#{session_id}' expected="$2"
+    fi
+    tmux kill-session -t "$target" 2>/dev/null && return 0
     local observed_sessions name
-    observed_sessions=$(LC_ALL=C tmux list-sessions -F '#{session_name}' 2>&1) || {
+    observed_sessions=$(LC_ALL=C tmux list-sessions -F "$format" 2>&1) || {
         # tmux uses exit 1 for absent servers and for connection errors.
         [[ $? == 1 && "$observed_sessions" != *$'\n'* ]] || return 1
         case "$observed_sessions" in
@@ -16470,7 +16474,7 @@ local_driver_stop_session() {
         esac
     }
     while IFS= read -r name; do
-        [[ "$name" == "$session_id" ]] && return 1
+        [[ "$name" == "$expected" ]] && return 1
     done < <(printf '%s\n' "$observed_sessions")
     return 0
 }
@@ -17254,6 +17258,33 @@ session_has_error() {
 detect_session_state_raw() {
     local session_id="$1"
 
+    # Interactive NTM agents stay at a prompt after the last turn. Their
+    # terminal log may even belong to a previous attempt in this worktree.
+    if [[ "${LOADED_DRIVER:-}" == ntm && -n "${ORCH_NTM_ATTEMPTS[$session_id]:-}" ]]; then
+        local observation state pane plan
+        observation=$(driver_get_session_state "$session_id") || { echo thinking; return; }
+        state=$(run_with_input "$observation" jq -r '.state // "unknown"')
+        pane=$(run_with_input "$observation" jq -r '.pane_id // empty')
+        if [[ -n "$pane" && "$pane" != "${ORCH_NTM_PANES[$session_id]}" ]]; then
+            echo lost
+            return
+        fi
+        case "$state" in
+            waiting|idle)
+                plan="${ORCH_NTM_WORKTREES[$session_id]}/.ru/review-plan.json"
+                if [[ -f "$plan" ]] && jq -e --arg attempt "${ORCH_NTM_ATTEMPTS[$session_id]}" \
+                    '.metadata.review_attempt == $attempt and .metadata.driver == "ntm" and all(.questions[]?; .answered == true)' "$plan" >/dev/null 2>&1; then
+                    echo complete
+                else
+                    echo waiting
+                fi ;;
+            dead) echo lost ;;
+            generating|stalled|error) echo "$state" ;;
+            *) echo thinking ;;
+        esac
+        return
+    fi
+
     # Check for completion first (highest priority)
     if session_has_result "$session_id"; then
         echo "complete"
@@ -17368,7 +17399,7 @@ apply_state_hysteresis() {
     # Determine required consecutive samples for each state
     local required
     case "$new_state" in
-        error|complete) required=1 ;;
+        error|complete|lost) required=1 ;;
         generating|thinking) required=2 ;;
         waiting) required=3 ;;
         stalled) required=5 ;;
@@ -17536,6 +17567,35 @@ handle_session_complete() {
     local outcome="unknown"
     local items_count=0 issues_count=0 prs_count=0
 
+    # Freeze a live interactive result before validating the artifact. Keep
+    # the repository pending if the driver cannot confirm shutdown.
+    local ntm_attempt=""
+    if [[ "${LOADED_DRIVER:-}" == ntm ]]; then
+        ntm_attempt="${ORCH_NTM_ATTEMPTS[$session_id]:-}"
+    fi
+    if [[ -n "$ntm_attempt" ]]; then
+        if ! driver_stop_session "$session_id"; then
+            HANDLE_SESSION_LAST_OUTCOME="stop_failed"
+            log_error "Could not stop the completed NTM review session $session_id"
+            return 1
+        fi
+        local final_plan="${ORCH_NTM_WORKTREES[$session_id]}/.ru/review-plan.json"
+        if [[ -z "$wt_path" || "$wt_path/.ru/review-plan.json" != "$final_plan" ]] ||
+           ! jq -e --arg attempt "$ntm_attempt" \
+                 '.metadata.review_attempt == $attempt and .metadata.driver == "ntm" and all(.questions[]?; .answered == true)' "$final_plan" >/dev/null 2>&1; then
+            HANDLE_SESSION_LAST_OUTCOME="invalid_identity"
+            return 1
+        fi
+        local assigned_items reviewed_items
+        assigned_items=$(printf '%s\n' "${ORCH_REPO_ITEMS[$repo_id]}" | awk -F'|' '{print $2 "#" $3}' | LC_ALL=C sort) || return 1
+        reviewed_items=$(jq -r '.items[] | "\(.type)#\(.number)"' "$final_plan" | LC_ALL=C sort) || return 1
+        if [[ "$reviewed_items" != "$assigned_items" ]]; then
+            HANDLE_SESSION_LAST_OUTCOME="item_mismatch"
+            log_error "Final plan does not cover the assigned review items for $repo_id"
+            return 1
+        fi
+    fi
+
     if [[ -n "$wt_path" && -d "$wt_path" ]]; then
         local plan_file="$wt_path/.ru/review-plan.json"
 
@@ -17549,7 +17609,7 @@ handle_session_complete() {
                     if declare -f get_worktrees_dir &>/dev/null; then
                         run_dir=$(get_worktrees_dir 2>/dev/null || echo "")
                     fi
-                    if [[ -n "$run_dir" && -f "$run_dir/mapping.json" ]]; then
+                    if [[ -n "$ntm_attempt" || ( -n "$run_dir" && -f "$run_dir/mapping.json" ) ]]; then
                         if ! validate_review_identity "$repo_id" "$wt_path" "$plan_file"; then
                             identity_ok="false"
                         fi
@@ -17907,6 +17967,11 @@ start_next_queued_session() {
         fi
 
         # Start session via driver (suppress stdout JSON so structured review output stays valid)
+        local attempt=""
+        if [[ "${LOADED_DRIVER:-}" == ntm ]]; then
+            attempt="$BASHPID-$RANDOM-$RANDOM-$RANDOM-$RANDOM"
+            prompt+=$'\n\n'"When the review is finished, write the final plan atomically with metadata.driver set to ntm and metadata.review_attempt set to \"$attempt\". Include this attempt value only in the finished plan, after answering outstanding questions. Return to the prompt when done."
+        fi
         if ! driver_start_session "$wt_path" "$session_id" "$prompt" >/dev/null; then
             log_error "Failed to start session for $repo_id"
             update_review_state ".repos[\"$repo_id\"].status = \"error\""
@@ -17923,6 +17988,10 @@ start_next_queued_session() {
         local started_at
         started_at=$(date -u +%Y-%m-%dT%H:%M:%SZ)
         _sessions_ref["$repo_id"]="$session_id"
+        if [[ -n "$attempt" ]]; then
+            ORCH_NTM_ATTEMPTS["$session_id"]="$attempt"
+            ORCH_NTM_WORKTREES["$session_id"]="$wt_path"
+        fi
         update_review_state ".repos[\"$repo_id\"].status = \"in_progress\" | .repos[\"$repo_id\"].session_id = \"$session_id\" | .repos[\"$repo_id\"].started_at = \"$started_at\""
 
         log_info "Started session for $repo_id (${#_sessions_ref[@]} active)"
@@ -18046,6 +18115,10 @@ declare -gA ORCH_ACTIVE_SESSIONS=()
 declare -gA ORCH_SESSION_STATES=()
 declare -gA ORCH_QUESTION_COUNTED=()
 declare -gA ORCH_REPO_ITEMS=()
+declare -gA ORCH_NTM_ATTEMPTS=()
+declare -gA ORCH_NTM_WORKTREES=()
+declare -gA ORCH_NTM_PANES=()
+declare -gA ORCH_NTM_SESSION_IDS=()
 declare -ga ORCH_PENDING_REPOS=()
 declare -ga ORCH_COMPLETED_REPOS=()
 declare -ga ORCH_FAILED_REPOS=()
@@ -18175,6 +18248,10 @@ review_orchestration_init() {
     ORCH_SESSION_STATES=()
     ORCH_QUESTION_COUNTED=()
     ORCH_REPO_ITEMS=()
+    ORCH_NTM_ATTEMPTS=()
+    ORCH_NTM_WORKTREES=()
+    ORCH_NTM_PANES=()
+    ORCH_NTM_SESSION_IDS=()
     ORCH_PENDING_REPOS=()
     ORCH_COMPLETED_REPOS=()
     ORCH_FAILED_REPOS=()
@@ -18372,6 +18449,13 @@ review_orchestration_tick() {
                     update_review_state ".repos[\"$repo_id\"].status = \"error\""
                     review_orchestration_record_failure "$repo_id" "$fail_outcome" 1
                 fi
+                ;;
+            lost)
+                # There is no longer an owned agent to stop.
+                log_error "NTM review session disappeared or changed panes for $repo_id"
+                unset "ORCH_ACTIVE_SESSIONS[$repo_id]"
+                update_review_state ".repos[\"$repo_id\"].status = \"error\""
+                review_orchestration_record_failure "$repo_id" "session_lost" 1
                 ;;
             error)
                 governor_record_error "session_error" "$session_id" 2>/dev/null || true
@@ -19267,12 +19351,20 @@ ntm_driver_start_session() {
     # The native spawn envelope lists the user pane as well as the agent.
     local pane_id
     if ! pane_id=$(run_with_input "$spawn_result" jq -er \
-        '[.agents[] | select(.type != "user") | .pane | select(type == "string" and length > 0)][0]'); then
+        '[.agents[] | select(.type == "claude")] | select(length == 1) | .[0].pane | select(type == "string" and length > 0)'); then
         log_error "NTM did not identify the requested agent pane"
         ntm_kill_session "$session_name"
         return 1
     fi
 
+    # NTM activity addresses sessions by name. Retain the tmux server's ID
+    # so replacing a session at that name cannot transfer ownership.
+    local tmux_id
+    if ! tmux_id=$(tmux display-message -p -t "=$session_name:" '#{session_id}') ||
+       [[ ! "$tmux_id" =~ ^\$[0-9]+$ ]]; then
+        log_error "Could not identify the new tmux session for $session_name"
+        return 1
+    fi
     local send_result
     if send_result=$(ntm_send_prompt "$session_name" "$prompt"); then
         operation_exit=0
@@ -19292,6 +19384,8 @@ ntm_driver_start_session() {
         return 1
     fi
 
+    ORCH_NTM_PANES["$session_name"]="$pane_id"
+    ORCH_NTM_SESSION_IDS["$session_name"]="$tmux_id"
     cat "$state_file"
     return 0
 }
@@ -19331,6 +19425,18 @@ ntm_driver_get_session_state() {
             '{session_id:$session,state:$state,driver:"ntm",reason:$reason}'
         return 0
     fi
+    local owned_id="${ORCH_NTM_SESSION_IDS[$session_id]:-}" observed_id
+    if [[ -n "$owned_id" ]]; then
+        if ! observed_id=$(tmux display-message -p -t "=$session_id:" '#{session_id}' 2>/dev/null) ||
+           [[ ! "$observed_id" =~ ^\$[0-9]+$ ]]; then
+            jq -n --arg session "$session_id" '{session_id:$session,state:"unknown",driver:"ntm",reason:"session ownership unavailable"}'
+            return
+        fi
+        if [[ "$owned_id" != "$observed_id" ]]; then
+            jq -n --arg session "$session_id" '{session_id:$session,state:"dead",driver:"ntm",reason:"session replaced"}'
+            return
+        fi
+    fi
 
     # Activity is session-scoped. This driver creates exactly one Claude pane;
     # never adopt a user pane or another agent's idle state as its completion.
@@ -19358,7 +19464,7 @@ ntm_driver_get_session_state() {
 # ntm driver: Stop a session
 ntm_driver_stop_session() {
     # ntm review sessions are owned by the same tmux server as local reviews.
-    local_driver_stop_session "$1"
+    local_driver_stop_session "$1" "${ORCH_NTM_SESSION_IDS[$1]:-}"
 }
 
 # ntm driver: Interrupt/pause a session

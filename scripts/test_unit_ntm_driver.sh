@@ -578,6 +578,7 @@ NTM_NATIVE
 set -uo pipefail
 printf '%s\n' "$*" >> "$NTM_NATIVE_ROOT/tmux.calls"
 case "${1:-}" in
+    display-message) printf '%s\n' '$42' ;;
     has-session)
         [[ "${NTM_NATIVE_OWNERSHIP_ERROR:-false}" != true ]] || exit 2
         if [[ "${NTM_NATIVE_MAX_CHECKS:-0}" -gt 0 ]]; then
