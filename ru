@@ -5269,7 +5269,7 @@ extract_all_plans() {
 # Import one exact approved path into a private index. Explicit staged groups
 # use index blobs, preserving a different unstaged version of the same file.
 stage_commit_candidate_path() {
-    local repo_path="$1" index_file="$2" source="$3" path="$4"
+    local repo_path="$1" index_file="$2" source="$3" path="$4" base_head="$5"
     case "$source" in
         worktree)
             GIT_INDEX_FILE="$index_file" git --literal-pathspecs -C "$repo_path" add -A -- "$path"
@@ -5284,7 +5284,7 @@ stage_commit_candidate_path() {
                     [[ "${metadata##* }" == 0 && "${entry#*$'\t'}" == "$path" ]] || return 1
                 done < "$entries"
                 GIT_INDEX_FILE="$index_file" git -C "$repo_path" update-index -z --index-info < "$entries"
-            elif git -C "$repo_path" cat-file -e "HEAD:$path" 2>/dev/null; then
+            elif git -C "$repo_path" cat-file -e "$base_head:$path" 2>/dev/null; then
                 GIT_INDEX_FILE="$index_file" git -C "$repo_path" update-index --force-remove -- "$path"
             else
                 return 1
@@ -5297,10 +5297,11 @@ stage_commit_candidate_path() {
 # Build a complete candidate in a private Git index. No peer staging is read
 # into the candidate, and literal NUL-delimited paths preserve unusual names.
 prepare_commit_plan_index() {
-    local plan_json="$1" repo_path="$2" index_file="$3"
-    local head file source manifest="${index_file}.paths"
-    head=$(git -C "$repo_path" rev-parse --verify HEAD) || return 1
-    GIT_INDEX_FILE="$index_file" git -C "$repo_path" read-tree "$head" || return 1
+    local plan_json="$1" repo_path="$2" index_file="$3" base_head="${4:-HEAD}"
+    local file source manifest="${index_file}.paths"
+    # Rebuild against the original plan base. An earlier group may have
+    # already committed a deletion, so the current HEAD cannot identify it.
+    GIT_INDEX_FILE="$index_file" git -C "$repo_path" read-tree "$base_head" || return 1
     if command -v jq >/dev/null 2>&1; then
         printf '%s' "$plan_json" | jq -j '.commits[].files[] | ., "\u0000"' > "$manifest" || return 1
         printf '%s' "$plan_json" | jq -j '.commits[] | (.source // "worktree") as $source | .files[] | $source, "\u0000", ., "\u0000"' > "$index_file.entries" || return 1
@@ -5325,7 +5326,7 @@ for commit in plan["commits"]:
     fi
     while IFS= read -r -d '' source && IFS= read -r -d '' file; do
         file="${file#./}"
-        stage_commit_candidate_path "$repo_path" "$index_file" "$source" "$file" || return 1
+        stage_commit_candidate_path "$repo_path" "$index_file" "$source" "$file" "$base_head" || return 1
     done < "$index_file.entries"
 }
 
@@ -5576,7 +5577,7 @@ except (ValueError, KeyError, TypeError, UnicodeError) as error:
     validation_dir=$(mktemp -d "${TMPDIR:-/tmp}/ru-plan-validation.XXXXXX") || return 1
     validation_index="$validation_dir/index"
     COMMIT_PLAN_BASE_HEAD=$(git -C "$repo_path" rev-parse --verify HEAD) || return 1
-    if ! prepare_commit_plan_index "$plan_json" "$repo_path" "$validation_index"; then
+    if ! prepare_commit_plan_index "$plan_json" "$repo_path" "$validation_index" "$COMMIT_PLAN_BASE_HEAD"; then
         VALIDATION_ERROR="Cannot materialize every planned file or deletion"
         return 1
     fi
@@ -5633,7 +5634,7 @@ except (ValueError, KeyError, TypeError, UnicodeError) as error:
         fi
     fi
 
-    if ! prepare_commit_plan_index "$plan_json" "$repo_path" "$validation_dir/recheck" ||
+    if ! prepare_commit_plan_index "$plan_json" "$repo_path" "$validation_dir/recheck" "$COMMIT_PLAN_BASE_HEAD" ||
        [[ "$(git -C "$repo_path" rev-parse HEAD)" != "$COMMIT_PLAN_BASE_HEAD" ]] ||
        [[ "$(GIT_INDEX_FILE="$validation_dir/recheck" git -C "$repo_path" write-tree)" != "$COMMIT_PLAN_VALIDATED_TREE" ]]; then
         VALIDATION_ERROR="Candidate content changed during validation"
@@ -5657,15 +5658,15 @@ except (ValueError, KeyError, TypeError, UnicodeError) as error:
 #------------------------------------------------------------------------------
 
 # Stage files and create a commit.
-# Args: repo_path, commit_index, message, expected_head, approved_tree, full_plan, source, files...
+# Args: repo_path, commit_index, message, expected_head, approved_tree, full_plan, base_head, source, files...
 # Returns: 0=success, 1=failure
 commit_plan_stage_and_commit() {
     local repo_path="$1"
     local commit_index="$2"
     local message="$3"
     local expected_head="$4" approved_tree="$5" full_plan="$6"
-    local commit_source="$7"
-    shift 7
+    local base_head="$7" commit_source="$8"
+    shift 8
     local -a candidate_paths=("$@")
 
     if [[ -z "$repo_path" || ! -d "$repo_path" ]]; then
@@ -5705,7 +5706,7 @@ commit_plan_stage_and_commit() {
     before_head=$(git -C "$repo_path" rev-parse --verify HEAD) || return 1
     expected_ref=$(git -C "$repo_path" symbolic-ref --quiet HEAD) || expected_ref=""
     if [[ "$before_head" != "$expected_head" ]] ||
-       ! prepare_commit_plan_index "$full_plan" "$repo_path" "$candidate_dir/complete-index" ||
+       ! prepare_commit_plan_index "$full_plan" "$repo_path" "$candidate_dir/complete-index" "$base_head" ||
        [[ "$(GIT_INDEX_FILE="$candidate_dir/complete-index" git -C "$repo_path" write-tree)" != "$approved_tree" ]]; then
         log_error "Candidate content or HEAD changed since validation"
         return 1
@@ -5730,7 +5731,7 @@ commit_plan_stage_and_commit() {
         fi
 
         file="${file#./}"
-        if ! output=$(stage_commit_candidate_path "$repo_path" "$candidate_index" "$commit_source" "$file" 2>&1); then
+        if ! output=$(stage_commit_candidate_path "$repo_path" "$candidate_index" "$commit_source" "$file" "$before_head" 2>&1); then
             log_error "Cannot stage approved $commit_source path $file for commit $commit_index: $output"
             return 1
         fi
@@ -5757,7 +5758,7 @@ commit_plan_stage_and_commit() {
             log_warn "Candidate secret scan warning or error; warn mode permits continuation"
         fi
     fi
-    if ! prepare_commit_plan_index "$full_plan" "$repo_path" "$candidate_dir/recheck-index" ||
+    if ! prepare_commit_plan_index "$full_plan" "$repo_path" "$candidate_dir/recheck-index" "$base_head" ||
        [[ "$(GIT_INDEX_FILE="$candidate_dir/recheck-index" git -C "$repo_path" write-tree)" != "$approved_tree" ]]; then
         log_error "Candidate content changed during secret scanning"
         return 1
@@ -6093,7 +6094,7 @@ execute_commit_plan() {
         fi
 
         log_info "Applying commit $commit_index..."
-        if ! commit_plan_stage_and_commit "$repo_path" "$commit_index" "$message" "$expected_head" "$approved_tree" "$plan_json" "$commit_source" "${commit_files[@]}"; then
+        if ! commit_plan_stage_and_commit "$repo_path" "$commit_index" "$message" "$expected_head" "$approved_tree" "$plan_json" "$COMMIT_PLAN_BASE_HEAD" "$commit_source" "${commit_files[@]}"; then
             return 1
         fi
         next_head=$(git -C "$repo_path" rev-parse --verify HEAD) || return 1
@@ -6106,6 +6107,11 @@ execute_commit_plan() {
 
     if [[ $commit_index -eq 0 ]]; then
         log_error "No commits to apply from plan"
+        return 1
+    fi
+
+    if [[ "$(git -C "$repo_path" rev-parse --verify "$expected_head^{tree}")" != "$approved_tree" ]]; then
+        log_error "Created commits differ from the validated plan"
         return 1
     fi
 
@@ -6143,7 +6149,7 @@ execute_commit_plan() {
             observed_tips=$(run_with_input "$observed_tips" jq -c --arg url "$destination" --arg sha "$remote_sha" '. + [{url:$url,sha:$sha}]') || return 1
         done < "$candidate_dir/destinations"
         if [[ "$(git -C "$repo_path" rev-parse HEAD)" != "$expected_head" ]] ||
-           ! prepare_commit_plan_index "$plan_json" "$repo_path" "$candidate_dir/index" ||
+           ! prepare_commit_plan_index "$plan_json" "$repo_path" "$candidate_dir/index" "$COMMIT_PLAN_BASE_HEAD" ||
            [[ "$(GIT_INDEX_FILE="$candidate_dir/index" git -C "$repo_path" write-tree)" != "$approved_tree" ]] ||
            [[ "$(get_commit_publication_target "$repo_path")" != "$publication_target" ]]; then
             log_error "Candidate changed before publication"

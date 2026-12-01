@@ -612,6 +612,41 @@ test_commit_preserves_unusual_names_and_deletions() {
     assert_file_exists "$backup_path" "Deleted fixture bytes remain preserved outside checkout"
 }
 
+test_commit_publishes_multi_group_deletions() {
+    local repo_path remote_path plan base source staged_peer
+    for source in worktree index; do
+        repo_path=$(create_test_repo)
+        remote_path="${repo_path%/*}/receiver.git"
+        git -C "$repo_path" branch -m main
+        git init --bare -q "$remote_path"
+        git -C "$repo_path" remote add origin "$remote_path"
+        git -C "$repo_path" push -qu origin main
+        base=$(git -C "$repo_path" rev-parse HEAD)
+        mv "$repo_path/README.md" "${repo_path%/*}/original"
+        if [[ "$source" == index ]]; then
+            git -C "$repo_path" add -u -- README.md
+            printf 'untracked replacement\n' > "$repo_path/README.md"
+        fi
+        printf 'another group\n' > "$repo_path/next.txt"
+        printf 'operator staging\n' > "$repo_path/peer.txt"
+        git -C "$repo_path" add peer.txt
+        staged_peer=$(git -C "$repo_path" rev-parse :peer.txt)
+        plan=$(jq -n --arg src "$source" '{commits:[
+            {message:"Retire the old file",source:$src,files:["README.md"]},
+            {message:"Add the next group",files:["next.txt"]}],push:true}')
+
+        assert_success "A $source deletion can precede another commit and a push" execute_commit_plan "$plan" "$repo_path"
+        assert_equals 2 "$(git -C "$remote_path" rev-list --count "$base..main")" "Both ordered groups reach the receiver"
+        assert_equals "$(git -C "$repo_path" rev-parse HEAD)" "$(git -C "$remote_path" rev-parse main)" "Receiver has the exact final commit"
+        assert_fails "First group records the selected deletion" git -C "$remote_path" cat-file -e 'main~:README.md'
+        assert_equals 'another group' "$(git -C "$remote_path" show main:next.txt)" "Second group records the requested file"
+        assert_equals "$staged_peer" "$(git -C "$repo_path" rev-parse :peer.txt)" "Unrelated staging survives both commits"
+        if [[ "$source" == index ]]; then
+            assert_equals 'untracked replacement' "$(cat "$repo_path/README.md")" "Index-only deletion preserves the local replacement"
+        fi
+    done
+}
+
 test_commit_rejects_hook_candidate_changes() {
     local repo_path plan hooks_dir head_before index_path index_before
     repo_path=$(create_test_repo)
@@ -2030,6 +2065,7 @@ run_test test_commit_preserves_unrelated_partial_staging
 run_test test_commit_refusal_preserves_planned_partial_staging
 run_test test_commit_accepts_fully_staged_planned_paths_with_worktree_group
 run_test test_commit_preserves_unusual_names_and_deletions
+run_test test_commit_publishes_multi_group_deletions
 run_test test_commit_rejects_hook_candidate_changes
 run_test test_commit_blocks_untracked_secret_candidate
 run_test test_commit_blocks_unknown_scanner_outcomes
