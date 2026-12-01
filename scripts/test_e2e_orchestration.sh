@@ -303,21 +303,47 @@ test_review_max_repos_budget() {
 
 test_review_session_stop_failures() {
     log_test_start "review drivers: verify exact session absence after a failed stop"
+    e2e_setup
+    export RU_STATE_DIR="$E2E_TEMP_DIR/state"
     source_ru_function "local_driver_stop_session"
     source_ru_function "ntm_driver_stop_session"
-    local sessions probe_rc driver rc
+    source_ru_function "get_repo_for_session"
+    source_ru_function "get_worktree_for_session"
+    local sessions probe_rc driver rc expected_target expected_format live_identity other_identity
+    local owned_id='$42' replacement_id='$43'
+    local -A ORCH_NTM_SESSION_IDS=([review-test]="$owned_id")
+    local calls_file="$E2E_LOG_DIR/stop.calls" invalid_calls="$E2E_LOG_DIR/invalid-stop.calls"
     tmux() {
+        printf '%s\n' "$*" >> "$calls_file"
         case "$1" in
-            kill-session) [[ "$2" == -t && "$3" == '=review-test' ]] || return 0; return 1 ;;
-            list-sessions) printf '%s\n' "$sessions"; return "$probe_rc" ;;
-            *) return 2 ;;
+            kill-session)
+                if [[ "$#" != 3 || "$2" != -t || "$3" != "$expected_target" ]]; then
+                    printf '%s\n' "$*" >> "$invalid_calls"
+                    return 2
+                fi
+                return 1 ;;
+            list-sessions)
+                if [[ "$#" != 3 || "$2" != -F || "$3" != "$expected_format" ]]; then
+                    printf '%s\n' "$*" >> "$invalid_calls"
+                    return 2
+                fi
+                printf '%s\n' "$sessions"
+                return "$probe_rc" ;;
+            *) printf '%s\n' "$*" >> "$invalid_calls"; return 2 ;;
         esac
     }
     for driver in local_driver_stop_session ntm_driver_stop_session; do
-        sessions=review-test probe_rc=0 rc=0
+        if [[ "$driver" == local_driver_stop_session ]]; then
+            expected_target='=review-test' expected_format='#{session_name}'
+            live_identity=review-test other_identity=review-test-extra
+        else
+            expected_target="$owned_id" expected_format='#{session_id}'
+            live_identity="$owned_id" other_identity='$420'
+        fi
+        sessions="$live_identity" probe_rc=0 rc=0
         "$driver" review-test || rc=$?
         assert_equals 1 "$rc" "$driver reports a still-running session after an unsuccessful exact stop"
-        sessions=review-test-extra rc=0
+        sessions="$other_identity" rc=0
         "$driver" review-test || rc=$?
         assert_equals 0 "$rc" "$driver accepts only the longer namesake remaining"
         probe_rc=2 rc=0
@@ -333,7 +359,32 @@ test_review_session_stop_failures() {
         "$driver" review-test || rc=$?
         assert_equals 1 "$rc" "$driver preserves a socket permission failure"
     done
+
+    # A session name alone cannot authorize an NTM stop. Use the actual
+    # production state lookup against an empty isolated review-state directory.
+    ORCH_NTM_SESSION_IDS=()
+    local before_calls
+    before_calls=$(wc -l < "$calls_file")
+    rc=0
+    ntm_driver_stop_session review-test || rc=$?
+    assert_equals 1 "$rc" "NTM refuses a stop without an owned stable session identity"
+    assert_equals "$before_calls" "$(wc -l < "$calls_file")" "Missing ownership never attempts a tmux mutation or name lookup"
+
+    # The old session vanished and its name now belongs to another ID.
+    # Stopping the retained original ID must leave that replacement untouched.
+    ORCH_NTM_SESSION_IDS[review-test]="$owned_id"
+    calls_file="$E2E_LOG_DIR/replacement-stop.calls"
+    sessions="$replacement_id" probe_rc=0 rc=0
+    ntm_driver_stop_session review-test || rc=$?
+    assert_equals 0 "$rc" "NTM recognizes the owned session is absent while its replacement remains"
+    assert_equals 'kill-session -t $42' "$(head -n 1 "$calls_file")" "NTM targets the recorded ID rather than the reused session name"
+    assert_equals 'list-sessions -F #{session_id}' "$(tail -n 1 "$calls_file")" "NTM verifies absence using stable IDs"
+    assert_equals 2 "$(wc -l < "$calls_file" | tr -d ' ')" "Replacement recovery performs no additional stop"
+    assert_equals "$replacement_id" "$sessions" "The replacement session identity is preserved"
+    assert_equals "$owned_id" "${ORCH_NTM_SESSION_IDS[review-test]}" "A replacement cannot inherit ownership of the old session"
+    assert_file_not_exists "$invalid_calls" "Every local and NTM stop uses its exact target and matching presence format"
     unset -f tmux
+    e2e_cleanup
 }
 
 test_review_max_runtime_budget() {
