@@ -2653,6 +2653,143 @@ publish_ai_session_work() {
     done < <(run_with_input "$receivers" jq -c '.[]')
 }
 
+# Retain publication intent before the first network mutation. This survives a
+# rejected push or a killed watchdog after the agent completed its local work.
+save_ai_sync_publication() {
+    local repo="$1" evidence="$2" work="$3" target="$4" git_dir receipt
+    git_routing_environment_safe || return 1
+    git_dir=$(agent_sweep_repo_git_dir "$repo") || return 1
+    receipt=$(printf '%s\n' "$work" "$target" | jq -cne --arg repo "$repo" --arg git_dir "$git_dir" '
+        input as $work | input as $target |
+        select($work.status == "success" and $work.requested_content_policy == "preserve" and
+            $work.requested_content_verified == true and $work.requested_tree == $work.after_tree) |
+        {schema:1,repo:$repo,git_dir:$git_dir,work:$work,target:$target}') || return 1
+    [[ ! -e "$evidence/publication-recovery.json" && ! -L "$evidence/publication-recovery.json" ]] || return 1
+    write_json_atomic "$evidence/publication-recovery.json" "$receipt"
+}
+
+# This runs only inside the isolated deadline worker. Keep the lock owner at
+# that worker's PID so cancellation can reap it before a later retry.
+retry_ai_sync_publication_work() {
+    local receipt="$1" attempt="$2" dry_run="$3" repo head ref before requested tree target git_dir work lock changes lock_owner lock_cleanup
+    repo=$(run_with_input "$receipt" jq -r '.repo') || return 1
+    head=$(run_with_input "$receipt" jq -r '.work.after_head') || return 1
+    ref=$(run_with_input "$receipt" jq -r '.work.after_ref') || return 1
+    before=$(run_with_input "$receipt" jq -r '.work.before_head') || return 1
+    requested=$(run_with_input "$receipt" jq -c '.work.requested_content') || return 1
+    tree=$(run_with_input "$receipt" jq -r '.work.requested_tree') || return 1
+    target=$(run_with_input "$receipt" jq -c '.target') || return 1
+    git_routing_environment_safe || return 1
+    [[ "$(agent_sweep_repo_root "$repo")" == "$repo" ]] || return 1
+    git_dir=$(agent_sweep_repo_git_dir "$repo") || return 1
+    [[ "$git_dir" == "$(run_with_input "$receipt" jq -r '.git_dir')" ]] || return 1
+    lock="$git_dir/ru-ai-publication.lock"
+    [[ ! -L "$lock" && ! -L "$lock/owner" ]] || return 1
+    if [[ -f "$lock/owner" ]] && IFS= read -r lock_owner < "$lock/owner" &&
+       [[ "$lock_owner" =~ ^[1-9][0-9]*$ ]] && ! kill -0 "$lock_owner" 2>/dev/null; then
+        dir_lock_release "$lock" || return 1
+    fi
+    if ! dir_lock_acquire "$lock" 0; then
+        log_error "Another publication retry owns this checkout"
+        return 1
+    fi
+    printf -v lock_cleanup 'dir_lock_release %q' "$lock"
+    trap "$lock_cleanup" EXIT
+    dep_update_repo_matches "$repo" "$head" "$ref" || return 1
+    agent_sweep_operation_in_progress "$git_dir" && return 1
+    git -C "$repo" ls-files -v | LC_ALL=C awk '/^[a-zS] / { hidden=1 } END { exit hidden+0 }' || return 1
+    changes=$(GIT_OPTIONAL_LOCKS=0 git -c core.fsmonitor=false -C "$repo" status --porcelain=v1 --ignore-submodules=none --untracked-files=all) || return 1
+    [[ -z "$changes" ]] || return 1
+    [[ "$(get_commit_publication_target "$repo")" == "$target" ]] || {
+        log_error "Publication destination differs from the saved AI sync run"
+        return 1
+    }
+    work=$(capture_ai_session_work "$repo" "$before" "$ref" "$attempt" "$requested" preserve "$tree") || return 1
+    printf '%s\n' "$work" > "$attempt/work.json" || return 1
+    run_with_input "$work" jq -e --arg head "$head" '.status == "success" and .after_head == $head and .requested_content_verified' >/dev/null || return 1
+    [[ "$dry_run" != true ]] || return 0
+    publish_ai_session_work "$repo" "$head" "$target" > "$attempt/publication.stdout" 2> "$attempt/publication.stderr" || return 1
+    dep_update_repo_matches "$repo" "$head" "$ref"
+}
+
+# Retry one recorded AI sync publication without rediscovery or agent startup.
+# Every attempt retains its own diagnostics; the original intent is immutable.
+retry_ai_sync_publication() {
+    local evidence="$1" timeout="$2" dry_run="$3" started=$SECONDS receipt=null attempt="" work=null
+    local status=failed code=1 operation_exit=0 error="" result publication=blocked
+    local previous_int previous_term retry_pid interrupted=false
+    if ! command -v jq >/dev/null; then
+        log_error "Publication recovery requires jq"
+        return 3
+    fi
+    if ! git_routing_environment_safe; then
+        error="Inherited Git routing overrides prevent publication recovery"
+    elif [[ ! -d "$evidence" || -L "$evidence" || ! -f "$evidence/publication-recovery.json" || -L "$evidence/publication-recovery.json" ]] ||
+         ! receipt=$(jq -cse '
+            def oid: type == "string" and test("^[0-9a-f]{40}([0-9a-f]{24})?$");
+            select(length == 1) | .[0] |
+            select(.schema == 1 and (.repo | type == "string" and startswith("/")) and
+                (.git_dir | type == "string" and startswith("/")) and
+                .work.status == "success" and .work.requested_content_policy == "preserve" and
+                .work.requested_content_verified == true and .work.requested_tree == .work.after_tree and
+                (.work.before_head | oid) and (.work.after_head | oid) and (.work.after_tree | oid) and
+                (.work.after_ref | type == "string" and startswith("refs/heads/")) and
+                .work.before_ref == .work.after_ref and (.work.requested_content | type == "array") and
+                (.target | type == "object") and (.target.urls | type == "array" and length > 0))
+         ' "$evidence/publication-recovery.json"); then
+        error="No valid completed AI sync publication intent exists in the supplied evidence directory"
+        receipt=null
+    else
+        evidence=$(cd "$evidence" && pwd -P) || return 3
+        if ! attempt=$(mktemp -d "$evidence/publication-retry.XXXXXX"); then
+            error="Could not retain publication retry diagnostics"
+        else
+            previous_int=$(trap -p INT)
+            previous_term=$(trap -p TERM)
+            supervise_ai_deadline "$((started + timeout))" "$attempt/operation.stdout" "$attempt/operation.stderr" \
+                retry_ai_sync_publication_work "$receipt" "$attempt" "$dry_run" <&0 &
+            retry_pid=$!
+            trap 'interrupted=true; kill -TERM "$retry_pid" 2>/dev/null || true' INT TERM
+            wait "$retry_pid" || operation_exit=$?
+            if [[ "$interrupted" == true ]]; then
+                wait "$retry_pid" 2>/dev/null || true
+                operation_exit=143
+            fi
+            trap - INT TERM
+            [[ -z "$previous_int" ]] || eval "$previous_int"
+            [[ -z "$previous_term" ]] || eval "$previous_term"
+            if [[ -f "$attempt/work.json" ]]; then work=$(jq -c . "$attempt/work.json") || work=null; fi
+            if [[ "$operation_exit" -eq 0 ]]; then
+                status=success; code=0; publication=success
+                if [[ "$dry_run" == true ]]; then status=pending; publication=not_requested; fi
+            else
+                error="Recorded work or destination could not be verified, or publication failed; inspect retry diagnostics"
+                if [[ "$operation_exit" -eq 124 ]]; then status=timeout; error="Publication retry exceeded its timeout"; fi
+                if [[ "$operation_exit" -eq 143 ]]; then status=interrupted; code=5; error="Publication retry was interrupted"; fi
+                [[ ! -f "$attempt/publication.stderr" ]] || publication=failed
+            fi
+            cat "$attempt/operation.stderr" >&2
+            [[ ! -f "$attempt/publication.stderr" ]] || cat "$attempt/publication.stderr" >&2
+        fi
+    fi
+    if [[ -n "$error" ]]; then
+        log_error "$error"
+    elif [[ "$dry_run" == true ]]; then
+        log_info "Saved AI sync work is ready for publication"
+    else
+        log_success "Published the recorded AI sync commits"
+    fi
+    result=$(printf '%s\n' "$receipt" "$work" | jq -cn --arg status "$status" --arg error "$error" \
+        --arg evidence "$evidence" --arg attempt "$attempt" --arg publication "$publication" --argjson code "$code" '
+        input as $receipt | input as $work |
+        {mode:"retry-push",total:1,succeeded:(if $code == 0 and $status == "success" then 1 else 0 end),
+         failed:(if $code == 0 then 0 else 1 end),repos:[{repo:($receipt.repo // ""),status:$status,error:$error,
+            exit_code:$code,work:$work,publication:{no_push:false,status:$publication},
+            evidence_dir:$evidence,retry_evidence_dir:$attempt}]}') || return 3
+    [[ "$JSON_OUTPUT" != true ]] || printf '%s\n' "$result"
+    return "$code"
+}
+
 # Run the configured project tests against the already validated candidate.
 # Retain raw streams and reinspect work without changing the candidate or index.
 verify_ai_session_tests() {
@@ -2807,40 +2944,48 @@ prepare_dep_update_candidate() {
 
 # Run an inherited Bash worker in its own process group under one absolute
 # deadline. The caller retains its group; ordinary worker children stay owned.
-run_inherited_ai_deadline() {
+run_inherited_ai_deadline() (
+    supervise_ai_deadline "$@"
+)
+
+# The asynchronous caller backgrounds this brace-body function directly, so
+# its PID owns the cancellation traps. Synchronous callers retain isolation
+# through run_inherited_ai_deadline's subshell.
+supervise_ai_deadline() {
     local deadline="$1" output_file="$2" error_file="$3"
     shift 3
-    (
-        if (( SECONDS >= deadline )); then
-            : > "$output_file"
-            : > "$error_file"
-            return 124
-        fi
-        set -m
-        ( set +m; "$@" ) > "$output_file" 2> "$error_file" &
-        local ai_deadline_worker_pid="${!:-}" worker_exit=0 stop_exit=0 grace_deadline
-        # Only the worker needs a new group; polls must not create more jobs.
-        set +m
-        [[ "$ai_deadline_worker_pid" =~ ^[1-9][0-9]*$ ]] || return 3
-        trap 'stop_exit=130' INT
-        trap 'stop_exit=143' TERM
-        while kill -0 "$ai_deadline_worker_pid" 2>/dev/null; do
-            if [[ "$stop_exit" -ne 0 ]]; then break; fi
-            if (( SECONDS >= deadline )); then stop_exit=124; break; fi
-            sleep 0.05
-        done
-        if [[ "$stop_exit" -ne 0 ]]; then
-            kill -TERM -- "-$ai_deadline_worker_pid" 2>/dev/null || true
-            grace_deadline=$((SECONDS + 1))
-            while kill -0 -- "-$ai_deadline_worker_pid" 2>/dev/null && (( SECONDS < grace_deadline )); do sleep 0.05; done
-            kill -KILL -- "-$ai_deadline_worker_pid" 2>/dev/null || true
-            wait "$ai_deadline_worker_pid" 2>/dev/null || true
-            return "$stop_exit"
-        fi
-        wait "$ai_deadline_worker_pid" || worker_exit=$?
-        if (( SECONDS >= deadline )); then return 124; fi
-        return "$worker_exit"
-    )
+    if (( SECONDS >= deadline )); then
+        : > "$output_file"
+        : > "$error_file"
+        return 124
+    fi
+    set -m
+    # Reuse this absolute deadline for network operations too. A nested timeout
+    # would create another process group outside this supervisor's ownership.
+    ( set +m; local ai_session_worker_active=true; "$@" ) > "$output_file" 2> "$error_file" &
+    local ai_deadline_worker_pid="${!:-}" worker_exit=0 stop_exit=0 grace_deadline
+    # The asynchronous function PID is the supervisor, so its caller can
+    # forward cancellation directly and wait until all owned work is drained.
+    set +m
+    [[ "$ai_deadline_worker_pid" =~ ^[1-9][0-9]*$ ]] || return 3
+    trap 'stop_exit=130' INT
+    trap 'stop_exit=143' TERM
+    while kill -0 "$ai_deadline_worker_pid" 2>/dev/null; do
+        if [[ "$stop_exit" -ne 0 ]]; then break; fi
+        if (( SECONDS >= deadline )); then stop_exit=124; break; fi
+        sleep 0.05
+    done
+    if [[ "$stop_exit" -ne 0 ]]; then
+        kill -TERM -- "-$ai_deadline_worker_pid" 2>/dev/null || true
+        grace_deadline=$((SECONDS + 1))
+        while kill -0 -- "-$ai_deadline_worker_pid" 2>/dev/null && (( SECONDS < grace_deadline )); do sleep 0.05; done
+        kill -KILL -- "-$ai_deadline_worker_pid" 2>/dev/null || true
+        wait "$ai_deadline_worker_pid" 2>/dev/null || true
+        return "$stop_exit"
+    fi
+    wait "$ai_deadline_worker_pid" || worker_exit=$?
+    if (( SECONDS >= deadline )); then return 124; fi
+    return "$worker_exit"
 }
 
 stop_owned_ai_session() {
@@ -3074,6 +3219,11 @@ run_ai_session_workflow() {
             printf '%s\n' "$dependency_json" > "$artifact_dir/dependency.json" || return 2
         fi
         if [[ "$status" == success && "$no_push" == false ]]; then
+            if [[ "$requested_content_policy" == preserve && "$dependency_request" == null ]] &&
+               ! save_ai_sync_publication "$repo_path" "$artifact_dir" "$work_json" "$publication_target"; then
+                log_error "Could not retain verified AI sync publication intent"
+                return 2
+            fi
             printf 'publication\n' > "$artifact_dir/phase"
             printf 'started\n' > "$artifact_dir/publication.started"
             publication_status=failed
@@ -3652,6 +3802,7 @@ cmd_ai_sync() {
     local no_push="false"
     local agent_type="claude"
     local include_untracked="true"
+    local retry_evidence=""
 
     # Parse command arguments from ARGS array
     local arg
@@ -3663,6 +3814,10 @@ cmd_ai_sync() {
                 ;;
             --dry-run)
                 dry_run="true"
+                ;;
+            --retry-push=*)
+                retry_evidence="${arg#*=}"
+                if [[ -z "$retry_evidence" ]]; then log_error "ai-sync: --retry-push requires an evidence directory"; return 4; fi
                 ;;
             --include=*)
                 include_pattern="${arg#*=}"
@@ -3697,6 +3852,15 @@ cmd_ai_sync() {
     if [[ ! "$timeout_seconds" =~ ^[1-9][0-9]*$ || ${#timeout_seconds} -gt 5 || "$timeout_seconds" -gt 86400 ]]; then
         log_error "ai-sync: Invalid --timeout value: $timeout_seconds (expected integer 1..86400)"
         return 4
+    fi
+
+    if [[ -n "$retry_evidence" ]]; then
+        if [[ "$no_push" == true || -n "$include_pattern" || -n "$exclude_pattern" || "$include_untracked" == false ]]; then
+            log_error "ai-sync: --retry-push selects one saved publication and cannot be combined with repository filters or --no-push"
+            return 4
+        fi
+        retry_ai_sync_publication "$retry_evidence" "$timeout_seconds" "$dry_run"
+        return "$?"
     fi
 
     local agent_provider
@@ -3879,6 +4043,7 @@ Automatically commit uncommitted changes across repositories using AI.
 
 Options:
   --dry-run       Show which repos would be processed (no changes)
+  --retry-push=DIR Retry publication of verified local work from its evidence_dir
   --include=PAT   Only process repos with paths matching pattern
   --exclude=PAT   Skip repos with paths matching pattern
   --timeout=SEC   Per-repo timeout in seconds (default: 600)
@@ -3893,6 +4058,8 @@ The AI agent will:
 ru verifies the resulting commits and remaining files, then publishes the exact
 validated revision unless --no-push is specified. Idle alone is not completion.
 The timeout covers the entire session, inspection, and requested publication.
+After a failed or interrupted push, --retry-push rechecks the recorded checkout,
+commits and original destination before publishing with a fresh timeout budget.
 
 Examples:
   ru ai-sync                        # Process all dirty repos
@@ -10506,6 +10673,7 @@ AGENT-SWEEP OPTIONS:
 
 AI-SYNC OPTIONS (see `ru ai-sync --help`):
     --dry-run            Show dirty repos without starting AI sessions
+    --retry-push=DIR      Retry publishing verified work from its evidence_dir
     --include=PATTERN    Only process matching repos (glob or substring)
     --exclude=PATTERN    Skip matching repos (glob or substring)
     --timeout=SEC        Per-repo timeout in seconds (default: 600)
@@ -13053,7 +13221,7 @@ parse_args() {
                 fi
                 shift
                 ;;
-            --repo=*|--manager=*|--include=*|--exclude=*|--test-cmd=*|--max-fix-attempts=*|--agent=*)
+            --repo=*|--manager=*|--include=*|--exclude=*|--test-cmd=*|--max-fix-attempts=*|--agent=*|--retry-push=*)
                 if [[ "$COMMAND" == "ai-sync" || "$COMMAND" == "dep-update" ]]; then
                     ARGS+=("$1")
                 else
@@ -32645,6 +32813,7 @@ _robot_docs_commands() {
       "description": "Auto-commit dirty repositories using AI agents (via ntm)",
       "flags": [
         {"flag": "--dry-run", "description": "Preview dirty repos without starting AI sessions"},
+        {"flag": "--retry-push=DIR", "description": "Retry verified local commits using their saved evidence directory and destination"},
         {"flag": "--include=PATTERN", "description": "Only process matching repos (glob or substring)"},
         {"flag": "--exclude=PATTERN", "description": "Skip matching repos (glob or substring)"},
         {"flag": "--timeout=SEC", "description": "Per-repo timeout in seconds (default: 600)"},
@@ -33128,7 +33297,7 @@ _robot_docs_schemas() {
       "description":"Per-repository AI sync outcomes or pending dry-run paths",
       "data_schema":{
         "type":"object","required":["total","succeeded","failed","repos"],
-        "properties":{"mode":{"const":"dry-run"},"total":{"type":"integer","minimum":0},"succeeded":{"type":"integer","minimum":0},"failed":{"type":"integer","minimum":0},"repos":{"type":"array","items":{"type":"object","required":["status"],"properties":{"repo":{"type":"string"},"path":{"type":"string"},"status":{"type":"string"}},"anyOf":[{"required":["repo"]},{"required":["path"]}]}}}
+        "properties":{"mode":{"enum":["dry-run","retry-push"]},"total":{"type":"integer","minimum":0},"succeeded":{"type":"integer","minimum":0},"failed":{"type":"integer","minimum":0},"repos":{"type":"array","items":{"type":"object","required":["status"],"properties":{"repo":{"type":"string"},"path":{"type":"string"},"status":{"type":"string"}},"anyOf":[{"required":["repo"]},{"required":["path"]}]}}}
       }
     },
     "dep-update": {

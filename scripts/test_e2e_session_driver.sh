@@ -407,6 +407,11 @@ if [[ "${NTM_MOCK_REJECT_PUSH:-false}" == true ]]; then
     printf 'Controlled CLI receiver refuses publication\n' >&2
     exit 17
 fi
+if [[ -n "${NTM_MOCK_PUSH_BARRIER:-}" ]]; then
+    trap 'printf stopped > "$NTM_MOCK_PUSH_BARRIER.stopped"; exit 143' TERM INT
+    printf '%s\n' "$$" > "$NTM_MOCK_PUSH_BARRIER.entered"
+    while [[ ! -f "$NTM_MOCK_PUSH_BARRIER.release" ]]; do sleep 0.05; done
+fi
 HOOK
     chmod +x "$env_root/receiver.git/hooks/pre-receive" || return 1
     cp "$SCRIPT_DIR/test_bin/ntm" "$env_root/controlled-bin/ntm" || return 1
@@ -880,6 +885,140 @@ test_ai_cli_host_publication_success_and_refusal() {
     done
 }
 
+test_ai_sync_cli_retry_preserves_verified_work_and_destination() {
+    local env_root repo before after evidence rc=0 calls updates preserved lock lock_owner
+    env_root=$(create_ai_cli_fixture ai-sync) || return 1
+    repo="$env_root/projects/repo"
+    before=$(git -C "$repo" rev-parse HEAD) || return 1
+    run_ai_cli_fixture "$env_root" ai-sync session_work true || rc=$?
+    assert_equals 1 "$rc" "Original AI sync reports the rejected push"
+    evidence=$(jq -er '.data.repos[0].evidence_dir' "$env_root/cli.stdout") || return 1
+    assert_file_exists "$evidence/publication-recovery.json" "Completed local work retains its publication intent"
+    after=$(git -C "$repo" rev-parse HEAD) || return 1
+    assert_not_equals "$before" "$after" "The rejected push leaves the actual requested local commit"
+    calls=$(git hash-object "$env_root/ntm.args") || return 1
+    updates=$(git hash-object "$env_root/receiver.git/received-updates") || return 1
+    preserved=$(git hash-object "$evidence/publication-recovery.json") || return 1
+
+    rc=0
+    run_ai_cli_fixture "$env_root" ai-sync session_work false "--retry-push=$evidence" --dry-run || rc=$?
+    assert_equals 0 "$rc" "Retry preview verifies the saved work"
+    assert_success "Retry preview reports pending publication" jq -e \
+        '.data.mode == "retry-push" and .data.repos[0].status == "pending" and
+         .data.repos[0].publication.status == "not_requested"' "$env_root/cli.stdout"
+    assert_equals "$updates" "$(git hash-object "$env_root/receiver.git/received-updates")" "Retry preview makes no receiver update"
+
+    lock="$repo/.git/ru-ai-publication.lock"
+    mkdir "$lock" || return 1
+    sleep 30 &
+    lock_owner=$!
+    printf '%s\n' "$lock_owner" > "$lock/owner"
+    rc=0
+    run_ai_cli_fixture "$env_root" ai-sync session_work false "--retry-push=$evidence" || rc=$?
+    assert_equals 1 "$rc" "A live publication owner excludes a concurrent retry"
+    assert_equals "$lock_owner" "$(cat "$lock/owner")" "A rejected contender preserves the live owner's lock"
+    kill -TERM "$lock_owner" || true
+    wait "$lock_owner" 2>/dev/null || true
+    rc=0
+    run_ai_cli_fixture "$env_root" ai-sync session_work false "--retry-push=$evidence" --dry-run || rc=$?
+    assert_equals 0 "$rc" "A retry reclaims a dead publisher's abandoned lock"
+    assert_file_not_exists "$lock/owner" "Completed recovery releases its own lock"
+    assert_equals "$updates" "$(git hash-object "$env_root/receiver.git/received-updates")" "Lock refusal and reclamation previews never update the receiver"
+
+    cp "$repo/base.txt" "$env_root/base.saved" || return 1
+    printf 'New user changes\n' >> "$repo/base.txt"
+    rc=0
+    run_ai_cli_fixture "$env_root" ai-sync session_work false "--retry-push=$evidence" || rc=$?
+    assert_equals 1 "$rc" "Dirty work after the saved commit blocks publication"
+    assert_contains "$(cat "$repo/base.txt")" "New user changes" "Refused retry preserves concurrent user content"
+    assert_equals "$updates" "$(git hash-object "$env_root/receiver.git/received-updates")" "Dirty refusal never reaches the receiver"
+    cp "$env_root/base.saved" "$repo/base.txt" || return 1
+
+    git -C "$repo" remote set-url origin "$env_root/changed-receiver.git" || return 1
+    rc=0
+    run_ai_cli_fixture "$env_root" ai-sync session_work false "--retry-push=$evidence" || rc=$?
+    assert_equals 1 "$rc" "A changed publication destination cannot inherit prior authorization"
+    git -C "$repo" remote set-url origin "$env_root/receiver.git" || return 1
+
+    git -C "$repo" switch -q -c later-work || return 1
+    git -C "$repo" commit -qm 'Later unrelated work' --allow-empty || return 1
+    rc=0
+    run_ai_cli_fixture "$env_root" ai-sync session_work false "--retry-push=$evidence" || rc=$?
+    assert_equals 1 "$rc" "A different branch or descendant cannot replace the saved commit"
+    git -C "$repo" switch -q main || return 1
+
+    rc=0
+    run_ai_cli_fixture "$env_root" ai-sync session_work false "--retry-push=$evidence" || rc=$?
+    cat "$env_root/cli.stderr" >&2
+    assert_equals 0 "$rc" "A restored checkout can retry the completed publication"
+    assert_success "Retry emits one successful structured result with verified content" jq -e -s \
+        'length == 1 and (.[0].data | .mode == "retry-push" and .succeeded == 1 and .failed == 0 and
+         .repos[0].work.requested_content_verified and .repos[0].publication.status == "success")' "$env_root/cli.stdout"
+    assert_equals "$after" "$(git -C "$env_root/receiver.git" rev-parse refs/heads/main)" "Retry publishes the exact saved local revision"
+    assert_equals "$after" "$(git -C "$repo" rev-parse HEAD)" "Retry does not create another local commit"
+    updates=$(git hash-object "$env_root/receiver.git/received-updates") || return 1
+    rc=0
+    run_ai_cli_fixture "$env_root" ai-sync session_work false "--retry-push=$evidence" || rc=$?
+    assert_equals 0 "$rc" "Retry after confirmed publication is idempotent"
+    assert_equals "$updates" "$(git hash-object "$env_root/receiver.git/received-updates")" "Repeated recovery produces no additional receiver update"
+    assert_equals "$calls" "$(git hash-object "$env_root/ntm.args")" "Recovery and its refusals never restart the AI provider"
+    assert_equals "$preserved" "$(git hash-object "$evidence/publication-recovery.json")" "Recovery preserves the original intent and records attempts separately"
+}
+
+assert_ai_sync_cli_retry_stops_owned_publication() {
+    local stop_mode="$1" env_root repo before after evidence rc=0 pid barrier deadline reached started elapsed
+    local timeout=30 expected_exit=5 expected_status=interrupted
+    if [[ "$stop_mode" == timeout ]]; then timeout=30; expected_exit=1; expected_status=timeout; fi
+    env_root=$(create_ai_cli_fixture ai-sync) || return 1
+    repo="$env_root/projects/repo"
+    before=$(git -C "$repo" rev-parse HEAD) || return 1
+    run_ai_cli_fixture "$env_root" ai-sync session_work true || rc=$?
+    assert_equals 1 "$rc" "$stop_mode retry starts from a real rejected publication"
+    after=$(git -C "$repo" rev-parse HEAD) || return 1
+    evidence=$(jq -er '.data.repos[0].evidence_dir' "$env_root/cli.stdout") || return 1
+    barrier="$env_root/push-barrier"
+    started=$SECONDS
+    env PATH="$env_root/controlled-bin:$E2E_ORIGINAL_PATH" CI=true RU_CHECK_UPDATES=false \
+        RU_CONFIG_DIR="$env_root/config/ru" RU_STATE_DIR="$env_root/state/ru" \
+        RU_PROJECTS_DIR="$env_root/projects" NTM_MOCK_PUSH_BARRIER="$barrier" \
+        bash "$E2E_RU_SCRIPT" ai-sync "--retry-push=$evidence" --timeout="$timeout" --json \
+        > "$env_root/retry.stdout" 2> "$env_root/retry.stderr" &
+    pid=$!
+    deadline=$((SECONDS + 15)); reached=false
+    while kill -0 "$pid" 2>/dev/null && (( SECONDS < deadline )); do
+        if [[ -f "$barrier.entered" ]]; then reached=true; break; fi
+        sleep 0.05
+    done
+    assert_equals true "$reached" "The real receive hook reaches the bounded $stop_mode barrier"
+    if [[ "$stop_mode" == interrupt ]]; then kill -TERM "$pid" 2>/dev/null || true; fi
+    rc=0; wait "$pid" || rc=$?
+    elapsed=$((SECONDS - started))
+    assert_equals "$expected_exit" "$rc" "CLI $stop_mode returns the actual incomplete exit status"
+    assert_success "CLI $stop_mode retains its typed structured result" jq -e -s \
+        --arg status "$expected_status" --argjson code "$expected_exit" \
+        'length == 1 and (.[0] | ._meta.exit_code == $code and .data.repos[0].status == $status)' "$env_root/retry.stdout"
+    assert_success "CLI $stop_mode drains within the operation budget plus bounded grace" test "$elapsed" -le "$((timeout + 4))"
+    assert_file_exists "$barrier.stopped" "The CLI drains its owned receiver before returning"
+    # A surviving publisher would now complete the formerly blocked push.
+    touch "$barrier.release"
+    sleep 0.2
+    assert_equals "$before" "$(git -C "$env_root/receiver.git" rev-parse refs/heads/main)" "$stop_mode work cannot publish after CLI exit"
+    assert_equals "$after" "$(git -C "$repo" rev-parse HEAD)" "$stop_mode retains the verified local commit"
+    rc=0
+    run_ai_cli_fixture "$env_root" ai-sync session_work false "--retry-push=$evidence" || rc=$?
+    cat "$env_root/cli.stderr" >&2
+    assert_equals 0 "$rc" "Publication recovery remains usable after $stop_mode"
+    assert_equals "$after" "$(git -C "$env_root/receiver.git" rev-parse refs/heads/main)" "A later confirmed retry publishes once"
+}
+
+test_ai_sync_cli_retry_interrupts_owned_publication() {
+    assert_ai_sync_cli_retry_stops_owned_publication interrupt
+}
+
+test_ai_sync_cli_retry_deadline_stops_owned_publication() {
+    assert_ai_sync_cli_retry_stops_owned_publication timeout
+}
+
 test_ai_cli_dry_run_is_read_only() {
     local command env_root repo_path before index_before rc result
     for command in ai-sync dep-update; do
@@ -1140,6 +1279,9 @@ run_test test_dep_update_cli_common_results
 run_test test_dep_update_cli_native_pnpm
 run_test test_dep_update_cli_pnpm_refuses_ignored_inputs
 run_test test_ai_cli_host_publication_success_and_refusal
+run_test test_ai_sync_cli_retry_preserves_verified_work_and_destination
+run_test test_ai_sync_cli_retry_interrupts_owned_publication
+run_test test_ai_sync_cli_retry_deadline_stops_owned_publication
 run_test test_ai_cli_dry_run_is_read_only
 run_test test_dep_update_cli_relative_repo_preserves_physical_identity
 run_test test_dep_update_cli_shrinkwrap_rejects_inactive_lock_edit

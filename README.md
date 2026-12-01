@@ -2840,6 +2840,15 @@ ru ai-sync --no-untracked         # Ignore untracked files
 
 An idle or disappearing session does not prove that work succeeded. Each result records the transport status, actual before and after revisions, commit SHAs, remaining paths, publication status, process exit code, and an `evidence_dir` containing the prompt and tool diagnostics. A publication failure returns nonzero and preserves completed local commits.
 
+After a rejected or interrupted push, run `ru ai-sync --retry-push=EVIDENCE_DIR`
+using the original result's `evidence_dir`. RU rechecks the saved branch, exact
+commit, original file contents and publication destination, then retries the
+push with a fresh `--timeout` budget. Recovery requires the recorded clean
+checkout, and changed work or a changed receiver stops the attempt. The command
+also accepts `--dry-run` and `--json`. Each retry retains its own diagnostics
+inside the original evidence directory. This recovery is available for runs
+that saved `publication-recovery.json` before their first publication attempt.
+
 Before starting the agent, ru retains the original index and raw dirty files. AI sync asks the agent to commit existing work without editing it, so ru checks that the final Git tree matches the original working snapshot, including additions, deletions, renames and file modes. A single commit of the working version is valid for partially staged files; the original staged version remains recovery evidence. Discarded, rewritten, subsequently reverted or additional unrequested changes fail validation, retain useful local commits and snapshots, and block host publication. Dependency updates retain the same recovery snapshots but use an editing policy, which does not claim original-content preservation.
 
 `--timeout` covers the entire operation, including readiness, prompt delivery, completion, Git inspection, and requested publication. Cleanup after interruption has a separate two-second budget and termination grace. An unfinished inspection or uncertain publication is reported explicitly.
