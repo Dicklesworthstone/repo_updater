@@ -17472,7 +17472,7 @@ handle_waiting_session() {
 
     if [[ "$reason" == "ask_user_question" || "$reason" == "agent_question_text" ]]; then
         if declare -f queue_question &>/dev/null; then
-            queue_question "$session_id" "$wait_info" "$repo_id" 2>/dev/null || true
+            queue_question "$session_id" "$wait_info" "$repo_id" || return $?
         fi
     fi
 
@@ -18476,15 +18476,10 @@ review_orchestration_tick() {
         esac
     done < <(printf "%s\n" "$active_keys")
 
-    # Process question queue in non-dashboard interactive mode if pending questions exist
+    # Present pending questions in the ordinary interactive workflow too.
     if [[ "${REVIEW_DASHBOARD:-false}" != "true" && "${REVIEW_NON_INTERACTIVE:-false}" != "true" ]]; then
-        if declare -f has_pending_questions &>/dev/null && has_pending_questions 2>/dev/null; then
-            if declare -f render_question_tui &>/dev/null; then
-                render_question_tui
-                if declare -f process_user_answers &>/dev/null; then
-                    process_user_answers
-                fi
-            fi
+        if has_pending_questions; then
+            basic_mode_loop || return $?
         fi
     fi
 
@@ -20103,8 +20098,9 @@ write_questions_queue() {
 
 queue_question() {
     local session_id="$1"
-    local question_info="${2:-{}}"
+    local question_info="${2:-}"
     local repo_id="${3:-}"
+    [[ -n "$question_info" ]] || question_info='{}'
 
     if ! command -v jq &>/dev/null; then
         return 1
@@ -20114,51 +20110,67 @@ queue_question() {
         repo_id=$(get_repo_for_session "$session_id" 2>/dev/null || echo "")
     fi
 
-    local info_json="{}"
-    if echo "$question_info" | jq empty >/dev/null 2>&1; then
+    local info_json
+    if printf '%s' "$question_info" | jq -e 'type == "object"' >/dev/null 2>&1; then
         info_json="$question_info"
     else
-        info_json=$(jq -n --arg raw "$question_info" "{prompt:\$raw}")
+        info_json=$(jq -n --arg raw "$question_info" '{prompt:$raw}') || return 1
     fi
 
-    local now existing updated
+    local now existing updated new_entry fingerprint
     now=$(date -u +%Y-%m-%dT%H:%M:%SZ)
     existing=$(load_questions_queue)
 
-    local jq_build_entry="
-        (.context // .) as \$ctx
-        | (\$ctx.questions[0] // .questions[0] // {}) as \$first
-        | (\$first.prompt // \$first.question // .prompt // .message // \"Session waiting for input\") as \$prompt_text
-        | (.id // \$ctx.tool_use_id // .tool_use_id // (\"q-\" + \$sid + \"-\" + ((\$prompt_text | length | tostring)))) as \$qid
+    # Native panes supply text context; stream-json supplies a structured
+    # AskUserQuestion object. Normalize both before any field access.
+    new_entry=$(printf '%s' "$info_json" | jq -c \
+        --arg sid "$session_id" --arg repo "$repo_id" --arg now "$now" '
+        (.context // .) as $raw_context
+        | (if ($raw_context | type) == "object" then $raw_context else {} end) as $ctx
+        | (.questions | if type == "array" then map(select(type == "object")) else [] end) as $own_questions
+        | ($ctx.questions | if type == "array" then map(select(type == "object")) else [] end) as $context_questions
+        | (if ($own_questions | length) > 0 then $own_questions else $context_questions end) as $questions
+        | ($questions[0] // {}) as $first
+        | (($first.prompt // $first.question // .prompt // .message //
+            (if ($raw_context | type) == "string" then $raw_context else null end))
+            | if type == "string" and length > 0 then . else "Session waiting for input" end) as $prompt_text
+        | (.id // $ctx.tool_use_id // .tool_use_id // null) as $qid
+        | (($first.options // .options // [])
+            | if type == "array" then . else [] end) as $options
         | {
-            id: \$qid,
-            session_id: \$sid,
-            repo: (if \$repo != \"\" then \$repo else (.repo // \"unknown\") end),
-            priority: (.priority // \"normal\"),
-            status: \"pending\",
-            prompt: \$prompt_text,
-            context: \$ctx,
-            options: (\$first.options // .options // []),
-            questions: (if (.questions | type) == \"array\" and (.questions | length) > 0 then .questions
-                        elif (\$ctx.questions | type) == \"array\" and (\$ctx.questions | length) > 0 then \$ctx.questions
-                        else [{prompt:\$prompt_text, options:(\$first.options // .options // [])}] end),
-            created_at: \$now
+            source_id: ($qid | if type == "string" and length > 0 then . else null end),
+            session_id: $sid,
+            repo: (if $repo != "" then $repo else (.repo // "unknown") end),
+            priority: (.priority // "normal"),
+            status: "pending",
+            prompt: $prompt_text,
+            context: (if ($raw_context | type) == "string" then {text:$raw_context} else $ctx end),
+            options: $options,
+            questions: (if ($questions | length) > 0 then $questions
+                        else [{prompt:$prompt_text, options:$options}] end),
+            created_at: $now
         }
-    "
-    local new_entry=""
-    new_entry=$(echo "$info_json" | jq -c --arg sid "$session_id" --arg repo "$repo_id" --arg now "$now" "$jq_build_entry" 2>/dev/null || echo "")
-    [[ -n "$new_entry" ]] || return 1
+    ') || return 1
 
-    local jq_dedup="
-        (if type == \"array\" then . else .questions // [] end) as \$arr
-        | if any(\$arr[]; .id == \$entry.id or ((.status // \"pending\") == \"pending\" and .session_id == \$entry.session_id and (.prompt // \"\") == (\$entry.prompt // \"\"))) then
-            \$arr
+    # Provider IDs are local to a session. Scope them before storing them in
+    # the shared queue, whose answer updates address a single global ID.
+    # Without a provider ID, bind every question in the group and its options;
+    # timestamps would instead duplicate the same prompt on every poll.
+    fingerprint=$(printf '%s' "$new_entry" |
+        jq -cS 'if .source_id != null then {session_id,source_id}
+                else {session_id,repo,prompt,options,questions} end' |
+        git hash-object --stdin) || return 1
+    new_entry=$(printf '%s' "$new_entry" |
+        jq -c --arg id "q-$fingerprint" '.id=$id') || return 1
+
+    updated=$(printf '%s' "$existing" | jq -c --argjson entry "$new_entry" '
+        (if type == "array" then . else .questions // [] end) as $arr
+        | if any($arr[]; .session_id == $entry.session_id and .id == $entry.id) then
+            $arr
           else
-            \$arr + [\$entry]
+            $arr + [$entry]
           end
-    "
-    updated=$(echo "$existing" | jq -c --argjson entry "$new_entry" "$jq_dedup" 2>/dev/null || echo "")
-    [[ -n "$updated" ]] || return 1
+    ') || return 1
 
     write_questions_queue "$updated"
 }
@@ -20237,6 +20249,32 @@ mark_question_skipped() {
             .questions |= map(if .id == $qid then . + {status:"skipped", skipped_at:$now} else . end)
         end
     ' --arg now "$now"
+}
+
+# Record an answer only after the owned driver confirms delivery. A refused
+# send leaves the question pending so the operator can retry it.
+send_question_answer() {
+    local question_json="$1" answer="$2" outcome="${3:-answered}"
+    local question_id session_id send_rc=0
+    question_id=$(question_get_id "$question_json") || return 1
+    session_id=$(question_get_session_id "$question_json") || return 1
+    if [[ -z "$question_id" || -z "$session_id" || -z "$answer" ]]; then
+        log_error "Question identity or answer is missing; answer was not sent"
+        return 1
+    fi
+    case "$outcome" in answered|skipped) ;; *) return 1 ;; esac
+
+    driver_send_to_session "$session_id" "$answer" || send_rc=$?
+    if [[ "$send_rc" -ne 0 ]]; then
+        log_error "Answer delivery was not confirmed for $session_id; question remains pending"
+        return "$send_rc"
+    fi
+
+    if [[ "$outcome" == skipped ]]; then
+        mark_question_skipped "$question_id"
+    else
+        mark_question_answered "$question_id" "$answer"
+    fi
 }
 
 mark_question_snoozed() {
@@ -20472,9 +20510,7 @@ dashboard_answer_question() {
     question_json=$(get_question_at_index "$questions_json" "$index")
     [[ -z "$question_json" ]] && return 1
 
-    local question_id session_id prompt recommended
-    question_id=$(question_get_id "$question_json")
-    session_id=$(question_get_session_id "$question_json")
+    local prompt recommended
     prompt=$(question_get_prompt "$question_json")
     recommended=$(question_get_recommended "$question_json")
 
@@ -20498,15 +20534,7 @@ dashboard_answer_question() {
         return 1
     fi
 
-    if [[ -n "$session_id" ]]; then
-        driver_send_to_session "$session_id" "$answer" || true
-    else
-        log_warn "Question missing session_id; answer not delivered"
-    fi
-
-    if [[ -n "$question_id" ]]; then
-        mark_question_answered "$question_id" "$answer" || true
-    fi
+    send_question_answer "$question_json" "$answer"
 }
 
 dashboard_skip_question() {
@@ -20515,38 +20543,21 @@ dashboard_skip_question() {
 
     local question_json
     question_json=$(get_question_at_index "$questions_json" "$index")
-    [[ -z "$question_json" ]] && return 1
+    [[ -n "$question_json" ]] || return 1
 
-    local question_id
-    question_id=$(question_get_id "$question_json")
-    if [[ -n "$question_id" ]]; then
-        mark_question_skipped "$question_id" || true
-    fi
+    send_question_answer "$question_json" "skip" skipped
 }
 
 dashboard_skip_all_questions() {
-    local questions_file
-    questions_file=$(get_questions_file)
-
-    if [[ ! -f "$questions_file" ]] || ! command -v jq &>/dev/null; then
-        return 0
-    fi
-
-    local now
-    now=$(date -u +%Y-%m-%dT%H:%M:%SZ)
-    local current updated
-    current=$(cat "$questions_file" 2>/dev/null || echo "{}")
-    updated=$(echo "$current" | jq --arg now "$now" '
-        if type=="array" then
-            map(if (.status // "pending") == "pending" then . + {status:"skipped", skipped_at:$now} else . end)
-        else
-            .questions |= map(if (.status // "pending") == "pending" then . + {status:"skipped", skipped_at:$now} else . end)
-        end
-    ' 2>/dev/null || echo "")
-
-    if [[ -n "$updated" ]]; then
-        with_state_lock write_json_atomic "$questions_file" "$updated" || return 1
-    fi
+    local questions_json pending_questions question_json result=0
+    questions_json=$(load_questions_queue) || return 1
+    pending_questions=$(printf '%s' "$questions_json" |
+        jq -c '.[] | select((.status // "pending") == "pending")') || return 1
+    while IFS= read -r question_json; do
+        [[ -n "$question_json" ]] || continue
+        send_question_answer "$question_json" "skip" skipped || result=1
+    done < <(printf '%s\n' "$pending_questions")
+    return "$result"
 }
 
 dashboard_snooze_question() {
@@ -20577,17 +20588,13 @@ dashboard_apply_template() {
 
     local question_json
     question_json=$(get_question_at_index "$questions_json" "$index")
-    [[ -z "$question_json" ]] && return 1
-
-    local session_id
-    session_id=$(question_get_session_id "$question_json")
-    [[ -z "$session_id" ]] && return 1
+    [[ -n "$question_json" ]] || return 1
 
     local template_text
     template_text=$(pick_review_template || true)
-    [[ -z "$template_text" ]] && return 1
+    [[ -n "$template_text" ]] || return 1
 
-    driver_send_to_session "$session_id" "$template_text" || true
+    send_question_answer "$question_json" "$template_text"
 }
 
 # Print wrapped text with a fixed indent
@@ -20689,10 +20696,9 @@ view_session_output() {
 open_drilldown() {
     local question_json="$1"
 
-    local repo_id session_id question_id prompt recommended
+    local repo_id session_id prompt recommended
     repo_id=$(echo "$question_json" | jq -r '.repo // "unknown"' 2>/dev/null)
     session_id=$(question_get_session_id "$question_json")
-    question_id=$(question_get_id "$question_json")
     prompt=$(question_get_prompt "$question_json")
     recommended=$(question_get_recommended "$question_json")
 
@@ -20799,19 +20805,17 @@ open_drilldown() {
                     continue
                 fi
 
-                [[ -n "$session_id" ]] && driver_send_to_session "$session_id" "$answer" || true
-                [[ -n "$question_id" ]] && mark_question_answered "$question_id" "$answer" || true
-                return 0
+                send_question_answer "$question_json" "$answer"
+                return $?
                 ;;
             c)
                 if [[ -n "${options[2]:-}" ]]; then
                     local answer="${options[2]}"
-                    [[ -n "$session_id" ]] && driver_send_to_session "$session_id" "$answer" || true
-                    [[ -n "$question_id" ]] && mark_question_answered "$question_id" "$answer" || true
+                    send_question_answer "$question_json" "$answer"
                 else
-                    [[ -n "$question_id" ]] && mark_question_skipped "$question_id" || true
+                    send_question_answer "$question_json" "skip" skipped
                 fi
-                return 0
+                return $?
                 ;;
             v)
                 view_session_output "$log_file"
@@ -21939,22 +21943,12 @@ basic_mode_loop() {
         fi
 
         if [[ "$answer" == "Skip" ]]; then
-            local question_id
-            question_id=$(question_get_id "$question_json")
-            [[ -n "$question_id" ]] && mark_question_skipped "$question_id" || true
-            continue
+            send_question_answer "$question_json" "skip" skipped || return $?
+        else
+            send_question_answer "$question_json" "$answer" || return $?
         fi
-
-        local session_id
-        session_id=$(question_get_session_id "$question_json")
-        if [[ -n "$session_id" ]]; then
-            gum_spin "Sending answer..." driver_send_to_session "$session_id" "$answer" || true
-        fi
-
-        local question_id
-        question_id=$(question_get_id "$question_json")
-        [[ -n "$question_id" ]] && mark_question_answered "$question_id" "$answer" || true
     done
+    return 0
 }
 
 # Parse review-specific arguments
@@ -27976,7 +27970,7 @@ cmd_fork_clean() {
             done < <(printf '%s\n' "$origin_urls")
             if [[ "$receiver_error" == true || ${#origin_destinations[@]} -eq 0 ]]; then
                 receiver_reason="${receiver_reason:-cannot inspect publication receivers}"
-                log_warn "Cannot push $repo_id to origin: $receiver_reason"
+                log_warn "Failed to push $repo_id to origin: $receiver_reason"
                 failed=$((failed + 1))
                 record_fork_clean_result "$repo_id" failed "$receiver_reason; local cleanup was not started" "$local_path"
                 continue

@@ -576,7 +576,7 @@ test_publication_refuses_unretained_receiver_history() {
             assert_equals "$remote_tip" "$(git -C "$LOCAL_DIR" rev-parse refs/remotes/origin/main)" "Fixture has the remote object through a tracking ref only"
             assert_equals '' "$(git -C "$LOCAL_DIR" for-each-ref --contains="$remote_tip" --format='%(refname)' refs/heads refs/tags)" "No local branch or tag retains remote work"
         else
-            assert_failure "Fixture receiver history is unknown locally: $mode" git -C "$LOCAL_DIR" cat-file -e "$remote_tip^{commit}"
+            assert_fails "Fixture receiver history is unknown locally: $mode" git -C "$LOCAL_DIR" cat-file -e "$remote_tip^{commit}"
         fi
         printf '%s\n' '#!/usr/bin/env bash' 'printf "push\n" >> "$RU_FORK_TEST_PUSH_LOG"' > "$ORIGIN_DIR/hooks/pre-receive"
         chmod +x "$ORIGIN_DIR/hooks/pre-receive"

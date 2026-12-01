@@ -42,6 +42,35 @@ source_ru_function "question_get_session_id"
 source_ru_function "question_get_prompt"
 source_ru_function "question_get_recommended"
 source_ru_function "question_get_options_lines"
+source_ru_function "format_wait_info"
+source_ru_function "queue_question"
+source_ru_function "has_pending_questions"
+source_ru_function "send_question_answer"
+source_ru_function "dashboard_answer_question"
+source_ru_function "dashboard_skip_question"
+source_ru_function "dashboard_skip_all_questions"
+source_ru_function "dashboard_apply_template"
+source_ru_function "show_question_basic_mode"
+source_ru_function "basic_mode_choose_answer"
+source_ru_function "basic_mode_loop"
+source_ru_function "review_orchestration_tick"
+
+declare -A DASHBOARD_STATE=([filter_query]="")
+
+# Keep question delivery observable while controlling refusal and retry paths.
+driver_send_to_session() {
+    printf '%s\t%s\n' "$1" "$2" >> "$TEST_DIR/deliveries"
+    if [[ "${QUESTION_TEST_FAIL_SESSION:-}" == "$1" ]]; then
+        return 42
+    fi
+    return "${QUESTION_TEST_SEND_EXIT:-0}"
+}
+dashboard_prompt_choice() { printf '%s\n' "${QUESTION_TEST_ANSWER:-Yes}"; }
+dashboard_prompt_line() { printf '%s\n' "${QUESTION_TEST_ANSWER:-Yes}"; }
+pick_review_template() { printf '%s\n' "${QUESTION_TEST_TEMPLATE:-Use the minimal fix}"; }
+can_prompt() { return 0; }
+review_orchestration_is_done() { return 0; }
+can_start_new_session() { return 1; }
 
 # Mock log functions
 log_warn() { :; }
@@ -486,6 +515,177 @@ test_recommended_marker() {
     log_test_pass "$test_name"
 }
 
+test_queue_accepts_native_text_and_distinct_questions() {
+    setup_question_test
+    local info loaded first_id second_id question
+    info=$(format_wait_info agent_question_text 'Should I fix A?' $'Yes\nNo') || return 1
+    queue_question session-native "$info" owner/repo || return 1
+    loaded=$(load_questions_queue)
+    question=$(get_question_at_index "$loaded" 0)
+    first_id=$(question_get_id "$question")
+    assert_equals 'Should I fix A?' "$(question_get_prompt "$question")" "Native text becomes the actual prompt"
+    assert_equals 'Should I fix A?' "$(printf '%s' "$question" | jq -r '.context.text')" "Native context remains available without indexing a string"
+    assert_equals $'Yes\nNo' "$(question_get_options_lines "$question")" "Native text options are preserved"
+    assert_equals '' "$(question_get_recommended "$question")" "Text context without a recommendation is valid"
+
+    info=$(printf '%s' "$info" | jq '.detected_at="a later poll"')
+    queue_question session-native "$info" owner/repo || return 1
+    assert_equals 1 "$(load_questions_queue | jq length)" "Repeated polls of the same native question do not duplicate it"
+
+    info=$(format_wait_info agent_question_text 'Should I fix B?' $'Yes\nNo') || return 1
+    queue_question session-native "$info" owner/repo || return 1
+    loaded=$(load_questions_queue)
+    second_id=$(printf '%s' "$loaded" | jq -r '.[1].id')
+    assert_equals 2 "$(printf '%s' "$loaded" | jq length)" "A distinct equal-length question remains visible"
+    assert_not_equals "$first_id" "$second_id" "Question IDs bind content instead of length"
+    queue_question session-other "$info" owner/other || return 1
+    assert_equals 3 "$(load_questions_queue | jq length)" "The same question in another session is routed separately"
+
+    info='{"reason":"ask_user_question","context":{"tool_use_id":"tool-question-1","questions":[{"question":"Which fix?","options":[{"label":"Minimal"},{"label":"Full"}],"recommended":"Minimal"}]}}'
+    queue_question session-structured "$info" owner/repo || return 1
+    question=$(load_questions_queue | jq -c '.[3]')
+    assert_equals tool-question-1 "$(printf '%s' "$question" | jq -r '.source_id')" "Structured source identity is preserved without an appended brace"
+    assert_equals 'Which fix?' "$(question_get_prompt "$question")" "Structured questions retain their prompt"
+    assert_equals Minimal "$(question_get_recommended "$question")" "Structured recommendations survive normalization"
+}
+
+test_question_ids_scope_provider_identity_to_one_session() {
+    setup_question_test
+    local info first second loaded QUESTION_TEST_SEND_EXIT=0
+    info='{"reason":"ask_user_question","context":{"tool_use_id":"shared-tool-id","questions":[{"question":"Proceed with the fix?","options":[{"label":"Yes"},{"label":"No"}]}]}}'
+    queue_question session-one "$info" owner/one || return 1
+    queue_question session-two "$info" owner/two || return 1
+    loaded=$(load_questions_queue)
+    first=$(get_question_at_index "$loaded" 0)
+    second=$(get_question_at_index "$loaded" 1)
+    assert_equals 2 "$(printf '%s' "$loaded" | jq length)" "Both sessions retain their question with the same provider ID"
+    assert_not_equals "$(question_get_id "$first")" "$(question_get_id "$second")" "Stored IDs uniquely identify each session's question"
+    assert_equals shared-tool-id "$(printf '%s' "$first" | jq -r '.source_id')" "The provider identity remains available for inspection"
+
+    send_question_answer "$first" Yes || return 1
+    loaded=$(load_questions_queue)
+    assert_equals answered "$(printf '%s' "$loaded" | jq -r '.[] | select(.session_id=="session-one") | .status')" "Answering one session records its delivery"
+    assert_equals pending "$(printf '%s' "$loaded" | jq -r '.[] | select(.session_id=="session-two") | .status')" "The other session's identically named question remains pending"
+    assert_equals $'session-one\tYes' "$(cat "$TEST_DIR/deliveries")" "Only the selected session receives the answer"
+}
+
+test_question_ids_include_every_question_in_group() {
+    setup_question_test
+    local info first_id second_id
+    info='{"questions":[{"prompt":"Apply the fix?","options":["Yes","No"]},{"prompt":"Enable logs?","options":["Yes","No"]}]}'
+    queue_question session-group "$info" owner/group || return 1
+    first_id=$(load_questions_queue | jq -r '.[0].id')
+    info='{"questions":[{"prompt":"Apply the fix?","options":["Yes","No"]},{"prompt":"Enable cache?","options":["Yes","No"]}]}'
+    queue_question session-group "$info" owner/group || return 1
+    second_id=$(load_questions_queue | jq -r '.[1].id')
+    assert_equals 2 "$(load_questions_queue | jq length)" "Changing a later grouped question does not hide it behind the unchanged first question"
+    assert_not_equals "$first_id" "$second_id" "The fallback identity binds the complete questions array"
+}
+
+test_question_delivery_confirmation_and_retry() {
+    setup_question_test
+    local question rc=0 QUESTION_TEST_SEND_EXIT=42
+    question=$(create_test_question q-delivery session-delivery)
+    write_questions_queue "[$question]" || return 1
+
+    send_question_answer "$question" Yes || rc=$?
+    assert_equals 42 "$rc" "An unconfirmed send retains the driver failure"
+    assert_equals pending "$(load_questions_queue | jq -r '.[0].status')" "A rejected answer stays pending"
+    assert_equals null "$(load_questions_queue | jq -r '.[0].answer')" "A rejected answer is not recorded as delivered"
+
+    QUESTION_TEST_SEND_EXIT=0
+    send_question_answer "$question" Yes || return 1
+    assert_equals answered "$(load_questions_queue | jq -r '.[0].status')" "A confirmed retry records the answer"
+    assert_equals Yes "$(load_questions_queue | jq -r '.[0].answer')" "The confirmed answer is preserved"
+    assert_equals 2 "$(wc -l < "$TEST_DIR/deliveries" | tr -d ' ')" "Each attempt sends exactly once"
+
+    question=$(printf '%s' "$question" | jq '.session_id=""')
+    assert_fails "Missing session identity refuses delivery" send_question_answer "$question" No
+    assert_equals 2 "$(wc -l < "$TEST_DIR/deliveries" | tr -d ' ')" "An invalid question cannot target another session"
+}
+
+test_dashboard_answer_and_template_preserve_refused_questions() {
+    setup_question_test
+    local question rc=0 QUESTION_TEST_SEND_EXIT=42 QUESTION_TEST_ANSWER=Yes
+    local QUESTION_TEST_TEMPLATE='Use the minimal fix'
+    question=$(create_test_question q-dashboard session-dashboard)
+    write_questions_queue "[$question]" || return 1
+
+    dashboard_answer_question "[$question]" 0 || rc=$?
+    assert_equals 42 "$rc" "Dashboard answer returns a rejected delivery"
+    assert_equals pending "$(load_questions_queue | jq -r '.[0].status')" "Dashboard keeps rejected answers visible"
+
+    QUESTION_TEST_SEND_EXIT=0
+    dashboard_answer_question "[$question]" 0 || return 1
+    assert_equals answered "$(load_questions_queue | jq -r '.[0].status')" "Dashboard records a confirmed answer"
+
+    question=$(create_test_question q-template-delivery session-template)
+    write_questions_queue "[$question]" || return 1
+    QUESTION_TEST_SEND_EXIT=42
+    rc=0
+    dashboard_apply_template "[$question]" 0 || rc=$?
+    assert_equals 42 "$rc" "Template delivery failures remain observable"
+    assert_equals pending "$(load_questions_queue | jq -r '.[0].status')" "A refused template does not dismiss the question"
+    QUESTION_TEST_SEND_EXIT=0
+    dashboard_apply_template "[$question]" 0 || return 1
+    assert_equals 'Use the minimal fix' "$(load_questions_queue | jq -r '.[0].answer')" "A confirmed template is recorded as the delivered answer"
+}
+
+test_basic_mode_routes_answer_and_skip() {
+    setup_question_test
+    local question rc=0 QUESTION_TEST_SEND_EXIT=42 GUM_AVAILABLE=false BOLD='' CYAN='' RESET=''
+    question=$(create_test_question q-basic session-basic)
+    write_questions_queue "[$question]" || return 1
+
+    run_with_input $'1\n' basic_mode_loop || rc=$?
+    assert_equals 42 "$rc" "Basic mode propagates a rejected answer"
+    assert_equals pending "$(load_questions_queue | jq -r '.[0].status')" "Basic mode leaves a rejected answer pending"
+    QUESTION_TEST_SEND_EXIT=0
+    run_with_input $'1\n' basic_mode_loop || return 1
+    assert_equals answered "$(load_questions_queue | jq -r '.[0].status')" "The real basic selection loop delivers and records an answer"
+
+    question=$(create_test_question q-basic-skip session-basic)
+    write_questions_queue "[$question]" || return 1
+    run_with_input $'3\n' basic_mode_loop || return 1
+    assert_equals skipped "$(load_questions_queue | jq -r '.[0].status')" "A confirmed basic Skip dismisses the question"
+    assert_equals $'session-basic\tskip' "$(tail -n 1 "$TEST_DIR/deliveries")" "Skip tells the waiting agent to continue"
+}
+
+test_dashboard_skip_preserves_failed_deliveries() {
+    setup_question_test
+    local q1 q2 rc=0 QUESTION_TEST_SEND_EXIT=42
+    q1=$(create_test_question q-skip-one session-one)
+    q2=$(create_test_question q-skip-two session-two)
+    write_questions_queue "[$q1,$q2]" || return 1
+
+    dashboard_skip_question "[$q1,$q2]" 0 || rc=$?
+    assert_equals 42 "$rc" "Single Skip propagates delivery failure"
+    assert_equals pending "$(load_questions_queue | jq -r '.[0].status')" "Failed Skip remains visible"
+
+    QUESTION_TEST_SEND_EXIT=0
+    local QUESTION_TEST_FAIL_SESSION=session-one
+    rc=0
+    dashboard_skip_all_questions || rc=$?
+    assert_equals 1 "$rc" "Bulk Skip reports partial delivery failure"
+    assert_equals pending "$(load_questions_queue | jq -r '.[0].status')" "The unconfirmed session remains pending after bulk Skip"
+    assert_equals skipped "$(load_questions_queue | jq -r '.[1].status')" "Confirmed siblings can continue after bulk Skip"
+    assert_equals $'session-two\tskip' "$(tail -n 1 "$TEST_DIR/deliveries")" "Bulk Skip routes each answer to its own session"
+}
+
+test_plain_review_tick_presents_pending_questions() {
+    setup_question_test
+    local info QUESTION_TEST_SEND_EXIT=0 GUM_AVAILABLE=false BOLD='' CYAN='' RESET=''
+    local ORCH_INITIALIZED=true REVIEW_DASHBOARD=false REVIEW_NON_INTERACTIVE=false
+    local -a ORCH_PENDING_REPOS=()
+    local -A ORCH_ACTIVE_SESSIONS=()
+    info=$(format_wait_info agent_question_text 'Should I fix the bug?' $'Yes\nNo') || return 1
+    queue_question session-plain "$info" owner/repo || return 1
+
+    run_with_input $'1\n' review_orchestration_tick || return 1
+    assert_equals answered "$(load_questions_queue | jq -r '.[0].status')" "Plain interactive review invokes the working basic question UI"
+    assert_equals $'session-plain\tYes' "$(cat "$TEST_DIR/deliveries")" "The ordinary orchestration tick routes the selected answer"
+}
+
 #==============================================================================
 # Run All Tests
 #==============================================================================
@@ -498,6 +698,14 @@ run_test test_question_queue_add
 run_test test_question_queue_context_extraction
 run_test test_question_queue_priority_sort
 run_test test_question_dedup
+run_test test_queue_accepts_native_text_and_distinct_questions
+run_test test_question_ids_scope_provider_identity_to_one_session
+run_test test_question_ids_include_every_question_in_group
+run_test test_question_delivery_confirmation_and_retry
+run_test test_dashboard_answer_and_template_preserve_refused_questions
+run_test test_basic_mode_routes_answer_and_skip
+run_test test_dashboard_skip_preserves_failed_deliveries
+run_test test_plain_review_tick_presents_pending_questions
 
 # Answer routing test
 run_test test_answer_routing
