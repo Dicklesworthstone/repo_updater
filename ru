@@ -6773,6 +6773,20 @@ release_missing_assets() {
     done < <(run_with_input "$manifest" jq -r 'keys[]')
 }
 
+# The caller may lose a draft POST response after GitHub commits it. Require
+# exactly one release at this tag and the random draft title saved before POST.
+release_recover_asset_draft() {
+    local host="$1" endpoint="$2" tag="$3" marker="$4" id
+    [[ "$marker" =~ ^ru-pending-[0-9a-f]{32}$ ]] || return 1
+    id=$(gh api --hostname "$host" --paginate "$endpoint/releases?per_page=100" |
+        jq -ers --arg tag "$tag" --arg marker "$marker" '
+            select(length > 0 and all(.[]; type == "array")) | add | map(select(.tag_name == $tag)) |
+            select(length == 1) | .[0] | select(.draft == true and .name == $marker) |
+            .id | tostring | select(test("^[1-9][0-9]*$"))') || return 1
+    gh api --hostname "$host" "$endpoint/releases/$id" | jq -ec --argjson id "$id" --arg tag "$tag" --arg marker "$marker" '
+        select(.id == $id and .tag_name == $tag and .draft == true and .name == $marker)'
+}
+
 # Create an asset-bearing release as a draft. Pin its numeric ID before
 # uploads. Existing published releases may acquire missing assets. Only a
 # draft ru created for this release may be published.
@@ -6780,20 +6794,27 @@ release_publish_assets() (
     local repo_path="$1" tag="$2" title="$3" body="$4" manifest="$5" state_file="$6"
     local identity="$7" head="$8" repo="$9" object="${10}"
     local host="${repo%%/*}" endpoint="repos/${repo#*/}" id release owned=false name draft upload missing path digest tmp encoded
+    local marker intended nonce
     local -a notes=(-f "body=$body")
     [[ -n "$body" ]] || notes=(-F generate_release_notes=true)
     release_verify_github_tag "$repo" "$tag" "$object" || return 1
     id=$(jq -r '.asset_release_id // empty' "$state_file") || return 1
+    marker=$(jq -r '.asset_draft_marker // empty' "$state_file") || return 1
+    if [[ -n "$marker" ]]; then
+        intended=$(jq -er '.asset_draft_title' "$state_file") || return 1
+        [[ "$intended" == "$title" ]] || { log_error "The intended release title changed during draft publication"; return 1; }
+    fi
     if [[ -n "$id" ]]; then
         [[ "$id" =~ ^[1-9][0-9]*$ ]] || return 1
         release=$(gh api --hostname "$host" "$endpoint/releases/$id") || return 1
         owned=$(jq -r '.owns_asset_draft // false' "$state_file") || return 1
     else
         if jq -e '.asset_draft_creating' "$state_file" >/dev/null; then
-            log_error "Draft creation was interrupted before its identity was recorded; inspect release $tag"
-            return 1
-        fi
-        if release=$(gh api --hostname "$host" "$endpoint/releases/tags/$tag" 2>&1); then
+            release=$(release_recover_asset_draft "$host" "$endpoint" "$tag" "$marker") || {
+                log_error "Cannot identify a unique owned draft for $tag after interrupted creation"; return 1
+            }
+            owned=true
+        elif release=$(gh api --hostname "$host" "$endpoint/releases/tags/$tag" 2>&1); then
             run_with_input "$release" jq -e '.draft == false' >/dev/null || {
                 log_error "Refusing to modify an existing draft for $tag"; return 1
             }
@@ -6808,11 +6829,15 @@ release_publish_assets() (
                 log_error "Cannot confirm that $tag is available for a new draft"; return 1
             }
             release_check_sweep_checkout "$repo_path" "$head" "$identity" || return 1
-            release_state_set "$state_file" '.asset_draft_creating = true' || return 1
+            nonce=$(od -An -N16 -tx1 /dev/urandom | tr -d '[:space:]') || return 1
+            [[ "$nonce" =~ ^[0-9a-f]{32}$ ]] || return 1
+            marker="ru-pending-$nonce"
+            release_state_set "$state_file" '.asset_draft_creating = true | .asset_draft_marker = $marker | .asset_draft_title = $title' \
+                --arg marker "$marker" --arg title "$title" || return 1
             release=$(gh api --hostname "$host" -X POST "$endpoint/releases" -f "tag_name=$tag" \
-                -f "name=$title" -F draft=true "${notes[@]}") || return 1
+                -f "name=$marker" -F draft=true "${notes[@]}") || return 1
             owned=true
-            run_with_input "$release" jq -e '.draft == true' >/dev/null || return 1
+            run_with_input "$release" jq -e --arg marker "$marker" '.draft == true and .name == $marker' >/dev/null || return 1
         else
             log_error "Cannot inspect the GitHub release for $tag: $release"; return 1
         fi
@@ -6824,6 +6849,11 @@ release_publish_assets() (
     draft=$(run_with_input "$release" jq -er --argjson id "$id" --arg tag "$tag" \
         'select(.id == $id and .tag_name == $tag and (.draft | type == "boolean")) | .draft | tostring') || return 1
     [[ "$draft" == false || "$owned" == true ]] || { log_error "The recorded release is now an unrelated draft"; return 1; }
+    if [[ "$draft" == true && -n "$marker" ]]; then
+        run_with_input "$release" jq -e --arg marker "$marker" '.name == $marker' >/dev/null || {
+            log_error "The recorded draft was renamed; preserving it for inspection"; return 1
+        }
+    fi
     upload=$(run_with_input "$release" jq -er '.upload_url | split("{")[0]') || return 1
     case "$upload" in
         "https://uploads.$host/"*|"https://$host/"*|"https://api.$host/"*) ;;
@@ -6853,10 +6883,17 @@ release_publish_assets() (
     release_verify_github_tag "$repo" "$tag" "$object" || return 1
     if [[ "$draft" == true ]]; then
         release_check_sweep_checkout "$repo_path" "$head" "$identity" || return 1
-        gh api --hostname "$host" -X PATCH "$endpoint/releases/$id" -F draft=false >/dev/null || return 1
+        local -a publish=(-F draft=false)
+        if [[ -n "$marker" ]]; then
+            gh api --hostname "$host" "$endpoint/releases/$id" | jq -e --argjson id "$id" --arg tag "$tag" --arg marker "$marker" \
+                '.id == $id and .tag_name == $tag and .draft == true and .name == $marker' >/dev/null || return 1
+            publish+=(-f "name=$title")
+        fi
+        gh api --hostname "$host" -X PATCH "$endpoint/releases/$id" "${publish[@]}" >/dev/null || return 1
     fi
-    gh api --hostname "$host" "$endpoint/releases/$id" | jq -er --arg tag "$tag" --argjson id "$id" \
-        'select(.id == $id and .draft == false and .tag_name == $tag) | .html_url | select(type == "string" and length > 0)'
+    gh api --hostname "$host" "$endpoint/releases/$id" | jq -er --arg tag "$tag" --argjson id "$id" --arg marker "$marker" --arg title "$title" \
+        'select(.id == $id and .draft == false and .tag_name == $tag and ($marker == "" or .name == $title)) |
+        .html_url | select(type == "string" and length > 0)'
 )
 
 # Create the GitHub release for a published tag, or find the one an earlier
