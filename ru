@@ -1142,6 +1142,18 @@ _dep_update_evidence_file() {
     git --literal-pathspecs -C "$repo" ls-files --error-unmatch -- "$original" >/dev/null 2>&1
 }
 
+# npm gives a root shrinkwrap precedence over package-lock.json.
+_dep_update_npm_lock_path() {
+    local repo="$1" selection
+    selection=$(_resolve_node_manager "$repo") || return 1
+    [[ "${selection%%$'\t'*}" == npm ]] || return 1
+    if [[ -e "$repo/npm-shrinkwrap.json" || -L "$repo/npm-shrinkwrap.json" ]]; then
+        printf 'npm-shrinkwrap.json\n'
+    else
+        printf 'package-lock.json\n'
+    fi
+}
+
 # Usage: dep_update_snapshot <repo> <single dependency JSON>
 # Native readers inherit the session deadline. They must not rewrite files.
 dep_update_snapshot() {
@@ -1158,7 +1170,13 @@ dep_update_snapshot() {
     name=$(printf '%s\n' "$request" | jq -r '.name') || return 3
     repo=$(cd "$repo" && pwd -P) || { _dep_update_evidence_error "$manager" "$name" invalid_repo "Dependency repository is unavailable"; return 3; }
     case "$manager" in
-        npm) manifest_path=package.json; lock_path="package-lock.json" ;;
+        npm)
+            if ! lock_path=$(_dep_update_npm_lock_path "$repo"); then
+                _dep_update_evidence_error npm "$name" unsupported_update "Cannot verify a root npm project with conflicting or invalid package manager evidence"
+                return 3
+            fi
+            manifest_path=package.json
+            ;;
         cargo) manifest_path=Cargo.toml; lock_path=Cargo.lock ;;
         go) manifest_path=go.mod; lock_path=go.sum ;;
         composer) manifest_path=composer.json; lock_path=composer.lock ;;
@@ -1179,13 +1197,8 @@ dep_update_snapshot() {
     files=$(jq -cn --arg manifest "$manifest_path" --arg lock "$lock_path" '[$manifest,$lock]') || return 3
     case "$manager" in
         npm)
-            if [[ -e "$repo/npm-shrinkwrap.json" || -L "$repo/npm-shrinkwrap.json" ||
-                  -e "$repo/yarn.lock" || -L "$repo/yarn.lock" || -e "$repo/pnpm-lock.yaml" || -L "$repo/pnpm-lock.yaml" ]]; then
-                _dep_update_evidence_error "$manager" "$name" unsupported_update "Alternate npm lockfiles need their own evidence adapter"
-                return 3
-            fi
             manifest=$(jq -cse 'if length == 1 and (.[0] | type == "object") then .[0] else error("Invalid package.json") end' "$repo/package.json") || return 3
-            lock=$(jq -cse 'if length == 1 and (.[0] | type == "object") then .[0] else error("Invalid package lock") end' "$repo/package-lock.json") || return 3
+            lock=$(jq -cse 'if length == 1 and (.[0] | type == "object") then .[0] else error("Invalid npm lockfile") end' "$repo/$lock_path") || return 3
             native=$(cd "$repo" && npm ls --package-lock-only --depth=0 --json --ignore-scripts \
                 --include=dev --include=optional --include=peer --workspaces=false --global=false) || rc=$?
             if [[ "$rc" -ne 0 ]] || ! native=$(printf '%s\n' "$native" | jq -cse '
@@ -3733,11 +3746,15 @@ dep_update_go_workspace_safe() {
 }
 
 dep_update_repo_matches() {
-    local path="$1" head="$2" ref="$3" root untracked state state_path
+    local path="$1" head="$2" ref="$3" expected_npm_lock="${4:-}" root untracked state state_path
     dep_update_git_environment_safe || return 1
     root=$(git -C "$path" rev-parse --show-toplevel) || return 1
     root=$(cd "$root" && pwd -P) || return 1
     [[ "$root" == "$path" ]] || return 1
+    if [[ -n "$expected_npm_lock" ]]; then
+        [[ "$(_dep_update_npm_lock_path "$path")" == "$expected_npm_lock" ]] &&
+            _dep_update_evidence_file "$path" "$expected_npm_lock" || return 1
+    fi
     [[ "$(git -C "$path" rev-parse --verify HEAD)" == "$head" ]] || return 1
     [[ "$(git -C "$path" symbolic-ref --quiet HEAD)" == "$ref" ]] || return 1
     git -C "$path" diff --quiet --exit-code -- >/dev/null || return 1
@@ -3789,14 +3806,14 @@ dep_update_clone_attempt() {
 # Only the single host-created, tested candidate may advance the original branch.
 # Fast-forward merge preserves unrelated work; never reset or clean the source.
 dep_update_promote_candidate() {
-    local repo="$1" before="$2" ref="$3" candidate_repo="$4" candidate="$5"
-    dep_update_repo_matches "$repo" "$before" "$ref" || return 1
+    local repo="$1" before="$2" ref="$3" candidate_repo="$4" candidate="$5" npm_lock="${6:-}"
+    dep_update_repo_matches "$repo" "$before" "$ref" "$npm_lock" || return 1
     [[ "$(git -C "$candidate_repo" rev-parse "$candidate^@")" == "$before" ]] || return 1
     git -c protocol.file.allow=always -C "$repo" fetch --quiet --no-tags --no-write-fetch-head \
         "$candidate_repo" "$candidate" || return 1
-    dep_update_repo_matches "$repo" "$before" "$ref" || return 1
+    dep_update_repo_matches "$repo" "$before" "$ref" "$npm_lock" || return 1
     git -c merge.autoStash=false -C "$repo" merge --ff-only --no-edit "$candidate" || return 1
-    dep_update_repo_matches "$repo" "$candidate" "$ref"
+    dep_update_repo_matches "$repo" "$candidate" "$ref" "$npm_lock"
 }
 
 # One isolated attempt and authoritative receipt per request. All expensive
@@ -3805,7 +3822,7 @@ dep_update_promote_candidate() {
 run_dep_update_transactions() {
     (
     local repo="$1" plan="$2" test_command="$3" timeout_seconds="$4" agent="$5" no_push="$6" max_attempts="$7"
-    local started=$SECONDS deadline count requests evidence head ref initial_head common lock target=null
+    local started=$SECONDS deadline count requests evidence head ref initial_head common lock target=null npm_lock=""
     local status=success result_exit=0 publication=not_requested error="" error_code=repository_preflight_failed records='[]' updated_count=0
     local request ordinal=0 attempt candidate_repo prompt single_plan session session_exit remaining candidate record dep_status operation_exit
     if [[ ! "$timeout_seconds" =~ ^[1-9][0-9]*$ || ${#timeout_seconds} -gt 5 || "$timeout_seconds" -gt 86400 ||
@@ -3856,6 +3873,14 @@ run_dep_update_transactions() {
             trap 'rmdir "$lock" 2>/dev/null || true' EXIT
         fi
     fi
+    # The isolated clone omits ignored files. Check the original checkout's
+    # authoritative npm lock before cloning and bind promotion to that path.
+    if [[ -z "$error" ]] && run_with_input "$requests" jq -e 'any(.[]; .manager == "npm")' >/dev/null; then
+        if ! npm_lock=$(_dep_update_npm_lock_path "$repo") || ! _dep_update_evidence_file "$repo" "$npm_lock"; then
+            error='The original checkout must select a tracked npm lockfile reproducible in an isolated clone'
+            error_code=unsupported_update
+        fi
+    fi
     if [[ -z "$error" ]] && run_with_input "$requests" jq -e 'any(.[]; .manager == "go")' >/dev/null; then
         operation_exit=0
         run_inherited_ai_deadline "$deadline" "$evidence/go-workspace.stdout" "$evidence/go-workspace.stderr" \
@@ -3888,7 +3913,7 @@ run_dep_update_transactions() {
                 records=$(run_with_input "$records" jq -c --argjson record "$record" '. + [$record]') || return 2
                 continue
             fi
-            if ! dep_update_repo_matches "$repo" "$head" "$ref" ||
+            if ! dep_update_repo_matches "$repo" "$head" "$ref" "$npm_lock" ||
                { [[ "$no_push" == false ]] && [[ "$(get_commit_publication_target "$repo")" != "$target" ]]; }; then
                 status=failed; result_exit=1; error='Original repository or publication destination changed during dependency updates'
                 record=$(run_with_input "$request" jq -c --arg error "$error" '. + {status:"unverified",error_code:"repository_changed",error:$error,actual_version:null}') || return 2
@@ -3936,7 +3961,7 @@ run_dep_update_transactions() {
                     operation_exit=1
                 else
                     run_inherited_ai_deadline "$deadline" "$attempt/promotion.stdout" "$attempt/promotion.stderr" \
-                        dep_update_promote_candidate "$repo" "$head" "$ref" "$candidate_repo" "$candidate" || operation_exit=$?
+                        dep_update_promote_candidate "$repo" "$head" "$ref" "$candidate_repo" "$candidate" "$npm_lock" || operation_exit=$?
                 fi
                 if [[ "$operation_exit" -eq 0 ]]; then
                     head="$candidate"
@@ -3970,7 +3995,7 @@ run_dep_update_transactions() {
     fi
     if [[ "$updated_count" -gt 0 && "$no_push" == false && "$status" != timeout ]]; then
         operation_exit=0
-        if ! dep_update_repo_matches "$repo" "$head" "$ref"; then
+        if ! dep_update_repo_matches "$repo" "$head" "$ref" "$npm_lock"; then
             operation_exit=1
         else
             run_inherited_ai_deadline "$deadline" "$evidence/publication.stdout" "$evidence/publication.stderr" \
@@ -3994,7 +4019,7 @@ run_dep_update_transactions() {
         observed_head=$(git -C "$repo" rev-parse --verify HEAD) || observed_head=""
         observed_ref=$(git -C "$repo" symbolic-ref --quiet HEAD) || observed_ref=""
     fi
-    if dep_update_repo_matches "$repo" "$head" "$ref"; then final_state_verified=true;
+    if dep_update_repo_matches "$repo" "$head" "$ref" "$npm_lock"; then final_state_verified=true;
     elif [[ "$result_exit" -eq 0 ]]; then
         status=failed; result_exit=1; error='Original repository changed after its last verified update'
     fi

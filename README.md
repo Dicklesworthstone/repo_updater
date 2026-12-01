@@ -2828,7 +2828,7 @@ standalone Python requirements files with exact pins.
 
 | Manager | Detection Files | Discovery |
 |---------|-----------------|-----------|
-| npm | `package.json`, `package-lock.json` | `npm outdated --json` |
+| npm | `package.json`, `npm-shrinkwrap.json`, `package-lock.json` | `npm outdated --json` |
 | cargo | `Cargo.toml` | `cargo outdated --workspace --root-deps-only --format json` |
 | go | `go.mod` | `go list -m -u -json all` |
 | composer | `composer.json` | `composer outdated --format=json` |
@@ -2873,7 +2873,7 @@ gate callers retain the existing general detection precedence.
 
 Node projects select a manager through `packageManager`, the manager named in
 `devEngines.packageManager`, or root manager files such as `yarn.lock`,
-`pnpm-lock.yaml`, and `package-lock.json`. Conflicting declarations or lockfiles
+`pnpm-lock.yaml`, `npm-shrinkwrap.json`, and `package-lock.json`. Conflicting declarations or lockfiles
 produce a failed scan. A standalone `package.json` with no manager declaration
 defaults to npm. Yarn and Bun are detected but cannot yet produce a
 verified dependency preview.
@@ -2909,7 +2909,7 @@ Discovery support and automatic update verification are separate contracts:
 
 | Manager | Automatically verifiable update scope |
 |---------|---------------------------------------|
-| npm | One root project with tracked `package.json` and v2/v3 `package-lock.json`; no workspaces, shrinkwrap, alternate lockfiles, aliases or linked direct dependencies. Native lock validation and physical installed `package.json` must agree on the requested name/version. |
+| npm | One root project with tracked `package.json` and a tracked v2/v3 npm lockfile. A root `npm-shrinkwrap.json` takes precedence over `package-lock.json`. The selected lockfile must be tracked in the original checkout and still active at promotion. Updates leave any inactive lockfile untouched. Native lock validation and the installed package must agree on the requested name and version. Workspaces, competing managers, aliases and linked direct dependencies are unsupported. |
 | Cargo | A direct member/kind/platform dependency resolved by `cargo metadata --locked --offline`. Only lockfile updates within existing manifest requirements are accepted; tracked Cargo manifests stay unchanged. The required resolution must already be available to the offline reader. |
 | Go | A root module with tracked `go.mod` and `go.sum`, an unambiguous native read-only module graph, and target archive/module checksums. Workspaces and replacement-based resolutions require manual handling. |
 | Composer | One direct locked package with native manifest/lock validation and the standard `vendor` layout. Installed package metadata must agree with the requested package and locked version. |

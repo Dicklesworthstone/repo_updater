@@ -383,6 +383,10 @@ create_ai_cli_fixture() {
                 .["node_modules/transitive-" + ($i|tostring)] = {version:"1.2.3",integrity:"sha512-fixture"}))' \
                 "$repo_path/package-lock.json" > "$env_root/large-lock.json" || return 1
             cp "$env_root/large-lock.json" "$repo_path/package-lock.json" || return 1
+        elif [[ "${2:-}" == shrinkwrap ]]; then
+            cp "$repo_path/package-lock.json" "$repo_path/npm-shrinkwrap.json" || return 1
+            jq '.packages["node_modules/example-package"].version="0.9.0"' \
+                "$repo_path/npm-shrinkwrap.json" > "$repo_path/package-lock.json" || return 1
         fi
         printf 'node_modules/\n' > "$repo_path/.gitignore"
     fi
@@ -418,11 +422,20 @@ if [[ -f "$NTM_MOCK_STATE_FILE.repo" ]]; then
 fi
 if [[ "${1:-}" == --robot-wait=* && " $* " == *' --transition '* &&
       "${NTM_MOCK_SCENARIO:-}" == session_work ]]; then
+    lock=package-lock.json
+    [[ ! -f "$NTM_MOCK_REPO/npm-shrinkwrap.json" ]] || lock=npm-shrinkwrap.json
     jq --arg name "$NTM_MOCK_PACKAGE_NAME" --arg version "$NTM_MOCK_PACKAGE_VERSION" \
         '.packages[""].dependencies[$name]=$version | .packages["node_modules/"+$name].version=$version' \
-        "$NTM_MOCK_REPO/package-lock.json" > "$NTM_MOCK_STATE_FILE.lock" || exit 2
-    cp "$NTM_MOCK_STATE_FILE.lock" "$NTM_MOCK_REPO/package-lock.json" || exit 2
-    git -C "$NTM_MOCK_REPO" add -- package-lock.json || exit 2
+        "$NTM_MOCK_REPO/$lock" > "$NTM_MOCK_STATE_FILE.lock" || exit 2
+    cp "$NTM_MOCK_STATE_FILE.lock" "$NTM_MOCK_REPO/$lock" || exit 2
+    git -C "$NTM_MOCK_REPO" add -- "$lock" || exit 2
+    if [[ -n "${NTM_MOCK_SHADOW_ORIGINAL:-}" ]]; then
+        cp "$NTM_MOCK_SHADOW_ORIGINAL/package-lock.json" "$NTM_MOCK_SHADOW_ORIGINAL/npm-shrinkwrap.json" || exit 2
+    fi
+    if [[ "${NTM_MOCK_EDIT_INACTIVE_LOCK:-false}" == true ]]; then
+        printf '\n' >> "$NTM_MOCK_REPO/package-lock.json"
+        git -C "$NTM_MOCK_REPO" add -- package-lock.json || exit 2
+    fi
 fi
 exec "$(dirname "$0")/ntm.endpoint" "$@"
 DEP_NTM
@@ -451,6 +464,8 @@ TMUX
     cat > "$env_root/controlled-bin/npm" <<'NPM'
 #!/usr/bin/env bash
 set -uo pipefail
+lock=package-lock.json
+[[ ! -f npm-shrinkwrap.json ]] || lock=npm-shrinkwrap.json
 case "${1:-}" in
     outdated)
         [[ "${2:-}" == --json ]] || exit 2
@@ -461,9 +476,9 @@ case "${1:-}" in
         printf '%s\n' '{"example-package":{"current":"1.0.0","wanted":"1.0.1","latest":"1.0.1","type":"dependencies"}}'
         exit 1 ;;
     ls)
-        jq -c '{name:.name,dependencies:{"example-package":{version:.packages["node_modules/example-package"].version}}}' package-lock.json ;;
+        jq -c '{name:.name,dependencies:{"example-package":{version:.packages["node_modules/example-package"].version}}}' "$lock" ;;
     ci)
-        version=$(jq -r '.packages["node_modules/example-package"].version' package-lock.json) || exit 2
+        version=$(jq -r '.packages["node_modules/example-package"].version' "$lock") || exit 2
         mkdir -p node_modules/example-package || exit 2
         jq -cn --arg version "$version" '{name:"example-package",version:$version}' > node_modules/example-package/package.json || exit 2
         pwd -P >> "$NTM_MOCK_STATE_FILE.install" ;;
@@ -746,7 +761,7 @@ test_ai_cli_dry_run_is_read_only() {
 
 test_dep_update_cli_relative_repo_preserves_physical_identity() {
     local env_root repo_path before after rc=0 result session
-    env_root=$(create_ai_cli_fixture dep-update) || return 1
+    env_root=$(create_ai_cli_fixture dep-update shrinkwrap) || return 1
     repo_path="$env_root/projects/repo"
     before=$(git -C "$repo_path" rev-parse HEAD)
     (
@@ -765,10 +780,52 @@ test_dep_update_cli_relative_repo_preserves_physical_identity() {
     assert_equals "$repo_path" "$(jq -r '.repo' <<< "$session")" "Consumer binds the actual physical repository identity"
     assert_equals "$after" "$(jq -r '.dependencies[0].commit' <<< "$session")" "Relative-path consumer preserves the exact actual commit SHA"
     assert_equals "$after" "$(cat "$env_root/ntm.state.tested")" "Relative-path update passes a real host test on the promoted commit"
-    assert_equals 1.0.1 "$(git -C "$repo_path" show HEAD:package-lock.json | jq -r '.packages["node_modules/example-package"].version')" "Relative-path update commits the verified lock version"
+    assert_equals 1.0.1 "$(git -C "$repo_path" show HEAD:npm-shrinkwrap.json | jq -r '.packages["node_modules/example-package"].version')" "Relative-path update commits the verified shrinkwrap version"
+    assert_equals "$(git -C "$repo_path" rev-parse "$before:package-lock.json")" "$(git -C "$repo_path" rev-parse HEAD:package-lock.json)" "The promoted commit preserves the entire inactive package-lock.json"
+    assert_success "The verified receipt identifies exactly the authoritative lock and manifest" jq -e \
+        '.data.results[0].dependencies[0] | (.changed_paths | sort) == ["npm-shrinkwrap.json","package.json"] and (.after_files | keys) == ["npm-shrinkwrap.json","package.json"]' "$env_root/cli.stdout"
     assert_equals true "$(jq -r '.publication.no_push' <<< "$session")" "Relative-path consumer preserves explicit no-push evidence"
     assert_equals "$before" "$(git -C "$env_root/receiver.git" rev-parse refs/heads/main)" "Relative-path no-push preserves the actual receiver"
     assert_not_contains "$(cat "$env_root/git.trace")" ' push ' "Relative-path no-push invokes no host Git push"
+}
+
+test_dep_update_cli_shrinkwrap_rejects_inactive_lock_edit() {
+    local env_root repo_path before rc=0
+    env_root=$(create_ai_cli_fixture dep-update shrinkwrap) || return 1
+    repo_path="$env_root/projects/repo"
+    before=$(git -C "$repo_path" rev-parse HEAD) || return 1
+    NTM_MOCK_EDIT_INACTIVE_LOCK=true run_ai_cli_fixture "$env_root" dep-update session_work false --no-push || rc=$?
+    assert_equals 1 "$rc" "Editing the inactive package lock blocks promotion even after a correct shrinkwrap update"
+    assert_success "The receipt records the unauthorized changed path" jq -e \
+        '.data.results[0].dependencies[0] | .error_code=="unexpected_changes" and (.changed_paths | index("package-lock.json") != null)' "$env_root/cli.stdout"
+    assert_equals "$before" "$(git -C "$repo_path" rev-parse HEAD)" "The original commit survives the rejected update"
+}
+
+test_dep_update_cli_refuses_original_ignored_shrinkwrap() {
+    local timing env_root repo before rc
+    for timing in preflight promotion; do
+        env_root=$(create_ai_cli_fixture dep-update) || return 1
+        repo="$env_root/projects/repo"
+        before=$(git -C "$repo" rev-parse HEAD) || return 1
+        printf 'npm-shrinkwrap.json\n' >> "$repo/.git/info/exclude" || return 1
+        rc=0
+        if [[ "$timing" == preflight ]]; then
+            cp "$repo/package-lock.json" "$repo/npm-shrinkwrap.json" || return 1
+            run_ai_cli_fixture "$env_root" dep-update session_work false --no-push || rc=$?
+            assert_file_not_exists "$env_root/ntm.args" "A clean original checkout with an ignored active lock cannot launch an agent"
+            assert_success "Preflight reports the untracked active lock" jq -e \
+                '.data.results[0].dependencies[0].error_code=="unsupported_update"' "$env_root/cli.stdout"
+        else
+            NTM_MOCK_SHADOW_ORIGINAL="$repo" run_ai_cli_fixture "$env_root" dep-update session_work false --no-push || rc=$?
+            assert_file_exists "$env_root/ntm.state.tested" "The candidate passed its host test before promotion"
+            assert_success "A new ignored shrinkwrap blocks promotion of the previously verified package lock" jq -e \
+                '.data.results[0].dependencies[0].error_code=="promotion_failed"' "$env_root/cli.stdout"
+        fi
+        assert_equals 1 "$rc" "An ignored active lock at $timing prevents update success"
+        assert_equals "$before" "$(git -C "$repo" rev-parse HEAD)" "No update reaches the original branch at $timing"
+        assert_equals "" "$(git -C "$repo" status --porcelain)" "Git cleanliness alone would have missed the shadow lock at $timing"
+        assert_file_exists "$repo/npm-shrinkwrap.json" "The local ignored lock survives $timing"
+    done
 }
 
 test_dep_update_cli_configured_repo_uses_verified_transactions() {
@@ -932,6 +989,8 @@ run_test test_dep_update_cli_common_results
 run_test test_ai_cli_host_publication_success_and_refusal
 run_test test_ai_cli_dry_run_is_read_only
 run_test test_dep_update_cli_relative_repo_preserves_physical_identity
+run_test test_dep_update_cli_shrinkwrap_rejects_inactive_lock_edit
+run_test test_dep_update_cli_refuses_original_ignored_shrinkwrap
 run_test test_dep_update_cli_configured_repo_uses_verified_transactions
 run_test test_ai_sync_cli_validates_agent_timeout_and_blocks_pane_push
 run_test test_dep_update_cli_validates_options_unsupported_managers_and_missing_jq

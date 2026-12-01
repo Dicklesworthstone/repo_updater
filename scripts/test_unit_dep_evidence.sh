@@ -95,6 +95,51 @@ test_dep_evidence_npm() {
     printf '%s\n' "$after" > "$root/after.json"
 }
 
+test_dep_evidence_npm_shrinkwrap() {
+    local root version format repo request baseline before after result rc
+    root=$(mktemp -d /tmp/ru-dep-shrinkwrap.XXXXXX) || return 1
+    mkdir "$root/package" || return 1
+    local npm_config_cache="$root/cache" npm_config_offline=true npm_config_audit=false npm_config_fund=false
+    export npm_config_cache npm_config_offline npm_config_audit npm_config_fund
+    for version in 1.0.0 1.1.0; do
+        printf '{"name":"alpha","version":"%s"}\n' "$version" > "$root/package/package.json"
+        (cd "$root/package" && npm pack --ignore-scripts --pack-destination "$root") >/dev/null || return 1
+    done
+    request='{"manager":"npm","name":"alpha","current":"1.0.0","latest":"1.1.0"}'
+    for format in 2 3; do
+        repo="$root/v$format"
+        mkdir "$repo" || return 1
+        printf '%s\n' '{"name":"consumer","version":"1.0.0","private":true}' > "$repo/package.json"
+        (cd "$repo" && npm install --ignore-scripts --package-lock-only --lockfile-version="$format" ../alpha-1.0.0.tgz) >/dev/null || return 1
+        evidence_git_init "$repo" || return 1
+        baseline=$(dep_update_snapshot "$repo" "$request") || return 1
+        cp "$repo/package-lock.json" "$repo/npm-shrinkwrap.json" || return 1
+        rc=0; result=$(dep_update_snapshot "$repo" "$request") || rc=$?
+        assert_equals 3 "$rc" "v$format refuses untracked shrinkwrap shadowing a tracked package lock"
+        git -C "$repo" add npm-shrinkwrap.json || return 1
+        before=$(dep_update_snapshot "$repo" "$request") || return 1
+        evidence_json_assert "$before" '.lockfile_path=="npm-shrinkwrap.json" and .files==["package.json","npm-shrinkwrap.json"] and .actual_version=="1.0.0"' "v$format shrinkwrap owns the update when both locks exist"
+        (cd "$repo" && npm install --ignore-scripts --package-lock-only --lockfile-version="$format" ../alpha-1.1.0.tgz) >/dev/null || return 1
+        assert_equals "$format" "$(jq -r .lockfileVersion "$repo/npm-shrinkwrap.json")" "npm produced the requested v$format shrinkwrap"
+        assert_equals 1.0.0 "$(jq -r '.packages["node_modules/alpha"].version' "$repo/package-lock.json")" "The inactive v$format package lock still specifies the old version"
+        after=$(dep_update_snapshot "$repo" "$request") || return 1
+        result=$(dep_update_verify "$before" "$after" "$request") || return 1
+        evidence_json_assert "$result" '.status=="success" and .actual_version=="1.1.0" and .lockfile_changed and .after_files["npm-shrinkwrap.json"]!=null' "Native v$format resolution verifies the updated shrinkwrap"
+        rc=0; result=$(dep_update_verify "$baseline" "$after" "$request") || rc=$?
+        assert_not_equals 0 "$rc" "An update cannot migrate a package lock to a v$format shrinkwrap"
+        evidence_json_assert "$result" '.error_code=="invalid_snapshot"' "Lock path migration invalidates the snapshot pair"
+        (cd "$repo" && npm ci --ignore-scripts) >/dev/null || return 1
+        result=$(dep_update_verify_installed "$repo" "$request" "$after") || return 1
+        evidence_json_assert "$result" '.installed and .actual_version=="1.1.0"' "Offline npm ci physically installed the v$format shrinkwrap target"
+        printf '%s\n' '{"name":"alpha","version":"1.0.0"}' > "$repo/node_modules/alpha/package.json"
+        rc=0; result=$(dep_update_verify_installed "$repo" "$request" "$after") || rc=$?
+        assert_equals 3 "$rc" "A stale installed package cannot satisfy the v$format shrinkwrap"
+        printf '%s\n' 'competing lock' > "$repo/bun.lock"
+        rc=0; result=$(dep_update_snapshot "$repo" "$request") || rc=$?
+        assert_equals 3 "$rc" "Competing manager evidence blocks npm shrinkwrap updates"
+    done
+}
+
 test_dep_evidence_reader_mutation() {
     local root repo request result rc
     root=$(mktemp -d /tmp/ru-dep-evidence-mutation.XXXXXX) || return 1
@@ -237,6 +282,7 @@ test_dep_evidence_controlled_composer_go() {
 main() {
     log_suite_start 'Dependency update evidence'
     run_test test_dep_evidence_npm
+    run_test test_dep_evidence_npm_shrinkwrap
     run_test test_dep_evidence_reader_mutation
     run_test test_dep_evidence_native_cargo
     run_test test_dep_evidence_controlled_composer_go
