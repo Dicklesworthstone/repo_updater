@@ -718,6 +718,57 @@ test_sync_pinned_tag_is_stable() {
     e2e_cleanup
 }
 
+test_sync_pinned_tag_requires_origin_identity() {
+    sync_test_setup
+    create_test_remote pins stale-tag 2
+    local remote="${REMOTE_REGISTRY[pins/stale-tag]}" clone="$RU_PROJECTS_DIR/stale-tag" before tag status_json rc
+    before=$(git -C "$remote" rev-parse HEAD^)
+    git -C "$remote" tag -a release -m original "$before"
+    tag=$(git -C "$remote" rev-parse refs/tags/release)
+    configure_ru_repos pins/stale-tag@release
+    sync_test_finalize_mock
+    run_ru_sync --json
+    assert_equals 0 "$RU_EXIT_CODE" "Annotated tag pin is cloned"
+    # Move the original tag to a recovery name on the disposable remote.
+    git -C "$remote" update-ref refs/tags/saved-release "$tag"
+    git -C "$remote" update-ref -d refs/tags/release "$tag"
+    run_ru_sync --json
+    assert_equals 1 "$RU_EXIT_CODE" "A deleted origin tag cannot certify a detached clone"
+    assert_equals 1 "$(jq -r '.data.summary.failed' <<< "$RU_STDOUT")" "Stale tag is reported as a failed sync"
+    assert_file_exists "$XDG_STATE_HOME/ru/sync_state.json" "Stale tag keeps a retry checkpoint"
+    rc=0
+    status_json=$("$RU_SCRIPT" status --fetch --json 2>"$E2E_TEMP_DIR/tag-status.stderr") || rc=$?
+    assert_equals 1 "$rc" "Status also fails when the remote tag disappeared"
+    assert_equals fetch_failed "$(jq -r '.data.repos[0].status' <<< "$status_json")" "Status rejects a stale local tag"
+    status_json=$("$RU_SCRIPT" status --no-fetch --json 2>"$E2E_TEMP_DIR/tag-cache.stderr")
+    assert_equals '["current","cached"]' "$(jq -c '.data.repos[0] | [.status,.freshness]' <<< "$status_json")" "Explicit cached mode still reports the local tag"
+    git -C "$remote" tag -a release -m replaced "$before"
+    git -C "$clone" config --add remote.origin.fetch '+refs/tags/*:refs/tags/*'
+    run_ru_sync --resume -j2 --json
+    assert_equals 1 "$RU_EXIT_CODE" "A changed annotation at the identical commit is refused"
+    assert_equals "$tag" "$(git -C "$clone" rev-parse refs/tags/release)" "A forceful custom tag refspec cannot overwrite the local tag"
+    assert_equals "$before" "$(git -C "$clone" rev-parse HEAD)" "Failed revalidation preserves HEAD"
+    git -C "$remote" update-ref refs/tags/release "$tag"
+    run_ru_sync --resume --json
+    assert_equals 0 "$RU_EXIT_CODE" "Restoring the exact tag permits resume"
+    git -C "$remote" branch release HEAD
+    run_ru_sync --json
+    assert_equals 0 "$RU_EXIT_CODE" "A new same-name origin branch takes precedence"
+    assert_equals refs/heads/release "$(git -C "$clone" symbolic-ref HEAD)" "The new branch is checked out"
+    assert_equals "$(git -C "$remote" rev-parse refs/heads/release)" "$(git -C "$clone" rev-parse HEAD)" "Branch selects its own origin commit"
+    git -C "$clone" config --unset-all remote.origin.fetch
+    git -C "$clone" config remote.origin.fetch '+refs/heads/release:refs/remotes/origin/release'
+    git -C "$clone" config remote.origin.tagOpt --no-tags
+    git -C "$remote" tag -a off-list -m hidden "$before"
+    printf '%s\n' pins/stale-tag@off-list > "$XDG_CONFIG_HOME/ru/repos.d/public.txt"
+    run_ru_sync --json
+    assert_equals 0 "$RU_EXIT_CODE" "Exact new tag can be installed with limited refspecs and tag following disabled"
+    assert_equals "$(git -C "$remote" rev-parse refs/tags/off-list)" "$(git -C "$clone" rev-parse refs/tags/off-list)" "New annotated tag object matches origin"
+    assert_equals "$before" "$(git -C "$clone" rev-parse HEAD)" "Narrow-fetch checkout reaches the requested tag commit"
+    e2e_preserve_on_failure
+    e2e_cleanup
+}
+
 test_sync_can_change_a_detached_pin() {
     local parallel remote old_sha new_sha branch config clone preserved
     for parallel in 1 2; do
@@ -1441,6 +1492,7 @@ run_test test_sync_missing_ref_preserves_clone_and_checkpoint
 run_test test_sync_missing_pin_named_like_tracked_file
 run_test test_sync_protects_checkout_before_switching_pins
 run_test test_sync_pinned_tag_is_stable
+run_test test_sync_pinned_tag_requires_origin_identity
 run_test test_sync_native_clone_transports
 run_test test_sync_can_change_a_detached_pin
 run_test test_sync_branch_pin_uses_requested_origin

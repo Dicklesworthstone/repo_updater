@@ -10947,6 +10947,61 @@ repo_is_dirty_excluding_ru() {
     return 1
 }
 
+# Fetch only evidence for the requested pin, keeping a local tag immutable.
+# A cached tag may outlive its remote tag or share a name with a new branch.
+fetch_status_refs() {
+    local repo_path="$1" requested="$2"
+    if [[ -z "$requested" ]]; then
+        run_network_command git -C "$repo_path" fetch --quiet
+        return $?
+    fi
+    local head_ref="refs/heads/$requested" tracking_ref="refs/remotes/origin/$requested" tag_ref="refs/tags/$requested"
+    if ! git -C "$repo_path" show-ref --verify --quiet "$head_ref" &&
+       ! git -C "$repo_path" show-ref --verify --quiet "$tracking_ref"; then
+        local local_tag advertised oid ref remote_tag="" has_branch=false
+        local_tag=$(git -C "$repo_path" rev-parse --verify "$tag_ref" 2>/dev/null) || local_tag=""
+        advertised=$(run_network_command git -C "$repo_path" ls-remote --refs origin "$head_ref" "$tag_ref") || return 1
+        while IFS=$'\t' read -r oid ref; do
+            case "$ref" in
+                "$head_ref") has_branch=true ;;
+                "$tag_ref") remote_tag="$oid" ;;
+            esac
+        done < <(printf '%s\n' "$advertised")
+        if [[ "$has_branch" == false ]]; then
+            # A genuinely unknown name is reported by the existing pin-mismatch
+            # / checkout path. A locally installed tag that vanished is stale.
+            [[ -n "$remote_tag" || -n "$local_tag" ]] || return 0
+            if [[ -z "$local_tag" ]]; then
+                # A single-branch or --no-tags clone may lack an advertised
+                # tag. Fetch to FETCH_HEAD and install exactly the object we
+                # observed, only if the local name is still absent.
+                run_network_command git -C "$repo_path" fetch --quiet --no-tags --refmap= origin "$tag_ref" || return 1
+                [[ "$(git -C "$repo_path" rev-parse --verify FETCH_HEAD)" == "$remote_tag" ]] || return 1
+                git -C "$repo_path" update-ref "$tag_ref" "$remote_tag" "" || return 1
+                local_tag="$remote_tag"
+            fi
+            if [[ "$remote_tag" != "$local_tag" ]]; then
+                log_error "Requested tag $requested is absent from origin or differs from the local tag"
+                return 1
+            fi
+            # Sync checks the safety of the active branch before switching
+            # pins. Refresh its existing origin tracking ref, if any, without
+            # touching tags (even with forceful custom fetch refspecs).
+            local branch source tracking
+            if branch=$(git -C "$repo_path" symbolic-ref --quiet HEAD) &&
+               [[ "$(git -C "$repo_path" config --get "branch.${branch#refs/heads/}.remote")" == origin ]] &&
+               source=$(git -C "$repo_path" config --get "branch.${branch#refs/heads/}.merge") &&
+               tracking=$(git -C "$repo_path" rev-parse --symbolic-full-name '@{u}' 2>/dev/null) &&
+               [[ "$source" == refs/heads/* && "$tracking" == refs/remotes/* ]]; then
+                run_network_command git -C "$repo_path" fetch --quiet --no-tags --refmap= origin "+$source:$tracking"
+                return $?
+            fi
+            return 0
+        fi
+    fi
+    run_network_command git -C "$repo_path" fetch --quiet --no-tags --refmap= origin "+$head_ref:$tracking_ref"
+}
+
 # Get repository status using git plumbing
 # Output fields in order: STATUS, AHEAD, BEHIND, DIRTY, FRESHNESS, BRANCH.
 # Optional third argument: report checkout drift from a configured branch/tag.
@@ -10968,17 +11023,7 @@ get_repo_status() {
     local freshness=cached
     # A failed requested fetch cannot certify cached refs as current.
     if [[ "$do_fetch" == "true" ]]; then
-        local -a fetch_args=(fetch --quiet)
-        if [[ -n "$requested_ref" ]]; then
-            fetch_args+=(origin)
-            if git -C "$repo_path" show-ref --verify --quiet "refs/heads/$requested_ref" ||
-               git -C "$repo_path" show-ref --verify --quiet "refs/remotes/origin/$requested_ref"; then
-                # An explicit refspec also detects a deleted remote branch;
-                # ordinary fetch would leave its stale tracking ref behind.
-                fetch_args+=("+refs/heads/$requested_ref:refs/remotes/origin/$requested_ref")
-            fi
-        fi
-        if run_network_command git -C "$repo_path" "${fetch_args[@]}"; then
+        if fetch_status_refs "$repo_path" "$requested_ref"; then
             freshness=fetched
         else
             freshness=failed
