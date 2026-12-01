@@ -862,6 +862,64 @@ test_workflow_receipt_shell_hook_identity() (
     [[ ! -e "$TEST_TMP/unexpected-hook-evaluation" ]]
 )
 
+test_workflow_receipt_quoted_hook_identity() (
+    # shellcheck disable=SC1090
+    source "$RU_SCRIPT"
+    local AGENT_SWEEP_PUSH_STRATEGY=none AGENT_SWEEP_SECRET_SCAN=warn
+    load_repo_agent_config "$TEST_REPO" || return 1
+    # Use an ignored script with a space, a dollar sign and a semicolon.
+    # Its bytes can change without disturbing HEAD or showing up in git status.
+    local script="$TEST_REPO/.git/check \$file; now"
+    local hook key head dir recorded workflow_receipt workflow_state
+    local version1='#!/bin/sh
+exit 0' version2='#!/bin/sh
+exit 9'
+    printf '%s\n' "$version1" > "$script" && chmod +x "$script" || return 1
+    key=$(agent_sweep_repo_key "$TEST_REPO") || return 1
+    head=$(git -C "$TEST_REPO" rev-parse HEAD) || return 1
+    RUN_ID=quoted-hook
+    RUN_ARTIFACTS_DIR="$TEST_TMP/$RUN_ID"
+    mkdir -p "$RUN_ARTIFACTS_DIR" || return 1
+    git -C "$TEST_REPO" update-ref "refs/agent-sweep/pre-run-$RUN_ID-$key" "$head" || return 1
+    dir=$(setup_repo_artifact_dir "$TEST_REPO") || return 1
+    workflow_receipt="$dir/workflow.json"
+    AGENT_SWEEP_POST_HOOK="env bash -eu -- '.git/check \$file; now' >/dev/null"
+    (cd "$TEST_REPO" && eval "$AGENT_SWEEP_POST_HOOK") || return 1
+    sweep_receipt_open "$workflow_receipt" demo/example "$TEST_REPO" "$key" || return 1
+    sweep_receipt_update '.phase="commit_done" | .commit_head=$head' --arg head "$head" || return 1
+    recorded=$(cat "$workflow_receipt") || return 1
+    printf '%s\n' "$version2" > "$script" || return 1
+    if sweep_receipt_require_clean "$TEST_REPO" "$head" ||
+       sweep_receipt_open "$workflow_receipt" demo/example "$TEST_REPO" "$key"; then
+        echo 'Wrapped, quoted hook changed without invalidating the workflow'
+        return 1
+    fi
+    [[ "$(cat "$workflow_receipt")" == "$recorded" ]] || return 1
+    printf '%s\n' "$version1" > "$script" || return 1
+    sweep_receipt_open "$workflow_receipt" demo/example "$TEST_REPO" "$key" || return 1
+    sweep_receipt_require_clean "$TEST_REPO" "$head" || return 1
+
+    # Every spelling denotes the same file in an actual shell invocation.
+    local expected
+    expected=$(sweep_hook_identity "$TEST_REPO" "$AGENT_SWEEP_POST_HOOK" | git hash-object --stdin) || return 1
+    for hook in "\"./.git/check \\\$file; now\" \"\$TEST_TMP\"" \
+        'command sh .git/check\ \$file\;\ now && true' \
+        ". '.git/check \$file; now'" \
+        "bash '.git/check '\\\$file'; now'"; do
+        (cd "$TEST_REPO" && eval "$hook") || return 1
+        # A relative command may include an extra './' in its receipt path.
+        sweep_hook_identity "$TEST_REPO" "$hook" | tr '\0' '\n' | grep -Fx "$(git hash-object --no-filters "$script")" >/dev/null || return 1
+    done
+    for hook in "python3 '.git/check \$file; now'" "node -- '.git/check \$file; now'"; do
+        [[ "$(sweep_hook_identity "$TEST_REPO" "$hook" | git hash-object --stdin)" == "$expected" ]] || return 1
+    done
+    local marker="$TEST_TMP/unexpected-evaluation"
+    hook="sh \"\$(touch '$marker')\""
+    [[ -z "$(sweep_hook_identity "$TEST_REPO" "$hook" | tr '\0' ':')" && ! -e "$marker" ]] || return 1
+    hook="sh -c 'echo ok' '.git/check \$file; now'"
+    [[ -z "$(sweep_hook_identity "$TEST_REPO" "$hook" | tr '\0' ':')" ]]
+)
+
 test_resume_workflow_full_cycle() {
     setup_agent_sweep_results 2>/dev/null
     local original_run_id="$RUN_ID"
@@ -1184,6 +1242,7 @@ echo ""
 echo "Resume workflow:"
 run_test "workflow receipts bind Git identity, execution policy and publication" test_workflow_receipt_identity
 run_test "workflow receipts bind literal sh/bash hook script content" test_workflow_receipt_shell_hook_identity
+run_test "workflow receipts bind quoted, escaped and wrapped hook scripts" test_workflow_receipt_quoted_hook_identity
 run_test "full resume cycle" test_resume_workflow_full_cycle
 run_test "filters pending repos after resume" test_resume_filters_pending_repos
 run_test "restart clears all state" test_restart_clears_state

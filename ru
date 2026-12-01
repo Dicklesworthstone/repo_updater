@@ -7554,15 +7554,122 @@ sweep_publication_identity() {
     ) | git -C "$path" hash-object --stdin
 }
 
+# Read the literal words at the start of a hook without evaluating shell text.
+# Stop at the first expansion or shell operator. Earlier complete words still
+# identify a script when only its arguments or output redirection are dynamic.
+sweep_hook_literal_words() {
+    local input="$1" quote="" word="" c next started=false i
+    local -n result_words=$2
+    result_words=()
+    for ((i=0; i<${#input}; i++)); do
+        c=${input:i:1}
+        if [[ "$quote" == "'" ]]; then
+            if [[ "$c" == "'" ]]; then quote=""; else word+="$c"; fi
+        elif [[ "$quote" == '"' ]]; then
+            case "$c" in
+                '"') quote="" ;;
+                '$'|'`') return 0 ;;
+                '\')
+                    next=${input:i+1:1}
+                    case "$next" in
+                        '"'|'$'|'`'|'\') word+="$next"; i=$((i+1)) ;;
+                        $'\n') i=$((i+1)) ;;
+                        *) word+="$c" ;;
+                    esac ;;
+                *) word+="$c" ;;
+            esac
+        else
+            case "$c" in
+                ' '|$'\t')
+                    if [[ "$started" == true ]]; then result_words+=("$word"); fi
+                    word=""; started=false; continue ;;
+                ';'|'&'|'|'|'<'|'>'|$'\n')
+                    # Process substitutions may be concatenated to a word.
+                    [[ ( "$c" == '<' || "$c" == '>' ) && "${input:i+1:1}" == '(' ]] && return 0
+                    if [[ "$started" == true ]]; then result_words+=("$word"); fi
+                    return 0 ;;
+                "'"|'"') quote="$c" ;;
+                '\')
+                    i=$((i+1))
+                    ((i < ${#input})) || return 0
+                    next=${input:i:1}
+                    [[ "$next" == $'\n' ]] && continue
+                    word+="$next" ;;
+                [a-zA-Z0-9_./:+,=-]) word+="$c" ;;
+                *) return 0 ;;
+            esac
+        fi
+        started=true
+    done
+    if [[ -z "$quote" && "$started" == true ]]; then result_words+=("$word"); fi
+}
+
+# Print the same NUL-framed path and digest for quoted and unquoted script
+# invocations. The full configured text is bound separately by the caller.
+sweep_hook_identity() {
+    local path="$1" hook="$2" executable digest command_word option
+    local index=0
+    local -a words=()
+    local shell_flags='^[-+][abefhkmnprtuvxBCEHPT]+$'
+    local shell_option='^[-+][abefhkmnprtuvxBCEHPT]*[oO]$'
+    sweep_hook_literal_words "$hook" words
+    while :; do
+        command_word="${words[index]:-}"
+        [[ -n "$command_word" ]] || return 0
+        case "$command_word" in
+            /*) executable="$command_word" ;;
+            */*) executable="$path/$command_word" ;;
+            *) executable="" ;;
+        esac
+        if [[ -f "$executable" && -x "$executable" ]]; then
+            digest=$(git -C "$path" hash-object --no-filters -- "$executable") || return 1
+            printf '%s\0' "$executable" "$digest"
+        fi
+        index=$((index+1))
+        case "${command_word##*/}" in
+            env|command) [[ "${words[index]:-}" != -- ]] || index=$((index+1)) ;;
+            *) break ;;
+        esac
+    done
+    case "${command_word##*/}" in
+        bash|sh)
+            while ((index < ${#words[@]})); do
+                option="${words[index]}"
+                case "$option" in
+                    --) index=$((index+1)); break ;;
+                    --noprofile|--norc|--posix|--restricted|--verbose) ;;
+                    -?*|+?*)
+                        if [[ "$option" =~ $shell_option ]]; then
+                            index=$((index+1))
+                        elif [[ ! "$option" =~ $shell_flags ]]; then
+                            return 0
+                        fi ;;
+                    *) break ;;
+                esac
+                index=$((index+1))
+            done ;;
+        source|.|python|python3|node|ruby|perl)
+            # Only an explicit script operand. -c, -m, -e and other
+            # interpreter-specific modes have different argument semantics.
+            [[ "${words[index]:-}" != -- ]] || index=$((index+1))
+            [[ "${words[index]:-}" != -* ]] || return 0 ;;
+        *) return 0 ;;
+    esac
+    executable="${words[index]:-}"
+    [[ -n "$executable" && "$executable" != - ]] || return 0
+    # source searches PATH before the checkout for a bare name.
+    case "${command_word##*/}" in source|.) [[ "$executable" == */* ]] || return 0 ;; esac
+    [[ "$executable" == /* ]] || executable="$path/$executable"
+    if [[ -f "$executable" ]]; then
+        digest=$(git -C "$path" hash-object --no-filters -- "$executable") || return 1
+        printf '%s\0' "$executable" "$digest"
+    fi
+}
+
 # NUL framing distinguishes shell snippets, file names and prompts containing
 # whitespace/newlines. Inspect release policy files without executing them.
 sweep_policy_identity() {
-    local path="$1" hooks hook digest phase prompt config denylist command_word executable
-    local hook_index hook_option
-    local literal_hook='^[[:blank:]a-zA-Z0-9_./:+,=-]+$'
-    local shell_flags='^[-+][abefhkmnprtuvxBCEHPT]+$'
-    local shell_option='^[-+][abefhkmnprtuvxBCEHPT]*[oO]$'
-    local -a hook_words=()
+    local path="$1" hooks hook digest phase prompt config denylist
     hooks=$(git -C "$path" rev-parse --git-path hooks) || return 1
     [[ "$hooks" == /* ]] || hooks="$path/$hooks"
     denylist=$(get_denylist_patterns) || return 1
@@ -7578,55 +7685,8 @@ sweep_policy_identity() {
             digest=$(git -C "$path" hash-object --no-filters -- "$config") || exit 1
             printf '%s\0' "$config" "$digest"
         done
-        # A configured hook may call an ignored or external script directly.
-        # Resolve only a literal path in command position; never evaluate it.
         for hook in "${AGENT_SWEEP_PRE_HOOK:-}" "${AGENT_SWEEP_POST_HOOK:-}"; do
-            command_word="${hook%%[[:space:]]*}"
-            case "$command_word" in
-                /*) executable="$command_word" ;;
-                */*) executable="$path/$command_word" ;;
-                *) executable="" ;;
-            esac
-            if [[ -f "$executable" && -x "$executable" ]]; then
-                digest=$(git -C "$path" hash-object --no-filters -- "$executable") || exit 1
-                printf '%s\0' "$executable" "$digest"
-            fi
-
-            # sh/bash can run ignored scripts without an executable bit.
-            # Inspect only literal argv and known interpreter options. Quoting,
-            # expansion, compound commands and sourced dependencies are not
-            # resolved here; their configured shell text remains bound above.
-            [[ "$hook" =~ $literal_hook ]] || continue
-            hook_words=()
-            IFS=$' \t' read -r -a hook_words < <(printf '%s\n' "$hook")
-            [[ ${#hook_words[@]} -gt 0 ]] || continue
-            case "${hook_words[0]##*/}" in sh|bash) ;; *) continue ;; esac
-            hook_index=1
-            while [[ $hook_index -lt ${#hook_words[@]} ]]; do
-                hook_option="${hook_words[hook_index]}"
-                case "$hook_option" in
-                    --) hook_index=$((hook_index + 1)); break ;;
-                    --noprofile|--norc|--posix|--restricted|--verbose) ;;
-                    -?*|+?*)
-                        if [[ "$hook_option" =~ $shell_option ]]; then
-                            hook_index=$((hook_index + 1))
-                        elif [[ ! "$hook_option" =~ $shell_flags ]]; then
-                            # Includes -c/-s, where the next word is not a script.
-                            hook_index=${#hook_words[@]}
-                            break
-                        fi
-                        ;;
-                    *) break ;;
-                esac
-                hook_index=$((hook_index + 1))
-            done
-            [[ $hook_index -lt ${#hook_words[@]} ]] || continue
-            executable="${hook_words[hook_index]}"
-            [[ "$executable" != - ]] || continue
-            [[ "$executable" == /* ]] || executable="$path/$executable"
-            [[ -f "$executable" ]] || continue
-            digest=$(git -C "$path" hash-object --no-filters -- "$executable") || exit 1
-            printf '%s\0' "$executable" "$digest"
+            sweep_hook_identity "$path" "$hook" || exit 1
         done
         for hook in "$hooks"/*; do
             [[ -f "$hook" && -x "$hook" && "$hook" != *.sample ]] || continue

@@ -2560,11 +2560,17 @@ recorded work or release commit and that the index, worktree, and submodules
 are clean. This includes nested submodules: inspection bypasses filesystem-monitor
 hints and refuses hidden index entries or unfinished Git operations, preserving
 their files, index flags, and recovery state for you to inspect.
-Hook identity includes directly invoked executable files and literal
-script operands of `sh` or `bash`, including non-executable or ignored scripts.
-Supported interpreter options include short flag bundles, `-o`/`-O` options,
-`--noprofile`, `--norc`, and `--`. Content checks do not cover quoted or compound
-hook commands, other interpreters, or files sourced by a hook.
+Hook receipts record the bytes of an executable invoked by path and scripts
+passed directly to `sh` or `bash`, including ignored and non-executable files.
+Paths can use single quotes, double quotes, or backslash escapes. A leading
+`env` or `command` and shell flags such as `-eu`, `-o pipefail`, and `--`
+are supported. For example, changing the script in
+`env bash -eu -- ".git/check release.sh"` blocks continuation.
+The same check covers explicit script operands of `python`, `python3`, `node`,
+`ruby`, and `perl`, and a hook beginning with `source ./file` or `. ./file`.
+Inspection reads literal paths in the first command. Expanded script paths,
+later commands in a pipeline or command list, and dependencies loaded inside
+a script remain outside this content check.
 If a commit or hook was interrupted while applying, its effects
 may already have occurred. In that case ru keeps the checkpoint for manual
 inspection. An older run with an existing anchor or snapshot and no workflow
