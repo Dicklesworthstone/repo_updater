@@ -2414,17 +2414,32 @@ _check_outdated_for_manager() {
         go)
             tool=go
             scan_command=(go list -m -u -json all)
+            # The transaction adapter owns direct, unreplaced requirements.
+            # Validate the whole graph before filtering so an indirect module's
+            # registry error cannot turn an incomplete scan into success.
             filter='if length > 0 and all(.[]; type == "object" and (.Path | nonempty_string)
+                and (.Main == null or (.Main | type == "boolean"))
+                and (.Indirect == null or (.Indirect | type == "boolean"))
+                and (.Replace == null or (.Replace | type == "object" and
+                    (.Path | nonempty_string) and .Error == null and (.Update == null or
+                        (.Update | type == "object" and .Error == null and (.Version | nonempty_string)))))
                 and .Error == null and (.Update == null or
                     (.Update | type == "object" and .Error == null and (.Version | nonempty_string))))
-                then [.[] | select(.Update != null) | {name:.Path,current:.Version,latest:.Update.Version}]
+                then [.[] | select(.Main != true and .Indirect != true and .Replace == null and .Update != null) |
+                    {name:.Path,current:.Version,latest:.Update.Version}]
                 else error("Invalid or incomplete go module result") end'
             ;;
         composer)
             tool=composer
-            scan_command=(composer outdated --format=json)
-            filter='one | if type == "object" and .error == null and (.installed | type == "array")
-                then .installed | map({name,current:.version,latest})
+            # Match the manifest/lock evidence used for verified updates, even
+            # before vendor is installed or when its packages are stale.
+            scan_command=(composer --no-interaction --no-plugins --no-scripts outdated --direct --locked --format=json)
+            filter='one | if . == [] then []
+                elif type == "object" and .error == null and (.locked | type == "array")
+                then .locked | map(if type == "object" and
+                    (.["direct-dependency"] == null or .["direct-dependency"] == true)
+                    then {name,current:.version,latest}
+                    else error("Composer returned a non-direct locked dependency") end)
                 else error("Invalid Composer result") end'
             ;;
         bundler|maven|gradle)
@@ -2441,7 +2456,11 @@ _check_outdated_for_manager() {
         _dep_scan_error "$manager" missing_tool "$tool is not installed"
         return 3
     fi
-    output=$(cd "$repo_path" && "${scan_command[@]}") || command_rc=$?
+    if [[ "$manager" == composer ]]; then
+        output=$(cd "$repo_path" && COMPOSER=composer.json "${scan_command[@]}") || command_rc=$?
+    else
+        output=$(cd "$repo_path" && "${scan_command[@]}") || command_rc=$?
+    fi
     # npm uses exit 1 for a nonempty outdated set. All other failures remain
     # failures, even when a tool emitted a valid-looking partial JSON result.
     if [[ "$command_rc" -ne 0 && ( "$manager" != npm || "$command_rc" -ne 1 ) ]]; then

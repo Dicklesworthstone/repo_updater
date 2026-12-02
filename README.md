@@ -2883,8 +2883,8 @@ standalone Python requirements files with exact pins.
 |---------|-----------------|-----------|
 | npm | `package.json`, `npm-shrinkwrap.json`, `package-lock.json` | `npm outdated --json` |
 | cargo | `Cargo.toml` | `cargo outdated --workspace --root-deps-only --format json` |
-| go | `go.mod` | `go list -m -u -json all` |
-| composer | `composer.json` | `composer outdated --format=json` |
+| go | `go.mod` | Direct, unreplaced requirements from `go list -m -u -json all` |
+| composer | `composer.json` | `composer outdated --direct --locked --format=json` |
 | pnpm | `packageManager`, `pnpm-lock.yaml`, `pnpm-workspace.yaml` | `pnpm outdated --format json` per project |
 | yarn | `yarn.lock` | Yarn Classic `yarn outdated --json` for standalone projects with a v1 lockfile |
 | pip/pipenv | `requirements.txt`, `pyproject.toml`, `setup.py`, `Pipfile` | `pip index versions` for a standalone root `requirements.txt` with exact package pins. Other Python manifest forms return an unsupported-scan error. |
@@ -2896,6 +2896,14 @@ as failed repositories and give a nonzero exit status, including in `--dry-run`.
 A failure in any detected manager prevents an update session for that repository;
 partial results do not establish that all dependencies are current. The supported
 adapters still require live project and test validation before a release.
+
+Go discovery excludes main modules, indirect dependencies, and replacement-based
+resolutions from the update plan. Errors anywhere in the returned module graph
+still fail discovery. Composer reads the root `composer.json` and its lockfile
+with plugins and scripts disabled, so an inherited `COMPOSER` override or stale
+`vendor` installation cannot select different update candidates. Runtime and
+development requirements are included; indirect-only updates do not start an
+agent transaction.
 
 Cargo discovery includes direct dependencies across workspace members. Each
 emitted update retains its `crate_name`, `compat`, `kind`, and `platform` in JSON;

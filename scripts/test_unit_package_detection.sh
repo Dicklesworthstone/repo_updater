@@ -58,7 +58,8 @@ extract_function() {
 source <(extract_function "detect_package_managers" "$PROJECT_DIR/ru")
 for scan_function in _resolve_node_manager _dep_scan_pnpm _dep_scan_yarn_classic _dep_scan_error _dep_scan_pip_pins _check_outdated_for_manager check_outdated_deps \
     cmd_dep_update _dep_update_skipped_json _filter_outdated_deps _filter_major_updates \
-    validate_ai_session_result detect_test_command detect_dep_update_test_command run_test_gate; do
+    validate_ai_session_result detect_test_command detect_dep_update_test_command run_test_gate \
+    dep_update_pip_code _dep_update_evidence_file; do
     source_ru_function "$scan_function"
 done
 # Match the function's complete closing line, not the literal JSON's }'.
@@ -692,7 +693,7 @@ test_dep_scan_other_manager_contracts() {
             case "$manager" in
                 cargo) scan_payload='{"crate_name":"app","dependencies":[{"name":"example","project":"1.0.0","compat":"1.1.0","latest":"1.1.0","kind":"Normal","platform":null}]}' ;;
                 go) scan_payload=$'{"Path":"example/main","Main":true}\n{"Path":"example/dep","Version":"v1.0.0","Update":{"Version":"v1.1.0"}}' ;;
-                composer) scan_payload='{"installed":[{"name":"example/pkg","version":"1.0.0","latest":"1.1.0"}]}' ;;
+                composer) scan_payload='{"locked":[{"name":"example/pkg","version":"1.0.0","latest":"1.1.0","direct-dependency":true}]}' ;;
             esac
             scan_tool_rc=0
             result=$(check_outdated_deps "$PROJECT_DIR" "$manager"); rc=$?
@@ -709,7 +710,7 @@ test_dep_scan_other_manager_contracts() {
             case "$manager" in
                 cargo) scan_payload='{"crate_name":"app","dependencies":[]}' ;;
                 go) scan_payload='{"Path":"example/main","Main":true}' ;;
-                composer) scan_payload='{"installed":[]}' ;;
+                composer) scan_payload='{"locked":[]}' ;;
             esac
             result=$(check_outdated_deps "$PROJECT_DIR" "$manager"); rc=$?
             assert_dep_scan_result "$result" "$rc" 1 \
@@ -727,6 +728,161 @@ test_dep_scan_other_manager_contracts() {
                 "$manager is an explicit limitation"
         done
         [[ "$TF_ASSERTIONS_FAILED" -eq "$scan_failures_before" ]]
+    )
+}
+
+test_dep_scan_go_direct_requirements() {
+    (
+        setup_test_env
+        local before=$TF_ASSERTIONS_FAILED project="$TEMP_DIR/go-project" result rc bad
+        mkdir -p "$project"
+        printf 'module example.test/app\n\ngo 1.24\n' > "$project/go.mod"
+        printf 'package app\n' > "$project/app_test.go"
+        local main='{"Path":"example.test/app","Main":true}'
+        local direct='{"Path":"example.test/direct","Version":"v1.0.0","Update":{"Version":"v1.1.0"}}'
+        local explicit_direct='{"Path":"example.test/explicit","Version":"v1.0.0","Main":false,"Indirect":false,"Update":{"Version":"v1.1.0"}}'
+        local indirect='{"Path":"example.test/indirect","Version":"v1.0.0","Indirect":true,"Update":{"Version":"v1.1.0"}}'
+        local replaced='{"Path":"example.test/replaced","Version":"v1.0.0","Replace":{"Path":"../replacement"},"Update":{"Version":"v1.1.0"}}'
+        local scan_payload scan_tool_rc=0 JSON_OUTPUT=true
+        local ARGS=(--major --no-push "--repo=$project")
+        ntm() { return 98; }
+        claude() { return 98; }
+        scan_payload=$(printf '%s\n' "$main" "$direct" "$indirect" "$replaced" "$explicit_direct")
+        go() {
+            [[ "$PWD" == "$project" && "$*" == 'list -m -u -json all' ]] || return 91
+            printf '%s\n' "$scan_payload"
+            return "$scan_tool_rc"
+        }
+        run_dep_update_transactions() {
+            printf 'transaction\n' >> "$TEMP_DIR/transactions"
+            jq -cn --arg repo "$1" --arg command "$3" --argjson plan "$2" \
+                '{repo:$repo,status:"failed",exit_code:2,deps_updated:0,dependencies:[],
+                  error:"Controlled transaction boundary",observed_plan:$plan,observed_command:$command}'
+            return 2
+        }
+        : > "$TEMP_DIR/transactions"
+
+        result=$(check_outdated_deps "$project" go); rc=$?
+        assert_dep_scan_result "$result" "$rc" 0 \
+            '.total_outdated == 2 and [.results[0].outdated[].name] == ["example.test/direct","example.test/explicit"]' \
+            'Go plans only direct unreplaced requirements'
+        result=$(cmd_dep_update); rc=$?
+        assert_dep_scan_result "$result" "$rc" 1 \
+            '.results[0].observed_command == "go test ./..." and
+             [.results[0].observed_plan.results[0].outdated[].name] == ["example.test/direct","example.test/explicit"]' \
+            'Go caller sends only owned requirements to the transaction boundary'
+        assert_equals transaction "$(cat "$TEMP_DIR/transactions")" 'Mixed Go graph starts one transaction'
+
+        : > "$TEMP_DIR/transactions"
+        scan_payload=$(printf '%s\n' "$main" "$indirect" "$replaced")
+        result=$(cmd_dep_update); rc=$?
+        assert_dep_scan_result "$result" "$rc" 0 \
+            '.failed == 0 and .processed == 0 and .skipped == 1 and .results[0].reason == "no outdated dependencies"' \
+            'Transitive or replaced Go updates do not schedule direct dependency work'
+        assert_equals '' "$(cat "$TEMP_DIR/transactions")" 'No agent transaction for out-of-scope Go graph'
+
+        for bad in \
+            '{"Path":"example.test/indirect","Indirect":true,"Error":{"Err":"registry unavailable"}}' \
+            '{"Path":"example.test/indirect","Indirect":true,"Update":{"Error":{"Err":"registry unavailable"}}}' \
+            '{"Path":"example.test/indirect","Indirect":"true","Version":"v1.0.0","Update":{"Version":"v1.1.0"}}' \
+            '{"Path":"example.test/replaced","Replace":{"Path":"../replacement","Error":{"Err":"missing module"}}}' \
+            '{"Path":"example.test/replaced","Replace":{"Path":"example.test/fork","Update":{"Error":{"Err":"registry unavailable"}}}}' \
+            '{"Path":"example.test/indirect","Indirect":true,"Update":{"Version":null}}'; do
+            scan_payload=$(printf '%s\n' "$main" "$direct" "$bad")
+            result=$(cmd_dep_update); rc=$?
+            assert_dep_scan_result "$result" "$rc" 1 \
+                '.failed == 1 and .processed == 0 and .results[0].scan.results[0].error_code == "invalid_output"' \
+                'Go filtering cannot hide a malformed or failed graph member'
+        done
+        scan_payload=$(printf '%s\n' "$main" "$direct" "$indirect")
+        scan_tool_rc=42
+        result=$(cmd_dep_update); rc=$?
+        assert_dep_scan_result "$result" "$rc" 1 \
+            '.failed == 1 and .processed == 0 and .results[0].scan.results[0].error_code == "command_failed"' \
+            'A failed Go scan cannot schedule its partial direct results'
+        assert_equals '' "$(cat "$TEMP_DIR/transactions")" 'Invalid Go scans never reach transaction setup'
+        cleanup_test_env
+        [[ "$TF_ASSERTIONS_FAILED" -eq "$before" ]]
+    )
+}
+
+test_dep_scan_composer_locked_direct_requirements() {
+    (
+        setup_test_env
+        local before=$TF_ASSERTIONS_FAILED project="$TEMP_DIR/composer-project" result rc bad
+        mkdir -p "$project/vendor/composer"
+        printf '%s\n' '{"require":{"example/runtime":"^1.0"},"require-dev":{"example/testing":"^1.0"},"scripts":{"test":"php tests.php"}}' > "$project/composer.json"
+        printf '%s\n' '{"packages":[{"name":"example/runtime","version":"1.0.0"}],"packages-dev":[{"name":"example/testing","version":"1.0.0"}]}' > "$project/composer.lock"
+        printf '%s\n' '{"packages":[{"name":"example/runtime","version":"0.9.0"},{"name":"example/transitive","version":"1.0.0"}]}' > "$project/vendor/composer/installed.json"
+        local scan_payload='{"locked":[{"name":"example/runtime","version":"1.0.0","latest":"1.1.0","direct-dependency":true},{"name":"example/testing","version":"1.0.0","latest":"1.1.0","direct-dependency":true}]}'
+        local scan_tool_rc=0 JSON_OUTPUT=true COMPOSER=unrelated.json
+        local ARGS=(--major --no-push "--repo=$project")
+        ntm() { return 98; }
+        claude() { return 98; }
+        composer() {
+            [[ "$PWD" == "$project" ]] || return 91
+            printf '%s\n' "$COMPOSER:$*" >> "$TEMP_DIR/composer.calls"
+            if [[ "$COMPOSER" != composer.json || "$*" != '--no-interaction --no-plugins --no-scripts outdated --direct --locked --format=json' ]]; then
+                # This models the old installed/all-dependency query; its
+                # versions and transitive package cannot authorize a lock update.
+                printf '%s\n' '{"installed":[{"name":"example/runtime","version":"0.9.0","latest":"1.1.0"},{"name":"example/transitive","version":"1.0.0","latest":"1.1.0","direct-dependency":false}]}'
+                return 0
+            fi
+            printf '%s\n' "$scan_payload"
+            return "$scan_tool_rc"
+        }
+        run_dep_update_transactions() {
+            printf 'transaction\n' >> "$TEMP_DIR/transactions"
+            jq -cn --arg repo "$1" --arg command "$3" --argjson plan "$2" \
+                '{repo:$repo,status:"failed",exit_code:2,deps_updated:0,dependencies:[],
+                  error:"Controlled transaction boundary",observed_plan:$plan,observed_command:$command}'
+            return 2
+        }
+        : > "$TEMP_DIR/transactions"
+        result=$(cmd_dep_update); rc=$?
+        assert_dep_scan_result "$result" "$rc" 1 \
+            '.results[0].observed_command == "composer test" and .results[0].observed_plan.total_outdated == 2 and
+             [.results[0].observed_plan.results[0].outdated[] | {name,current}] ==
+             [{name:"example/runtime",current:"1.0.0"},{name:"example/testing",current:"1.0.0"}]' \
+            'Composer caller plans runtime and development updates from the owned lock'
+        assert_equals transaction "$(cat "$TEMP_DIR/transactions")" 'Direct locked Composer requests reach one transaction'
+        assert_equals 'composer.json:--no-interaction --no-plugins --no-scripts outdated --direct --locked --format=json' \
+            "$(cat "$TEMP_DIR/composer.calls")" 'Composer discovery selects direct locked dependencies without plugins or scripts'
+        assert_equals unrelated.json "$COMPOSER" 'Composer scan does not alter the caller environment'
+
+        : > "$TEMP_DIR/transactions"
+        scan_payload='{"locked":[]}'
+        result=$(cmd_dep_update); rc=$?
+        assert_dep_scan_result "$result" "$rc" 0 \
+            '.failed == 0 and .processed == 0 and .skipped == 1' \
+            'Current Composer direct locks skip work despite stale vendor packages'
+        assert_equals '' "$(cat "$TEMP_DIR/transactions")" 'No agent transaction for current locked Composer dependencies'
+        scan_payload='[]'
+        result=$(cmd_dep_update); rc=$?
+        assert_dep_scan_result "$result" "$rc" 0 \
+            '.failed == 0 and .processed == 0 and .skipped == 1' \
+            'Native empty Composer package collection has no direct update work'
+        for bad in \
+            '{"installed":[]}' \
+            '{"locked":[{"name":"example/transitive","version":"1.0.0","latest":"1.1.0","direct-dependency":false}]}' \
+            '{"locked":[{"name":"example/runtime","version":"1.0.0","latest":"1.1.0","direct-dependency":"true"}]}' \
+            '{"locked":[{"name":"example/runtime","version":null,"latest":"1.1.0"}]}' \
+            '{"locked":[],"error":"registry unavailable"}' \
+            '{"locked":[]} {"locked":[]}'; do
+            scan_payload="$bad"
+            result=$(cmd_dep_update); rc=$?
+            assert_dep_scan_result "$result" "$rc" 1 \
+                '.failed == 1 and .processed == 0 and .results[0].scan.results[0].error_code == "invalid_output"' \
+                'Composer refuses installed, transitive, malformed or failed locked evidence'
+        done
+        scan_payload='{"locked":[]}' scan_tool_rc=42
+        result=$(cmd_dep_update); rc=$?
+        assert_dep_scan_result "$result" "$rc" 1 \
+            '.failed == 1 and .processed == 0 and .results[0].scan.results[0].error_code == "command_failed"' \
+            'A failed Composer scan cannot claim current locks'
+        assert_equals '' "$(cat "$TEMP_DIR/transactions")" 'Invalid Composer scans never reach transaction setup'
+        cleanup_test_env
+        [[ "$TF_ASSERTIONS_FAILED" -eq "$before" ]]
     )
 }
 
@@ -786,6 +942,7 @@ test_dep_scan_pnpm_workspace() {
         TEMP_DIR=$(cd "$TEMP_DIR" && pwd -P)
         ntm() { return 98; }
         claude() { return 98; }
+        run_dep_update_transactions() { touch "$TEMP_DIR/transaction.called"; return 98; }
         local root="$TEMP_DIR/workspace" child="$TEMP_DIR/workspace/packages/member with spaces"
         mkdir -p "$child"
         printf '{}\n' > "$root/package.json"
@@ -821,7 +978,11 @@ test_dep_scan_pnpm_workspace() {
             "pnpm filters major changes using locked version for a missing install"
         ARGS=("--repo=$root")
         result=$(cmd_dep_update); rc=$?
-        assert_dep_scan_result "$result" "$rc" 1 '.results[0].error_code == "unsupported_update"' "pnpm apply is refused before provider setup"
+        assert_dep_scan_result "$result" "$rc" 1 \
+            '.results[0].error_code == "test_command_unavailable" and .results[0].test_detection_exit == 1' \
+            "pnpm apply requires tracked manifests and usable tests"
+        assert_equals false "$(test -e "$TEMP_DIR/transaction.called" && echo true || echo false)" \
+            "pnpm fixture without tracked test inputs cannot start a transaction"
         member_rc=9
         result=$(check_outdated_deps "$root" pnpm); rc=$?
         assert_dep_scan_result "$result" "$rc" 3 '.total_outdated == 0 and .results[0].error_code == "command_failed"' \
@@ -1256,10 +1417,10 @@ test_dep_update_manager_test_selection() {
             else record_manager_test go "$@"; fi
         }
         composer() {
-            if [[ "${1:-}" == outdated ]]; then
+            if [[ " $* " == *' outdated '* ]]; then
                 if [[ " $planned_managers " == *' composer '* ]]; then
-                    printf '{"installed":[{"name":"example/vendor","version":"1.0.0","latest":"1.1.0"}]}\n'
-                else printf '{"installed":[]}\n'; fi
+                    printf '{"locked":[{"name":"example/vendor","version":"1.0.0","latest":"1.1.0","direct-dependency":true}]}\n'
+                else printf '{"locked":[]}\n'; fi
             else record_manager_test composer "$@"; fi
         }
         ntm() { return 92; }
@@ -1664,6 +1825,8 @@ main() {
 
     run_test test_dep_scan_npm_contract
     run_test test_dep_scan_other_manager_contracts
+    run_test test_dep_scan_go_direct_requirements
+    run_test test_dep_scan_composer_locked_direct_requirements
     run_test test_dep_scan_yarn_classic
     run_test test_dep_scan_pnpm_workspace
     run_test test_dep_scan_pip_pins
