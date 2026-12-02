@@ -1569,6 +1569,78 @@ test_failed_sync_resumes_only_pending_repos() {
     done
 }
 
+test_sync_collisions_remain_visible_through_resume() {
+    local parallel remote expected state status_json status_rc clone_calls
+    for parallel in 1 2; do
+        sync_test_setup
+        create_test_remote first shared 2
+        create_test_remote other shared 1
+        create_test_remote first independent 1
+        remote="${REMOTE_REGISTRY[first/shared]}"
+        git -C "$remote" branch -m main || return 1
+        expected=$(git -C "$remote" rev-parse HEAD)
+        git -C "$remote" tag release HEAD^
+        configure_ru_repos first/shared@main other/shared first/shared@release first/independent \
+            https://github.com/first/shared.git@main
+        sync_test_finalize_mock
+
+        run_ru_sync "-j$parallel" --dry-run --json
+        assert_equals 2 "$RU_EXIT_CODE" "Dry run exposes colliding repository and pin requests with -j$parallel"
+        assert_equals 2 "$(jq -r '.data.summary.conflicts' <<< "$RU_STDOUT")" "Both collisions contribute to the conflict summary"
+        assert_equals 4 "$(jq -r '.data.summary.total' <<< "$RU_STDOUT")" "Equivalent URL duplicates do not inflate the total"
+        assert_true "test ! -e '$RU_PROJECTS_DIR/shared'" "Collision preview does not clone the first winner"
+        assert_true "test ! -e '$XDG_STATE_HOME/ru/sync_state.json'" "Collision preview creates no checkpoint"
+
+        run_ru_sync "-j$parallel" --json
+        assert_equals 2 "$RU_EXIT_CODE" "Executing sync reports configuration conflicts with -j$parallel"
+        assert_equals 2 "$(jq -r '.data.summary.cloned' <<< "$RU_STDOUT")" "Non-conflicting first winners are still cloned"
+        assert_equals 2 "$(jq -r '.data.summary.conflicts' <<< "$RU_STDOUT")" "Losing requests are counted as conflicts"
+        assert_equals other/shared "$(jq -r '.data.repos[] | select(.status == "collision" and .name == "other/shared") | .configured_spec' <<< "$RU_STDOUT")" "Different repository has a structured skipped result"
+        assert_equals release "$(jq -r '.data.repos[] | select(.status == "collision" and .name == "first/shared") | .requested_ref' <<< "$RU_STDOUT")" "Conflicting pin is retained in the report"
+        assert_equals 2 "$(jq -r '[.data.repos[] | select(.status == "collision" and .action == "skip" and .selected_spec == "first/shared@main")] | length' <<< "$RU_STDOUT")" "Every collision names the selected first request"
+        assert_equals "$expected" "$(git -C "$RU_PROJECTS_DIR/shared" rev-parse HEAD)" "Losing pin cannot change the winning checkout"
+        assert_equals main "$(git -C "$RU_PROJECTS_DIR/shared" symbolic-ref --short HEAD)" "The first branch remains checked out"
+        clone_calls=$(awk '$2 == "gh" && $3 == "repo" && $4 == "clone" && $5 == "other/shared" { n++ } END { print n+0 }' "$E2E_LOG_DIR/gh_calls.log")
+        assert_equals 0 "$clone_calls" "The losing repository never starts a clone"
+        state="$XDG_STATE_HOME/ru/sync_state.json"
+        assert_equals 2 "$(jq -r '.completed | length' "$state")" "Only successful first winners have completion receipts"
+        assert_equals 0 "$(jq -r '.pending | length' "$state")" "Collisions never become pending workers at an already-selected path"
+
+        status_rc=0
+        status_json=$("$RU_SCRIPT" status --no-fetch --json 2> "$E2E_TEMP_DIR/collision-status.stderr") || status_rc=$?
+        assert_equals 2 "$status_rc" "Status also exposes the invalid destination selection"
+        assert_equals 4 "$(jq -r '.data.total' <<< "$status_json")" "Status retains every distinct request"
+        assert_equals 2 "$(jq -r '[.data.repos[] | select(.status == "collision" and .freshness == "unavailable" and .selected_spec == "first/shared@main")] | length' <<< "$status_json")" "Status cannot claim freshness for a losing request"
+
+        run_ru_sync --resume "-j$parallel" --json
+        assert_equals 2 "$RU_EXIT_CODE" "Resume cannot turn unresolved collisions into success"
+        assert_equals 2 "$(jq -r '.data.repos | length' <<< "$RU_STDOUT")" "Resume reports collisions while skipping completed winners"
+        assert_equals 2 "$(jq -r '[.data.repos[] | select(.status == "collision")] | length' <<< "$RU_STDOUT")" "Both conflicts remain visible on resume"
+
+        # Removing the conflicting requests changes the checkpoint binding, even
+        # though the selected winner list itself is unchanged.
+        printf '%s\n' first/shared@main first/independent > "$XDG_CONFIG_HOME/ru/repos.d/public.txt"
+        add_commit_to_remote first/shared 'after resolving collisions'
+        expected=$(git -C "$remote" rev-parse HEAD)
+        run_ru_sync --resume "-j$parallel" --json
+        assert_equals 0 "$RU_EXIT_CODE" "Resolving collisions makes the resumed run successful"
+        assert_equals 2 "$(jq -r '.data.repos | length' <<< "$RU_STDOUT")" "Changed configuration rechecks both previously completed winners"
+        assert_equals "$expected" "$(git -C "$RU_PROJECTS_DIR/shared" rev-parse HEAD)" "Rechecked winner integrates its new upstream commit"
+        assert_true "test ! -e '$state'" "Successful resolution clears the retained checkpoint"
+
+        # Distinct destinations allow both owners and different pins to coexist.
+        printf '%s\n' first/shared@main other/shared 'first/shared@release as pinned' > "$XDG_CONFIG_HOME/ru/repos.d/public.txt"
+        RU_LAYOUT=owner-repo run_ru_sync "-j$parallel" --json
+        assert_equals 0 "$RU_EXIT_CODE" "Owner layout and custom names resolve repository and pin collisions"
+        assert_equals 3 "$(jq -r '.data.summary.cloned' <<< "$RU_STDOUT")" "All three distinct destinations are cloned"
+        assert_equals "$expected" "$(git -C "$RU_PROJECTS_DIR/first/shared" rev-parse HEAD)" "First owner gets its own branch checkout"
+        assert_equals "$(git -C "${REMOTE_REGISTRY[other/shared]}" rev-parse HEAD)" "$(git -C "$RU_PROJECTS_DIR/other/shared" rev-parse HEAD)" "Second owner gets its own checkout"
+        assert_equals "$(git -C "$remote" rev-parse release)" "$(git -C "$RU_PROJECTS_DIR/pinned" rev-parse HEAD)" "Explicit custom name gets the independent tag pin"
+        e2e_preserve_on_failure
+        e2e_cleanup
+    done
+}
+
 test_parallel_interruption_checkpoints_completed_work() {
     sync_test_setup
     local name
@@ -1664,6 +1736,7 @@ run_test test_sync_refuses_inherited_git_routing
 run_test test_sync_previews_preserve_pending_run
 run_test test_serial_sync_requires_worker_receipts
 run_test test_failed_sync_resumes_only_pending_repos
+run_test test_sync_collisions_remain_visible_through_resume
 run_test test_parallel_interruption_checkpoints_completed_work
 run_test test_resume_rechecks_changed_pin_and_clone_mode
 run_test test_fresh_sync_to_empty_directory

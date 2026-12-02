@@ -887,14 +887,21 @@ Consider using: ru config --set LAYOUT=owner-repo
 **How collision detection works:**
 
 1. Before syncing, ru resolves all repo URLs to local paths
-2. If multiple repos resolve to the same path, a warning is shown
-3. The first occurrence in your config wins (subsequent duplicates are skipped)
-4. Using `owner-repo` or `full` layout eliminates collisions
+2. Different repositories or incompatible branch/tag pins at the same path produce a warning
+3. The first occurrence in your config wins; conflicting requests are skipped and reported as `collision`
+4. `sync` and `status` return exit code 2 for collisions; sync includes them in its conflict summary, even on `--dry-run` or `--resume`
+5. Equivalent URL forms with the same repository, destination and pin are ordinary duplicates
+
+JSON collision records include `configured_spec` for the skipped request and
+`selected_spec` for the first request using that path. A completed first request
+does not satisfy a conflicting pin during resume. Resolving the configuration
+conflict causes resume to recheck the configured destinations.
 
 **Resolution options:**
 - Use `owner-repo` layout: `ru config --set LAYOUT=owner-repo`
 - Use custom names: `user2/myapp as myapp-user2`
-- Remove the duplicate from your config
+- Use one branch/tag pin per destination, or give additional pins distinct custom names
+- Remove the conflicting entry from your config
 
 ---
 

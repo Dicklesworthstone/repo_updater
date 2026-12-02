@@ -12185,67 +12185,81 @@ resolve_repo_spec() {
 # otherwise clone the same repo twice. Distinct 'as' names stay allowed so a
 # repo can still be checked out more than once on purpose.
 # Input: lines of repo specs (stdin)
-# Output: unique repo specs (first occurrence wins)
+# Output: unique repo specs (first occurrence wins), or three caller arrays:
+# selected specs, conflicting specs, and the selected spec for each conflict.
+# Conflicting identities/pins must remain visible to sync/status after dedupe.
 dedupe_repos() {
-    local -A seen_paths
-    local -A seen_ids
+    if [[ $# -ne 0 && $# -ne 3 ]]; then return 1; fi
+    local _dr_output spec
+    for _dr_output; do _is_valid_var_name "$_dr_output" || return 1; done
+    if [[ $# -eq 3 && ( "$1" == "$2" || "$1" == "$3" || "$2" == "$3" ) ]]; then return 1; fi
+    local -A _dr_seen_paths=() _dr_path_ids=() _dr_path_refs=() _dr_seen_ids=()
+    local -a _dr_selected=() _dr_conflicts=() _dr_winners=()
 
     while IFS= read -r spec; do
+        [[ -n "$spec" ]] || continue
         local url branch local_name path repo_id
         if ! resolve_repo_spec "$spec" "$PROJECTS_DIR" "$LAYOUT" url branch local_name path repo_id; then
             log_warn "Skipping invalid repo spec: $spec"
             continue
         fi
 
-        local id_key="${repo_id}|${local_name}"
-        if [[ -n "${seen_paths[$path]:-}" ]]; then
-            log_verbose "Skipping duplicate: $spec (same path as previous)"
-        elif [[ -n "${seen_ids[$id_key]:-}" ]]; then
-            log_warn "Skipping duplicate: $spec (already configured as: ${seen_ids[$id_key]})"
+        local id_key="${repo_id}|${local_name}|${branch}"
+        if [[ -n "${_dr_seen_paths[$path]:-}" ]]; then
+            if [[ "${_dr_path_ids[$path]}" != "$repo_id" || "${_dr_path_refs[$path]}" != "$branch" ]]; then
+                log_warn "Collision detected: $path"
+                log_warn "  Configured: ${_dr_seen_paths[$path]} (will be selected)"
+                log_warn "  Skipped:    $spec (same path, different repository or ref)"
+                log_warn "  Choose distinct 'as' names, an owner-repo/full layout, or one requested ref per destination"
+                _dr_conflicts+=("$spec")
+                _dr_winners+=("${_dr_seen_paths[$path]}")
+            else
+                log_verbose "Skipping duplicate: $spec (same repository and ref at this path)"
+            fi
+        elif [[ -n "${_dr_seen_ids[$id_key]:-}" ]]; then
+            log_warn "Skipping duplicate: $spec (already configured as: ${_dr_seen_ids[$id_key]})"
         else
-            seen_paths[$path]=1
-            seen_ids[$id_key]="$spec"
-            echo "$spec"
+            _dr_seen_paths[$path]="$spec"
+            _dr_path_ids[$path]="$repo_id"
+            _dr_path_refs[$path]="$branch"
+            _dr_seen_ids[$id_key]="$spec"
+            _dr_selected+=("$spec")
         fi
     done
+
+    if [[ $# -eq 3 ]]; then
+        _set_out_array "$1" "${_dr_selected[@]+"${_dr_selected[@]}"}" &&
+            _set_out_array "$2" "${_dr_conflicts[@]+"${_dr_conflicts[@]}"}" &&
+            _set_out_array "$3" "${_dr_winners[@]+"${_dr_winners[@]}"}"
+    elif [[ ${#_dr_selected[@]} -gt 0 ]]; then
+        printf '%s\n' "${_dr_selected[@]}"
+    fi
 }
 
 # Detect path collisions (different repos -> same path)
 # Input: lines of repo specs (stdin)
 # Output: collision warnings to stderr, return 1 if collisions found
 detect_collisions() {
-    local -A path_to_repo
-    local collisions=0
-
-    while IFS= read -r spec; do
-        local url branch local_name path repo_id
-        if ! resolve_repo_spec "$spec" "$PROJECTS_DIR" "$LAYOUT" url branch local_name path repo_id; then
-            log_warn "Invalid repo spec (cannot check collisions): $spec"
-            ((collisions++))
-            continue
-        fi
-
-        # Build display label
-        local repo_label="$repo_id"
-        [[ -n "$local_name" ]] && repo_label="${repo_id} as ${local_name}"
-
-        if [[ -n "${path_to_repo[$path]:-}" && "${path_to_repo[$path]}" != "$repo_label" ]]; then
-            log_warn "Collision detected:"
-            log_warn "  Path: $path"
-            log_warn "  Configured: ${path_to_repo[$path]} (will be synced)"
-            log_warn "  Skipped:    $repo_label (same path)"
-            log_warn "  To fix: Change layout to 'owner-repo' in config"
-            ((collisions++))
+    # Keep this validator's invalid-input refusal without changing the list
+    # loader's existing policy of warning and skipping malformed lines.
+    local _dc_input="" _dc_spec _dc_url _dc_branch _dc_name _dc_path _dc_id _dc_invalid=false
+    while IFS= read -r _dc_spec; do
+        [[ -n "$_dc_spec" ]] || continue
+        if ! resolve_repo_spec "$_dc_spec" "$PROJECTS_DIR" "$LAYOUT" _dc_url _dc_branch _dc_name _dc_path _dc_id; then
+            log_warn "Invalid repo spec (cannot check collisions): $_dc_spec"
+            _dc_invalid=true
         else
-            path_to_repo[$path]="$repo_label"
+            _dc_input+="$_dc_spec"$'\n'
         fi
     done
-
-    [[ $collisions -eq 0 ]]
+    local -a _dc_selected=() _dc_conflicts=() _dc_winners=()
+    run_with_input "$_dc_input" dedupe_repos _dc_selected _dc_conflicts _dc_winners || return 1
+    [[ "$_dc_invalid" != true && ${#_dc_conflicts[@]} -eq 0 ]]
 }
 
 # Get all repos from all list files in repos.d/
-# Output: unique repo specs (deduplicated)
+# Output: unique repo specs, or the three caller arrays accepted by dedupe_repos.
+# Array mode avoids losing selection diagnostics through command substitution.
 get_all_repos() {
     local repos_dir="${RU_CONFIG_DIR}/repos.d"
     local all_repos=""
@@ -12256,7 +12270,8 @@ get_all_repos() {
             log_error "Repository list path is not an accessible directory: $repos_dir"
             return 1
         fi
-        return 0
+        run_with_input "" dedupe_repos "$@"
+        return $?
     fi
     if [[ ! -r "$repos_dir" || ! -x "$repos_dir" ]]; then
         log_error "Could not read repository list directory: $repos_dir"
@@ -12283,9 +12298,7 @@ get_all_repos() {
     done
 
     # Deduplicate and output
-    if [[ -n "$all_repos" ]]; then
-        printf '%s' "$all_repos" | dedupe_repos
-    fi
+    run_with_input "$all_repos" dedupe_repos "$@"
 }
 
 # Find the configured repo spec for a repo_id (preserves branch pins/custom names)
@@ -14109,7 +14122,7 @@ aggregate_results() {
             skipped|dry_run) ((skipped++)) ;;
             dep_error|auth_error) ((system_errors++)) ;;
             failed|timeout)  ((failed++)) ;;
-            diverged|dirty|conflict|mismatch|not_git|branch_error|no_remote|no_upstream|invalid) ((conflicts++)) ;;
+            diverged|dirty|conflict|collision|mismatch|not_git|branch_error|no_remote|no_upstream|invalid) ((conflicts++)) ;;
             *)           ((skipped++)) ;;
         esac
     done < "$RESULTS_FILE"
@@ -14457,16 +14470,29 @@ cmd_sync() {
     fi
 
     # Load all repos from config (checks all .txt files in repos.d/)
-    local repo_spec configured_repos
-    if ! configured_repos=$(get_all_repos); then
+    local repo_spec
+    local -a repos=() collision_specs=() collision_winners=()
+    if ! get_all_repos repos collision_specs collision_winners; then
         log_error "Could not read configured repositories; sync was not started"
         [[ "$JSON_OUTPUT" != true ]] || emit_structured "$(build_json_envelope sync '{"error":{"reason":"config_read_failed"}}' '{"exit_code":3}')"
         return 3
     fi
-    local repos=()
-    while IFS= read -r line; do
-        [[ -n "$line" ]] && repos+=("$line")
-    done < <(printf '%s\n' "$configured_repos")
+
+    # A losing specification must never become a worker or a completed path.
+    # Report it on every run, including resumes that already finished its winner.
+    local collision_index collision_details
+    for ((collision_index=0; collision_index<${#collision_specs[@]}; collision_index++)); do
+        local url branch custom_name local_path repo_id
+        resolve_repo_spec "${collision_specs[collision_index]}" "$PROJECTS_DIR" "$LAYOUT" url branch custom_name local_path repo_id || return 3
+        collision_details=$(printf '{"requested_ref":"%s","configured_spec":"%s","selected_spec":"%s"}' \
+            "$(json_escape "$branch")" "$(json_escape "${collision_specs[collision_index]}")" \
+            "$(json_escape "${collision_winners[collision_index]}")")
+        if ! write_result "$repo_id" skip collision 0 "destination already selected by ${collision_winners[collision_index]}" "$local_path" "$collision_details"; then
+            log_error "Cannot record conflicting repository specification"
+            [[ "$JSON_OUTPUT" != true ]] || emit_structured "$(build_json_envelope sync '{"error":{"reason":"collision_report_failed"}}' '{"exit_code":3}')"
+            return 3
+        fi
+    done
 
     # No arguments - check for configured repos
     if [[ ${#repos[@]} -eq 0 ]]; then
@@ -14501,7 +14527,12 @@ cmd_sync() {
     # A preview must compare the corresponding execution options, so --dry-run
     # alone does not invalidate completions from a saved real run.
     local sync_snapshot_hash
-    sync_snapshot_hash=$(printf '%s\0' "$configured_repos" "$PROJECTS_DIR" "$LAYOUT" "$CLONE_ONLY" "$PULL_ONLY" false "$FETCH_REMOTES" "$AUTOSTASH" "$UPDATE_STRATEGY" | cksum) || return 3
+    sync_snapshot_hash=$({
+        printf '%s\0' "$PROJECTS_DIR" "$LAYOUT" "$CLONE_ONLY" "$PULL_ONLY" false "$FETCH_REMOTES" "$AUTOSTASH" "$UPDATE_STRATEGY"
+        printf '%s\0' "${#repos[@]}" "${repos[@]+"${repos[@]}"}" \
+            "${#collision_specs[@]}" "${collision_specs[@]+"${collision_specs[@]}"}" \
+            "${collision_winners[@]+"${collision_winners[@]}"}"
+    } | cksum) || return 3
 
     # Resume support: check for interrupted sync
     SYNC_COMPLETED=()
@@ -14681,18 +14712,15 @@ cmd_status() {
     fi
 
     # Load all repos from config (reads from all *.txt files in repos.d/)
-    local configured_repos
-    if ! configured_repos=$(get_all_repos); then
+    local -a repos=() collision_specs=() collision_winners=()
+    if ! get_all_repos repos collision_specs collision_winners; then
         log_error "Could not read configured repositories; status is incomplete"
         [[ "$JSON_OUTPUT" != true ]] || emit_structured "$(build_json_envelope status '{"error":{"reason":"config_read_failed"}}' '{"exit_code":3}')"
         return 3
     fi
-    local repos=()
-    while IFS= read -r line; do
-        [[ -n "$line" ]] && repos+=("$line")
-    done < <(printf '%s\n' "$configured_repos")
 
-    local total=${#repos[@]}
+    local total=$((${#repos[@]} + ${#collision_specs[@]}))
+    [[ ${#collision_specs[@]} -eq 0 ]] || status_exit=2
 
     # Check for configured repos
     if [[ "$total" -eq 0 ]]; then
@@ -14775,6 +14803,19 @@ cmd_status() {
             [[ "$dirty" == "true" ]] && status_display="${status_display}${YELLOW}*${RESET}"
             [[ "$status" != pin_mismatch ]] || branch_name="${branch_name:-detached} (expected $branch)"
             printf "%-${max_repo_len}s  %-12b %-15s %d/%d\n" "$repo_id" "$status_display" "$branch_name" "$ahead" "$behind" >&2
+        fi
+    done
+    # These requests were deliberately not inspected or fetched: their selected
+    # destination belongs to an earlier specification, possibly on another pin.
+    local collision_index
+    for ((collision_index=0; collision_index<${#collision_specs[@]}; collision_index++)); do
+        resolve_repo_spec "${collision_specs[collision_index]}" "$PROJECTS_DIR" "$LAYOUT" url branch custom_name local_path repo_id || return 3
+        if [[ "$JSON_OUTPUT" == true ]]; then
+            rows+=("$(printf '{"repo":"%s","path":"%s","status":"collision","branch":"","requested_ref":"%s","ahead":-1,"behind":-1,"dirty":false,"mismatch":false,"freshness":"unavailable","configured_spec":"%s","selected_spec":"%s"}' \
+                "$(json_escape "$repo_id")" "$(json_escape "$local_path")" "$(json_escape "$branch")" \
+                "$(json_escape "${collision_specs[collision_index]}")" "$(json_escape "${collision_winners[collision_index]}")")")
+        else
+            printf "%-${max_repo_len}s  %-12s %-15s %s\n" "$repo_id" collision "${branch:-default}" 'not selected' >&2
         fi
     done
     if [[ "$JSON_OUTPUT" == true ]]; then
@@ -34229,9 +34270,11 @@ _robot_docs_schemas() {
               "properties": {
                 "repo": {"type": "string", "description": "Repository identifier (owner/name)"},
                 "path": {"type": "string", "description": "Local filesystem path"},
-                "status": {"type": "string", "enum": ["current", "behind", "ahead", "diverged", "missing", "not_git", "no_upstream", "fetch_failed", "pin_mismatch"], "description": "Checkout status relative to its configured pin and upstream"},
+                "status": {"type": "string", "enum": ["current", "behind", "ahead", "diverged", "missing", "not_git", "no_upstream", "fetch_failed", "pin_mismatch", "collision"], "description": "Checkout status relative to its configured pin and upstream"},
                 "branch": {"type": "string", "description": "Current branch name, empty when detached"},
                 "requested_ref": {"type": "string", "description": "Configured branch or tag, empty when unpinned"},
+                "configured_spec": {"type": "string", "description": "Conflicting request skipped at a shared destination"},
+                "selected_spec": {"type": "string", "description": "First configured request selected for a conflicting destination"},
                 "freshness": {"type": "string", "enum": ["cached", "fetched", "failed", "unavailable"]},
                 "ahead": {"type": "integer", "description": "Commits ahead of remote"},
                 "behind": {"type": "integer", "description": "Commits behind remote"},
@@ -34305,6 +34348,8 @@ _robot_docs_schemas() {
                 "action": {"type": "string"},
                 "status": {"type": "string"},
                 "message": {"type": "string", "description": "Additional context for the status"},
+                "configured_spec": {"type": "string", "description": "Conflicting request skipped at a shared destination"},
+                "selected_spec": {"type": "string", "description": "First configured request selected for a conflicting destination"},
                 "duration": {"type": "integer", "minimum": 0},
                 "path": {"type": "string"}
               }

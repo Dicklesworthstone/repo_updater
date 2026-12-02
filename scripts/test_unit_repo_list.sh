@@ -20,6 +20,7 @@ source "$SCRIPT_DIR/test_framework.sh"
 # Source the functions we need to test
 source_ru_function "_is_valid_var_name"
 source_ru_function "_set_out_var"
+source_ru_function "_set_out_array"
 source_ru_function "_is_safe_path_segment"
 source_ru_function "_is_safe_group_path"
 source_ru_function "load_repo_list"
@@ -771,6 +772,64 @@ test_get_all_repos_deduplicates() {
     log_test_pass "$test_name"
 }
 
+test_get_all_repos_preserves_collision_selection() {
+    local test_name="get_all_repos distinguishes duplicate requests from conflicting destinations"
+    log_test_start "$test_name"
+    local test_env
+    test_env=$(create_test_env)
+    local RU_CONFIG_DIR="$test_env/config" PROJECTS_DIR="$test_env/projects" LAYOUT=flat
+    mkdir -p "$RU_CONFIG_DIR/repos.d"
+    printf '%s\n' 'owner/shared@main' 'owner/independent' > "$RU_CONFIG_DIR/repos.d/a.txt"
+    printf '%s\n' 'git@github.com:owner/shared.git@main' 'other/shared' 'owner/shared@release' \
+        'owner/shared@main as separate' 'owner/grouped@main in one' 'owner/grouped@next in two' > "$RU_CONFIG_DIR/repos.d/z.txt"
+
+    local spec=caller-sentinel
+    local -a selected=() conflicts=() winners=()
+    get_all_repos selected conflicts winners > "$test_env/stdout" 2> "$test_env/stderr"
+    assert_equals 0 "$?" "Classification succeeds while retaining conflicting requests"
+    assert_equals caller-sentinel "$spec" "Array classification preserves the caller's spec variable"
+    assert_equals '' "$(cat "$test_env/stdout")" "Array classification does not leak data onto stdout"
+    assert_equals 5 "${#selected[@]}" "Distinct destinations and different group pins remain selected"
+    assert_equals 'owner/shared@main' "${selected[0]}" "The first request owns its destination"
+    assert_equals 2 "${#conflicts[@]}" "Different owner and different pin are both conflicts"
+    assert_equals other/shared "${conflicts[0]}" "The different repository remains visible"
+    assert_equals owner/shared@release "${conflicts[1]}" "The conflicting pin remains visible"
+    assert_equals owner/shared@main "${winners[0]}" "Repository conflict is bound to the first winner"
+    assert_equals owner/shared@main "${winners[1]}" "Pin conflict is bound to the same first winner"
+    assert_contains "$(cat "$test_env/stderr")" 'owner-repo/full' "Warning includes a way to resolve collisions"
+
+    local selected_text
+    selected_text=$(get_all_repos 2>/dev/null)
+    assert_equals "$(printf '%s\n' "${selected[@]}")" "$selected_text" "Stream and array selection use the same policy"
+
+    # Output arrays reset on an empty configuration, including a missing directory.
+    RU_CONFIG_DIR="$test_env/absent"
+    get_all_repos selected conflicts winners
+    assert_equals 0 "${#selected[@]}" "Empty configuration clears selected output"
+    assert_equals 0 "${#conflicts[@]}" "Empty configuration clears conflict output"
+    assert_equals 0 "${#winners[@]}" "Empty configuration clears winner output"
+    log_test_pass "$test_name"
+}
+
+test_detect_collisions_checks_ref_identity() {
+    local test_name="detect_collisions distinguishes equivalent URLs from incompatible pins"
+    log_test_start "$test_name"
+    local test_env
+    test_env=$(create_test_env)
+    local PROJECTS_DIR="$test_env/projects" LAYOUT=flat
+    local rc=0
+    printf '%s\n' 'owner/repo@main' 'https://github.com/owner/repo.git@main' | detect_collisions || rc=$?
+    assert_equals 0 "$rc" "Equivalent URL forms with the same pin are duplicates"
+    rc=0
+    printf '%s\n' 'owner/repo@main' 'owner/repo@release' | detect_collisions 2> "$test_env/pin.stderr" || rc=$?
+    assert_equals 1 "$rc" "Different pins at one path are conflicts"
+    assert_contains "$(cat "$test_env/pin.stderr")" owner/repo@release "Pin collision names the rejected request"
+    rc=0
+    printf '%s\n' 'owner/repo' 'invalid' | detect_collisions 2>/dev/null || rc=$?
+    assert_equals 1 "$rc" "An invalid specification cannot produce a collision-free verdict"
+    log_test_pass "$test_name"
+}
+
 test_get_all_repos_ignores_non_txt() {
     local test_name="get_all_repos ignores non-.txt files"
     log_test_start "$test_name"
@@ -970,6 +1029,7 @@ run_test test_detect_collisions_same_repo_no_collision
 run_test test_detect_collisions_flat_layout_collision
 run_test test_detect_collisions_owner_repo_layout_no_collision
 run_test test_detect_collisions_custom_name_collision
+run_test test_detect_collisions_checks_ref_identity
 
 # get_all_repos tests
 run_test test_get_all_repos_empty_when_no_dir
@@ -977,6 +1037,7 @@ run_test test_get_all_repos_empty_when_no_txt_files
 run_test test_get_all_repos_loads_single_file
 run_test test_get_all_repos_loads_multiple_files
 run_test test_get_all_repos_deduplicates
+run_test test_get_all_repos_preserves_collision_selection
 run_test test_get_all_repos_ignores_non_txt
 run_test test_get_all_repos_rejects_partial_list_failure
 run_test test_configured_commands_reject_list_failure

@@ -405,6 +405,26 @@ test_actual_empty_and_failure_schemas() {
     cleanup_structured_conformance
 }
 
+test_actual_collision_schemas() {
+    setup_structured_conformance
+    printf '%s\n' owner/shared other/shared owner/shared@release > "$RU_CONFIG_DIR/repos.d/public.txt"
+    assert_cli_schema collision-sync 2 sync sync --dry-run --json
+    assert_success "Sync retains every colliding request in its structured summary" jq -e \
+        '.data.summary.total == 3 and .data.summary.conflicts == 2 and
+         ([.data.repos[] | select(.status == "collision" and .action == "skip" and
+            .selected_spec == "owner/shared" and (.configured_spec | length > 0))] | length) == 2' \
+        "$E2E_LOG_DIR/collision-sync.stdout"
+    assert_cli_schema collision-status 2 status status --no-fetch --json
+    assert_success "Status reports unavailable freshness for the losing repository and pin" jq -e \
+        '.data.total == 3 and ([.data.repos[] | select(.status == "collision" and
+            .freshness == "unavailable" and .selected_spec == "owner/shared" and
+            (.configured_spec | length > 0))] | length) == 2' "$E2E_LOG_DIR/collision-status.stdout"
+    printf '%s\n' owner/shared 'other/shared as other-shared' 'owner/shared@release as release' > "$RU_CONFIG_DIR/repos.d/public.txt"
+    assert_cli_schema resolved-collision-sync 0 sync sync --dry-run --json
+    assert_cli_schema resolved-collision-status 0 status status --no-fetch --json
+    cleanup_structured_conformance
+}
+
 test_configured_read_failure_schemas() {
     setup_structured_conformance
     local command_name
@@ -1203,6 +1223,7 @@ run_test test_schemas_has_command_schemas
 run_test test_schema_shortcut
 run_test test_version_matches
 run_test test_actual_empty_and_failure_schemas
+run_test test_actual_collision_schemas
 run_test test_configured_read_failure_schemas
 run_test test_actual_config_command_schemas
 run_test test_actual_review_action_recovery_schemas
