@@ -57,11 +57,20 @@ create_tracking_mock_tmux() {
         "    done" \
         "    printf \"%s\\n\" \"\$sid\" >> \"$spawn_log\"" \
         '    printf "%s\n" "${runner%/*}/ready" > "$TRACKING_TMUX_STARTS.$sid"' \
+        '    if [[ -f "$TRACKING_TMUX_STARTS.fail-after-start" ]]; then mkdir "${runner%/*}/state"; fi' \
+        '    if [[ -f "$TRACKING_TMUX_STARTS.signal-during-start" ]]; then kill -TERM "$PPID"; fi' \
         "    exit 0 ;;" \
         "  has-session) exit 0 ;;" \
         "  list-panes) echo \"1\"; exit 0 ;;" \
-        "  list-sessions) exit 0 ;;" \
-        "  kill-session) printf '%s\\n' \"\${2:-}\" >> \"$spawn_log.stops\"; exit 0 ;;" \
+        '  list-sessions)' \
+        '    if [[ -f "$TRACKING_TMUX_STARTS.block-stop" ]]; then' \
+        '      if [[ "${2:-}" == "#{session_id} #{session_name}" ]]; then' \
+        '        while IFS= read -r sid; do printf '\''$42 %s\n'\'' "$sid"; done < "$TRACKING_TMUX_STARTS"' \
+        '      else cat "$TRACKING_TMUX_STARTS"; fi' \
+        '    fi; exit 0 ;;' \
+        '  kill-session)' \
+        '    printf '\''%s\n'\'' "${2:-}" >> "$TRACKING_TMUX_STARTS.stops"' \
+        '    [[ ! -f "$TRACKING_TMUX_STARTS.block-stop" ]]; exit $? ;;' \
         "  send-keys) exit 0 ;;" \
         "  -V) echo \"tmux 3.4\"; exit 0 ;;" \
         "  *) exit 0 ;;" \
@@ -187,7 +196,7 @@ wait_pid() {
 test_ntm_review_final_plan_handoff() {
     require_review_tools || return 0
     local scenario
-    for scenario in complete partial replaced renamed stop-failed; do
+    for scenario in complete partial replaced renamed stop-failed spawn-partial spawn-partial-stop-failed; do
         setup_review_env 1
         local NTM_BASE_MOCK="$E2E_PROJECT_DIR/scripts/test_bin/ntm" NTM_HANDOFF_SCENARIO="$scenario"
         export NTM_BASE_MOCK NTM_HANDOFF_SCENARIO
@@ -196,6 +205,10 @@ test_ntm_review_final_plan_handoff() {
 case "$1" in
     --robot-spawn=*)
         output=$("$NTM_BASE_MOCK" "$@") || exit $?
+        if [[ "$NTM_HANDOFF_SCENARIO" == spawn-partial* ]]; then
+            printf '%s\n' "$output" | jq '.success=false | .agents |= map(. + {pane_id:"%101",ready:false})'
+            exit 3
+        fi
         printf '%s\n' "$output" | jq '.agents |= map(. + {pane_id:"%101"})'
         ;;
     --robot-send=*)
@@ -243,7 +256,7 @@ case "$1" in
         printf 'Review in progress.\n' ;;
     kill-session)
         [[ "$3" == '$42' ]] || exit 2
-        [[ "$NTM_HANDOFF_SCENARIO" != stop-failed ]] || exit 2
+        [[ "$NTM_HANDOFF_SCENARIO" != *stop-failed ]] || exit 2
         printf '%s\n' "${3#=}" > "$NTM_MOCK_STATE_FILE.stopped" ;;
     list-sessions) echo '$42' ;;
     *) exit 2 ;;
@@ -252,6 +265,22 @@ TMUX
         local output="$E2E_LOG_DIR/result" err="$E2E_LOG_DIR/err"
         "$E2E_RU_SCRIPT" review --mode=ntm --parallel=1 --plan --json --non-interactive > "$output" 2> "$err" &
         local pid=$! rc=0
+        if [[ "$scenario" == spawn-partial* ]]; then
+            wait_pid "$pid" 20 || rc=$?
+            assert_file_not_exists "$NTM_MOCK_LAST_PROMPT" "An unready native agent receives no review work"
+            assert_equals owner/repo0 "$(jq -r '.pending_repos[0]' "$RU_STATE_DIR/review/review-checkpoint.json")" "Partially created native work remains resumable"
+            if [[ "$scenario" == spawn-partial ]]; then
+                assert_equals 1 "$rc" "An unready native launch fails after confirmed cleanup"
+                assert_equals '$42' "$(cat "$NTM_MOCK_STATE_FILE.stopped")" "A failed native launch stops only the captured stable session"
+                assert_dir_not_exists "$RU_STATE_DIR/review.lock.d" "Confirmed partial-launch shutdown releases the lock"
+            else
+                assert_equals 3 "$rc" "An unconfirmed partial native shutdown is a system failure"
+                assert_file_not_exists "$NTM_MOCK_STATE_FILE.stopped" "The fixture leaves the original unready agent running"
+                assert_file_contains "$RU_STATE_DIR/review.lock.d/shutdown-pending/sessions" '|$42' "A failed native launch retains its stable ownership for recovery"
+            fi
+            e2e_cleanup
+            continue
+        fi
         if ! wait_for_path "$NTM_MOCK_LAST_PROMPT" 25; then
             cat "$err" >&2
             assert_equals delivered missing "NTM received the review instructions"
@@ -299,8 +328,14 @@ TMUX
             assert_equals 0 "$rc" "A current completed review exits successfully while the agent is at its prompt"
             assert_equals completed "$(jq -r '.data.repos["owner/repo0"].status' "$output")" "The validated repository completes"
         else
-            assert_equals 1 "$rc" "$scenario cannot complete the review"
+            local expected_rc=1
+            [[ "$scenario" != stop-failed ]] || expected_rc=3
+            assert_equals "$expected_rc" "$rc" "$scenario cannot complete the review"
             assert_equals owner/repo0 "$(jq -r '.pending_repos[0]' "$RU_STATE_DIR/review/review-checkpoint.json")" "$scenario remains resumable"
+        fi
+        if [[ "$scenario" == stop-failed ]]; then
+            assert_file_exists "$RU_STATE_DIR/review.lock.d/shutdown-pending/sessions" "Unconfirmed completion shutdown retains the owned session"
+            assert_file_contains "$RU_STATE_DIR/review.lock.d/shutdown-pending/sessions" '|$42' "Shutdown recovery binds the original stable session identity"
         fi
         if [[ "$scenario" == complete || "$scenario" == partial ]]; then
             assert_file_exists "$NTM_MOCK_STATE_FILE.stopped" "The owned idle session is stopped"
@@ -411,6 +446,74 @@ CLOCK
     assert_equals "=$(cat "$spawn")" "$(cat "$spawn.stops")" "Stopped exactly the dispatched session"
     assert_equals '["owner/repo0"]' "$(jq -c '.pending_repos' "$checkpoint")" "Resume retains the active repository"
     assert_equals '[]' "$(jq -c '.completed_repos' "$checkpoint")" "Unfinished review earns no completion"
+    e2e_cleanup
+}
+
+test_signal_during_launch_registers_then_stops_session() {
+    require_review_tools || return 0
+    local scenario
+    for scenario in success artifact-failure; do
+        log_test_start "e2e: cancellation during $scenario launch cannot orphan the new agent"
+        setup_review_env 2
+        local spawn="$E2E_TEMP_DIR/started" rc=0
+        create_tracking_mock_tmux "$spawn"
+        : > "$spawn.signal-during-start"
+        [[ "$scenario" != artifact-failure ]] || : > "$spawn.fail-after-start"
+        "$E2E_RU_SCRIPT" review --mode=local --plan --parallel=2 --non-interactive --json \
+            > "$E2E_LOG_DIR/launch-signal.json" 2> "$E2E_LOG_DIR/launch-signal.stderr" &
+        local pid=$!
+        wait_pid "$pid" 30 || rc=$?
+        assert_equals 5 "$rc" "Launch interruption returns interrupted exit status"
+        assert_success "Launch interruption is truthful in machine output" \
+            jq -e '.data.status == "interrupted" and ._meta.exit_code == 5' "$E2E_LOG_DIR/launch-signal.json"
+        assert_equals 1 "$(wc -l < "$spawn" | tr -d ' ')" "No second repository starts after cancellation"
+        assert_equals "=$(cat "$spawn")" "$(cat "$spawn.stops")" "The partially launched session is stopped"
+        assert_success "Both repositories remain pending after cancelled launch" \
+            jq -e '.completed_repos == [] and (.pending_repos | sort) == ["owner/repo0","owner/repo1"]' \
+            "$RU_STATE_DIR/review/review-checkpoint.json"
+        assert_dir_not_exists "$RU_STATE_DIR/review.lock.d" "Confirmed launch shutdown releases the lock"
+        e2e_cleanup
+    done
+}
+
+test_failed_signal_shutdown_blocks_resume_until_session_absent() {
+    require_review_tools || return 0
+    log_test_start "e2e: failed shutdown retains ownership until the old agent is absent"
+    setup_review_env 1
+    local spawn="$E2E_TEMP_DIR/started" rc=0 sid
+    create_tracking_mock_tmux "$spawn"
+    : > "$spawn.block-stop"
+    "$E2E_RU_SCRIPT" review --mode=local --plan --parallel=1 --non-interactive --json \
+        > "$E2E_LOG_DIR/blocked-signal.json" 2> "$E2E_LOG_DIR/blocked-signal.stderr" &
+    local pid=$!
+    wait_for_path "$spawn" 20 || true
+    sid=$(cat "$spawn")
+    wait_for_mock_local_start "$sid" || true
+    sleep 0.2
+    kill -TERM "$pid"
+    wait_pid "$pid" 25 || rc=$?
+    assert_equals 5 "$rc" "Failed stop is still an interrupted invocation"
+    assert_dir_exists "$RU_STATE_DIR/review.lock.d" "The live agent retains the global lock"
+    assert_file_exists "$RU_STATE_DIR/review.lock.d/shutdown-pending/sessions" "Unconfirmed ownership survives coordinator exit"
+    assert_success "Active work stays pending in the recovery checkpoint" \
+        jq -e '.completed_repos == [] and .pending_repos == ["owner/repo0"]' \
+        "$RU_STATE_DIR/review/review-checkpoint.json"
+
+    rc=0
+    "$E2E_RU_SCRIPT" review --resume --dry-run --non-interactive --json \
+        > "$E2E_LOG_DIR/blocked-resume.json" 2> "$E2E_LOG_DIR/blocked-resume.stderr" || rc=$?
+    assert_equals 1 "$rc" "A stale coordinator PID does not authorize overlap with its live agent"
+    assert_file_contains "$E2E_LOG_DIR/blocked-resume.stderr" 'still running' "Resume explains the unresolved session"
+    assert_equals 1 "$(wc -l < "$spawn" | tr -d ' ')" "Blocked resume starts no replacement agent"
+
+    # The next list-sessions call observes absence; no production agent is killed.
+    mv "$spawn.block-stop" "$spawn.stop-confirmed"
+    rc=0
+    "$E2E_RU_SCRIPT" review --resume --dry-run --non-interactive --json \
+        > "$E2E_LOG_DIR/cleared-resume.json" 2> "$E2E_LOG_DIR/cleared-resume.stderr" || rc=$?
+    assert_equals 0 "$rc" "Confirmed absence permits safe stale-lock recovery"
+    assert_dir_not_exists "$RU_STATE_DIR/review.lock.d" "Recovered preview releases its own lock"
+    assert_file_exists "$RU_STATE_DIR/review/review-checkpoint.json" "Preview preserves resumable work"
     e2e_cleanup
 }
 
@@ -1445,6 +1548,8 @@ log_suite_start "E2E Tests: Review Dashboard, Failure Preservation, Local Driver
 run_test test_ntm_review_final_plan_handoff
 run_test test_session_failure_preserves_nonzero_exit_checkpoint_and_digest_isolation
 run_test test_runtime_limit_stops_last_active_repo
+run_test test_signal_during_launch_registers_then_stops_session
+run_test test_failed_signal_shutdown_blocks_resume_until_session_absent
 run_test test_local_review_retries_require_fresh_provider_results
 run_test test_no_plan_fails_and_resume_skips_completed_repo
 run_test test_local_driver_direct_log_no_fifo_deadlock_and_nonzero_exit

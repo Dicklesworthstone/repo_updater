@@ -1807,6 +1807,16 @@ starting another session. When the deadline expires, it stops active sessions,
 saves unfinished repositories for `ru review --resume`, and exits with code 5.
 A failure to stop a session or save its state gives exit code 3.
 
+`Ctrl+C` and `SIGTERM` stop new work, shut down confirmed owned sessions, and
+exit with code 5. A session created during an interrupted or failed launch is
+included in shutdown. Successfully completed repositories remain completed;
+unfinished repositories stay in the checkpoint for `ru review --resume`.
+
+If an owned session cannot be stopped, ru retains the review lock and records
+its identity. A later review refuses to start until it can confirm that session
+is gone. Inspect `ru review --status` and resolve the surviving session before
+resuming. Stale-lock recovery checks session existence without killing it.
+
 ### Review Analytics
 
 View statistics on past reviews:

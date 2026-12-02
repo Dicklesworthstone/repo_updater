@@ -17251,27 +17251,64 @@ check_stale_lock() {
     local lock_pid
     lock_pid=$(jq -r '.pid // empty' "$info_file" 2>/dev/null)
 
-    if [[ -z "$lock_pid" ]]; then
-        # Corrupt info file, treat as stale
-        log_warn "Found corrupt lock info file, cleaning up"
-        rm -f "$info_file"
-        dir_lock_release "$lock_dir"
-        return 0
+    if [[ -n "$lock_pid" ]] && kill -0 "$lock_pid" 2>/dev/null; then
+        return 1  # A live review owns this lock.
     fi
 
-    # Check if the process still exists
-    if ! kill -0 "$lock_pid" 2>/dev/null; then
-        # Process is dead, lock is stale
+    # A dead coordinator does not prove that its detached agents stopped.
+    # Retain a failed shutdown barrier until every recorded session is absent.
+    # This check is read-only: a reused session name is never ours to kill.
+    local shutdown_dir="$lock_dir/shutdown-pending"
+    if [[ -d "$shutdown_dir" ]]; then
+        local sessions observed_sessions observed_id observed_name sid owned_id extra count=0 probe_code=0
+        if [[ ! -s "$shutdown_dir/sessions" ]] || ! sessions=$(cat "$shutdown_dir/sessions"); then
+            log_error "Previous review shutdown is unconfirmed; inspect $shutdown_dir before resuming"
+            return 1
+        fi
+        observed_sessions=$(LC_ALL=C tmux list-sessions -F '#{session_id} #{session_name}' 2>&1) || probe_code=$?
+        if [[ "$probe_code" -ne 0 ]]; then
+            [[ "$probe_code" == 1 && "$observed_sessions" != *$'\n'* ]] || {
+                log_error "Cannot confirm that the previous review sessions stopped"
+                return 1
+            }
+            case "$observed_sessions" in
+                'no server running on /'?*|'error connecting to /'?*' (No such file or directory)') observed_sessions="" ;;
+                *) log_error "Cannot confirm that the previous review sessions stopped"; return 1 ;;
+            esac
+        fi
+        while IFS='|' read -r sid owned_id extra; do
+            if [[ -z "$sid" || -n "$extra" || ( -n "$owned_id" && ! "$owned_id" =~ ^\$[0-9]+$ ) ]]; then
+                log_error "Previous review shutdown record is invalid: $shutdown_dir/sessions"
+                return 1
+            fi
+            ((count++))
+            while IFS=' ' read -r observed_id observed_name; do
+                [[ -n "$observed_id" ]] || continue
+                if [[ ! "$observed_id" =~ ^\$[0-9]+$ || -z "$observed_name" ]]; then
+                    log_error "Cannot identify the remaining tmux sessions"
+                    return 1
+                fi
+                if [[ ( -n "$owned_id" && "$observed_id" == "$owned_id" ) ||
+                      ( -z "$owned_id" && "$observed_name" == "$sid" ) ]]; then
+                    log_error "Previous review session is still running: $sid; stop it before resuming"
+                    return 1
+                fi
+            done < <(printf '%s\n' "$observed_sessions")
+        done < <(printf '%s\n' "$sessions")
+        [[ "$count" -gt 0 ]] || return 1
+        rm -f -- "$shutdown_dir/sessions" && rmdir "$shutdown_dir" || return 1
+    fi
+
+    if [[ -z "$lock_pid" ]]; then
+        log_warn "Found corrupt lock info file, cleaning up"
+    else
         local run_id started_at
         run_id=$(jq -r '.run_id // "unknown"' "$info_file" 2>/dev/null)
         started_at=$(jq -r '.started_at // "unknown"' "$info_file" 2>/dev/null)
         log_warn "Found stale lock from dead process $lock_pid (run_id: $run_id, started: $started_at)"
-        rm -f "$info_file"
-        dir_lock_release "$lock_dir"
-        return 0  # Lock is stale
     fi
-
-    return 1  # Lock is valid
+    rm -f "$info_file"
+    dir_lock_release "$lock_dir"
 }
 
 # Acquire review lock (prevents concurrent reviews)
@@ -17744,6 +17781,10 @@ local_driver_start_session() {
         log_error "Failed to create tmux session: $session_name"
         return 1
     fi
+
+    # The caller must retain this ownership even if artifact setup below
+    # fails before the launch can return its normal session state.
+    REVIEW_LAUNCH_OWNED_SESSION="$session_name"
 
     # Move old results only after tmux has accepted this session name. A
     # duplicate start must not disturb an active provider. The new runner
@@ -18908,7 +18949,7 @@ handle_stalled_session() {
     else
         # Hard restart - stop and restart session
         log_error "Session $session_id persistently stalled, stopping"
-        driver_stop_session "$session_id" 2>/dev/null || true
+        driver_stop_session "$session_id" 2>/dev/null || return 3
         SESSION_STALL_COUNTS["$session_id"]=0
 
         # Signal that session needs restart
@@ -18942,9 +18983,7 @@ handle_session_error() {
     record_session_outcome "$session_id" "error" "$error_pattern" 2>/dev/null || true
 
     # Stop the errored session
-    driver_stop_session "$session_id" 2>/dev/null || true
-
-    return 0
+    driver_stop_session "$session_id" 2>/dev/null
 }
 
 # Handle a completed session
@@ -19329,6 +19368,10 @@ start_next_queued_session() {
 
     # Try to start the next viable repo; record failures durably without stalling the queue.
     while [[ ${#_pending_ref[@]} -gt 0 ]]; do
+        [[ "${REVIEW_INTERRUPTED:-false}" != true ]] || return 5
+        # Keep the whole queue-to-session transfer indivisible to cancellation.
+        # A signal during prompt preparation must not drop a dequeued repo.
+        REVIEW_STARTING_SESSION=true
         # Get next repo from pending list
         local repo_id="${_pending_ref[0]}"
         _pending_ref=("${_pending_ref[@]:1}")  # Remove first element
@@ -19344,6 +19387,8 @@ start_next_queued_session() {
             if declare -f review_orchestration_record_failure &>/dev/null; then
                 review_orchestration_record_failure "$repo_id" "no_worktree" 1
             fi
+            REVIEW_STARTING_SESSION=false
+            [[ "${REVIEW_INTERRUPTED:-false}" != true ]] || return 5
             continue
         fi
 
@@ -19368,6 +19413,11 @@ start_next_queued_session() {
 
         local prompt
         prompt=$(generate_review_prompt "$repo_id" "$wt_path" "${REVIEW_RUN_ID:-unknown}" "$items_json")
+        if [[ "${REVIEW_INTERRUPTED:-false}" == true ]]; then
+            _pending_ref=("$repo_id" "${_pending_ref[@]}")
+            REVIEW_STARTING_SESSION=false
+            return 5
+        fi
 
         # Load and start driver
         if [[ -z "${REVIEW_DRIVER_LOADED:-}" ]]; then
@@ -19380,7 +19430,9 @@ start_next_queued_session() {
                 if declare -f review_orchestration_record_failure &>/dev/null; then
                     review_orchestration_record_failure "$repo_id" "driver_failed" 3
                 fi
-                return 1
+                REVIEW_STARTING_SESSION=false
+                [[ "${REVIEW_INTERRUPTED:-false}" != true ]] || return 5
+                return 3
             fi
             REVIEW_DRIVER_LOADED=1
         fi
@@ -19391,15 +19443,35 @@ start_next_queued_session() {
             attempt="$BASHPID-$RANDOM-$RANDOM-$RANDOM-$RANDOM"
             prompt+=$'\n\n'"When the review is finished, write the final plan atomically with metadata.driver set to ntm and metadata.review_attempt set to \"$attempt\". Include this attempt value only in the finished plan, after answering outstanding questions. Return to the prompt when done."
         fi
-        if ! driver_start_session "$wt_path" "$session_id" "$prompt" >/dev/null; then
+        REVIEW_LAUNCH_OWNED_SESSION=""
+        local start_code=0
+        driver_start_session "$wt_path" "$session_id" "$prompt" >/dev/null || start_code=$?
+        if [[ "$start_code" -ne 0 ]]; then
             log_error "Failed to start session for $repo_id"
-            update_review_state ".repos[\"$repo_id\"].status = \"error\""
+            if [[ "${REVIEW_LAUNCH_OWNED_SESSION:-}" == "$session_id" ]]; then
+                # A failed launch can still own a detached process. Register
+                # it before shutdown so the finalizer can retry a failed stop.
+                _sessions_ref["$repo_id"]="$session_id"
+                update_review_state ".repos[\"$repo_id\"].status = \"in_progress\" | .repos[\"$repo_id\"].session_id = \"$session_id\""
+                if driver_stop_session "$session_id"; then
+                    unset "_sessions_ref[$repo_id]"
+                else
+                    log_error "Failed launch left an owned session running for $repo_id"
+                    review_orchestration_record_failure "$repo_id" "spawn_shutdown_failed" 3
+                    REVIEW_STARTING_SESSION=false
+                    [[ "${REVIEW_INTERRUPTED:-false}" != true ]] || return 5
+                    return 3
+                fi
+            fi
+            update_review_state ".repos[\"$repo_id\"].status = \"error\" | del(.repos[\"$repo_id\"].session_id)"
             if declare -f record_repo_outcome &>/dev/null; then
                 record_repo_outcome "$repo_id" "spawn_failed" "0" "0" "0" 2>/dev/null || true
             fi
             if declare -f review_orchestration_record_failure &>/dev/null; then
                 review_orchestration_record_failure "$repo_id" "spawn_failed" 1
             fi
+            REVIEW_STARTING_SESSION=false
+            [[ "${REVIEW_INTERRUPTED:-false}" != true ]] || return 5
             continue
         fi
 
@@ -19412,6 +19484,8 @@ start_next_queued_session() {
             ORCH_NTM_WORKTREES["$session_id"]="$wt_path"
         fi
         update_review_state ".repos[\"$repo_id\"].status = \"in_progress\" | .repos[\"$repo_id\"].session_id = \"$session_id\" | .repos[\"$repo_id\"].started_at = \"$started_at\""
+        REVIEW_STARTING_SESSION=false
+        [[ "${REVIEW_INTERRUPTED:-false}" != true ]] || return 5
 
         log_info "Started session for $repo_id (${#_sessions_ref[@]} active)"
         return 0
@@ -19550,6 +19624,24 @@ declare -g ORCH_TOTAL_REPOS=0
 declare -g ORCH_ITEMS_COMPLETED=0
 declare -g HANDLE_SESSION_LAST_OUTCOME="unknown"
 declare -g REVIEW_RESUME_COMPLETED_REPOS=""
+declare -g REVIEW_INTERRUPTED=false
+declare -g REVIEW_STARTING_SESSION=false
+declare -g REVIEW_LAUNCH_OWNED_SESSION=""
+declare -g REVIEW_TRANSITIONING_SESSION=false
+declare -g REVIEW_FINALIZING=false
+declare -g REVIEW_SHUTDOWN_BLOCKED=false
+
+review_handle_interrupt() {
+    REVIEW_INTERRUPTED=true
+    # The owning call must finish registering a newly spawned session, or
+    # finish stopping existing ones, before the EXIT cleanup can take over.
+    if [[ "$REVIEW_STARTING_SESSION" == true || "$REVIEW_TRANSITIONING_SESSION" == true || "$REVIEW_FINALIZING" == true ]]; then
+        return 0
+    fi
+    trap '' INT TERM
+    log_warn "Review interrupted; stopping owned sessions before saving recovery state"
+    exit 5
+}
 
 review_orchestration_record_failure() {
     local repo_id="$1"
@@ -19748,6 +19840,7 @@ review_orchestration_is_done() {
 
 review_orchestration_tick() {
     [[ "$ORCH_INITIALIZED" == "true" ]] || return 0
+    [[ "${REVIEW_INTERRUPTED:-false}" != true ]] || return 5
     # A deadline also applies when every repository has already started.
     # Returning through finalize stops active drivers and checkpoints their work.
     if ! review_orchestration_is_done; then
@@ -19778,13 +19871,17 @@ review_orchestration_tick() {
 
     # Start new sessions if capacity and pause state allow
     while can_start_new_session "${#ORCH_ACTIVE_SESSIONS[@]}" && [[ ${#ORCH_PENDING_REPOS[@]} -gt 0 ]]; do
+        [[ "${REVIEW_INTERRUPTED:-false}" != true ]] || return 5
         check_cost_budget || break
         if start_next_queued_session ORCH_ACTIVE_SESSIONS ORCH_PENDING_REPOS ORCH_REPO_ITEMS; then
             increment_repos_processed
         else
+            local start_code=$?
+            [[ "$start_code" -ne 3 && "$start_code" -ne 5 ]] || return "$start_code"
             break
         fi
     done
+    [[ "${REVIEW_INTERRUPTED:-false}" != true ]] || return 5
 
     if [[ ${#ORCH_ACTIVE_SESSIONS[@]} -gt 0 ]]; then
         check_review_runtime || return 5
@@ -19814,6 +19911,7 @@ review_orchestration_tick() {
 
         log_debug "Session $session_id: state=$confirmed_state"
 
+        REVIEW_TRANSITIONING_SESSION=true
         case "$confirmed_state" in
             waiting)
                 local wait_info reason recent_output="" wait_rc=0
@@ -19839,7 +19937,12 @@ review_orchestration_tick() {
 
                 if [[ "$wait_rc" -ne 0 ]]; then
                     log_error "Session $session_id cannot proceed in non-interactive mode (exit $wait_rc)"
-                    driver_stop_session "$session_id" 2>/dev/null || true
+                    if ! driver_stop_session "$session_id"; then
+                        review_orchestration_record_failure "$repo_id" "stop_failed" 3
+                        REVIEW_TRANSITIONING_SESSION=false
+                        [[ "${REVIEW_INTERRUPTED:-false}" != true ]] || return 5
+                        return 3
+                    fi
                     unset "ORCH_ACTIVE_SESSIONS[$repo_id]"
                     update_review_state ".repos[\"$repo_id\"].status = \"error\""
                     record_session_outcome "$session_id" "non_interactive_blocked" "0" "0" "$repo_id" 2>/dev/null || true
@@ -19847,9 +19950,9 @@ review_orchestration_tick() {
                 fi
                 ;;
             complete)
-                unset "ORCH_ACTIVE_SESSIONS[$repo_id]"
                 if handle_session_complete "$session_id" "$repo_id"; then
                     ORCH_COMPLETED_REPOS+=("$repo_id")
+                    unset "ORCH_ACTIVE_SESSIONS[$repo_id]"
                     local repo_item_lines=0
                     if [[ -n "${ORCH_REPO_ITEMS[$repo_id]:-}" ]]; then
                         repo_item_lines=$(printf "%s\n" "${ORCH_REPO_ITEMS[$repo_id]}" | wc -l | tr -d " ")
@@ -19863,6 +19966,12 @@ review_orchestration_tick() {
                     log_error "Session for $repo_id finished without valid review artifact ($fail_outcome)"
                     update_review_state ".repos[\"$repo_id\"].status = \"error\""
                     review_orchestration_record_failure "$repo_id" "$fail_outcome" 1
+                    if [[ "$fail_outcome" == stop_failed ]]; then
+                        REVIEW_TRANSITIONING_SESSION=false
+                        [[ "${REVIEW_INTERRUPTED:-false}" != true ]] || return 5
+                        return 3
+                    fi
+                    unset "ORCH_ACTIVE_SESSIONS[$repo_id]"
                 fi
                 ;;
             lost)
@@ -19874,13 +19983,26 @@ review_orchestration_tick() {
                 ;;
             error)
                 governor_record_error "session_error" "$session_id" 2>/dev/null || true
-                handle_session_error "$session_id"
+                if ! handle_session_error "$session_id"; then
+                    review_orchestration_record_failure "$repo_id" "stop_failed" 3
+                    REVIEW_TRANSITIONING_SESSION=false
+                    [[ "${REVIEW_INTERRUPTED:-false}" != true ]] || return 5
+                    return 3
+                fi
                 unset "ORCH_ACTIVE_SESSIONS[$repo_id]"
                 update_review_state ".repos[\"$repo_id\"].status = \"error\""
                 review_orchestration_record_failure "$repo_id" "session_error" 1
                 ;;
             stalled)
-                if ! handle_stalled_session "$session_id"; then
+                local stalled_code=0
+                handle_stalled_session "$session_id" || stalled_code=$?
+                if [[ "$stalled_code" -ne 0 ]]; then
+                    if [[ "$stalled_code" == 3 ]]; then
+                        review_orchestration_record_failure "$repo_id" "stop_failed" 3
+                        REVIEW_TRANSITIONING_SESSION=false
+                        [[ "${REVIEW_INTERRUPTED:-false}" != true ]] || return 5
+                        return 3
+                    fi
                     log_error "Session for $repo_id stopped after persistent stall"
                     unset "ORCH_ACTIVE_SESSIONS[$repo_id]"
                     update_review_state ".repos[\"$repo_id\"].status = \"error\""
@@ -19889,6 +20011,8 @@ review_orchestration_tick() {
                 fi
                 ;;
         esac
+        REVIEW_TRANSITIONING_SESSION=false
+        [[ "${REVIEW_INTERRUPTED:-false}" != true ]] || return 5
     done < <(printf "%s\n" "$active_keys")
 
     # Present pending questions in the ordinary interactive workflow too.
@@ -19902,12 +20026,31 @@ review_orchestration_tick() {
 }
 
 review_orchestration_finalize() {
-    local forced_exit="${1:-0}" shutdown_failed=false
+    local forced_exit="${1:-0}" shutdown_failed=false stop_failed=false
+    local shutdown_dir
+    shutdown_dir="$(get_review_lock_file).d/shutdown-pending"
+    REVIEW_FINALIZING=true
 
     # Stop any still-running sessions if exiting early (e.g., dashboard quit / interrupt)
     if [[ ${#ORCH_ACTIVE_SESSIONS[@]} -gt 0 ]]; then
         local active_keys="" repo_id=""
         active_keys=$(printf "%s\n" "${!ORCH_ACTIVE_SESSIONS[@]}")
+        # A directory is the durable barrier, including when writing its
+        # contents fails. Stale-lock recovery cannot admit another coordinator
+        # while an unconfirmed detached agent can still edit this worktree.
+        if ! mkdir -p "$shutdown_dir"; then
+            log_error "Could not preserve the review session shutdown barrier"
+            shutdown_failed=true
+        elif ! {
+            while IFS= read -r repo_id; do
+                local sid="${ORCH_ACTIVE_SESSIONS[$repo_id]:-}"
+                [[ -n "$sid" ]] || continue
+                printf '%s|%s\n' "$sid" "${ORCH_NTM_SESSION_IDS[$sid]:-}"
+            done < <(printf "%s\n" "$active_keys")
+        } > "$shutdown_dir/sessions"; then
+            log_error "Could not preserve the review session identities for shutdown"
+            shutdown_failed=true
+        fi
         while IFS= read -r repo_id; do
             [[ -z "$repo_id" ]] && continue
             local sid="${ORCH_ACTIVE_SESSIONS[$repo_id]:-}"
@@ -19919,8 +20062,17 @@ review_orchestration_finalize() {
             else
                 log_error "Could not stop review session $sid for $repo_id"
                 shutdown_failed=true
+                stop_failed=true
             fi
         done < <(printf "%s\n" "$active_keys")
+        if [[ "$stop_failed" == false ]]; then
+            if [[ -d "$shutdown_dir" ]] && ! { rm -f -- "$shutdown_dir/sessions" && rmdir "$shutdown_dir"; }; then
+                log_error "Could not retire the confirmed review shutdown barrier"
+                shutdown_failed=true
+            fi
+        else
+            REVIEW_SHUTDOWN_BLOCKED=true
+        fi
     fi
 
     # Update digest caches ONLY for legitimately completed repos
@@ -19933,6 +20085,7 @@ review_orchestration_finalize() {
         record_review_run "${#ORCH_COMPLETED_REPOS[@]}" "$ORCH_ITEMS_COMPLETED" "${COST_BUDGET_QUESTIONS_ASKED:-0}" || true
     fi
 
+    [[ "${REVIEW_INTERRUPTED:-false}" != true ]] || forced_exit=5
     if [[ "$forced_exit" =~ ^[0-9]+$ && "$forced_exit" -ne 0 ]]; then
         ORCH_EXIT_CODES+=("$forced_exit")
     elif [[ ${#ORCH_FAILED_REPOS[@]} -gt 0 && ${#ORCH_EXIT_CODES[@]} -eq 0 ]]; then
@@ -19958,11 +20111,15 @@ review_orchestration_finalize() {
     local n_rem=$((n_pend + n_def + n_act))
 
     if [[ "$shutdown_failed" == true ]]; then final_code=3; fi
+    # Cancellation is the invocation result even when a failing launch or
+    # stop has also recorded a repository error. Keep those errors in state.
+    [[ "${REVIEW_INTERRUPTED:-false}" != true ]] || final_code=5
     if [[ "$final_code" -ne 0 ]]; then
         if ! review_save_orchestration_checkpoint; then
             log_error "Could not checkpoint unfinished reviews"
             final_code=3
         fi
+        [[ "${REVIEW_INTERRUPTED:-false}" != true ]] || final_code=5
         log_warn "Orchestration finished with exit code $final_code ($n_done completed, $n_fail failed, $n_rem pending)"
     else
         log_success "Orchestration complete: $n_done repos processed"
@@ -19974,6 +20131,8 @@ review_orchestration_finalize() {
     fi
 
     ORCH_INITIALIZED="false"
+    REVIEW_FINALIZING=false
+    [[ "${REVIEW_INTERRUPTED:-false}" != true ]] || final_code=5
     return "$final_code"
 }
 
@@ -21180,21 +21339,21 @@ ntm_driver_start_session() {
     else
         operation_exit=$?
         log_error "ntm spawn failed: $spawn_result"
-        return "$operation_exit"
     fi
 
     # The native spawn envelope lists the user pane as well as the agent.
-    local pane_id pane_uid agent_identity
+    local pane_id pane_uid agent_identity identity_exit=1
+    [[ "$operation_exit" -eq 0 ]] || identity_exit="$operation_exit"
     if ! agent_identity=$(run_with_input "$spawn_result" jq -cer '
         [.agents[] | select(.type == "claude")] | select(length == 1) | .[0] |
         select((.pane | type == "string" and test("^[0-9]+\\.[0-9]+$")) and
                (.pane_id | type == "string" and test("^%[0-9]+$")))
     '); then
         log_error "NTM did not identify the requested agent pane"
-        return 1
+        return "$identity_exit"
     fi
-    pane_id=$(run_with_input "$agent_identity" jq -r .pane) || return 1
-    pane_uid=$(run_with_input "$agent_identity" jq -r .pane_id) || return 1
+    pane_id=$(run_with_input "$agent_identity" jq -r .pane) || return "$identity_exit"
+    pane_uid=$(run_with_input "$agent_identity" jq -r .pane_id) || return "$identity_exit"
 
     # Bind through the stable pane returned by spawn. Looking up the name
     # alone could adopt a replacement created before ownership was captured.
@@ -21202,12 +21361,24 @@ ntm_driver_start_session() {
     if ! binding=$(tmux display-message -p -t "$pane_uid" \
         '#{session_id} #{session_name} #{window_index}.#{pane_index} #{pane_id}'); then
         log_error "Could not identify the spawned pane for $session_name"
-        return 1
+        return "$identity_exit"
     fi
     tmux_id="${binding%% *}"
     if [[ ! "$tmux_id" =~ ^\$[0-9]+$ || "$binding" != "$tmux_id $session_name $pane_id $pane_uid" ]]; then
         log_error "The spawned pane no longer belongs to NTM review session $session_name"
-        return 1
+        return "$identity_exit"
+    fi
+
+    # A readiness, delivery, or artifact error can occur after creation.
+    # Save the stable identity now so the orchestrator can confirm shutdown
+    # even when this driver never reaches its successful return path.
+    declare -gA ORCH_NTM_PANES ORCH_NTM_SESSION_IDS
+    ORCH_NTM_PANES["$session_name"]="$pane_id"
+    ORCH_NTM_SESSION_IDS["$session_name"]="$tmux_id"
+    REVIEW_LAUNCH_OWNED_SESSION="$session_name"
+    if [[ "$operation_exit" -ne 0 ]]; then
+        local_driver_stop_session "$session_name" "$tmux_id"
+        return "$operation_exit"
     fi
 
     local send_result delivered_prompt
@@ -21233,9 +21404,6 @@ ntm_driver_start_session() {
         return 1
     fi
 
-    declare -gA ORCH_NTM_PANES ORCH_NTM_SESSION_IDS
-    ORCH_NTM_PANES["$session_name"]="$pane_id"
-    ORCH_NTM_SESSION_IDS["$session_name"]="$tmux_id"
     cat "$state_file"
     return 0
 }
@@ -23616,7 +23784,7 @@ run_dashboard() {
     enter_alt_screen
 
     # Handle interrupts: restore terminal and bubble up after cleanup
-    trap "interrupted=true; DASHBOARD_STATE[running]=false" INT TERM
+    trap "interrupted=true; REVIEW_INTERRUPTED=true; DASHBOARD_STATE[running]=false" INT TERM
 
     # Handle resize
     trap "DASHBOARD_STATE[refresh_needed]=true" SIGWINCH
@@ -27140,6 +27308,12 @@ cmd_review_actions() {
 cmd_review() {
     local review_start_epoch
     review_start_epoch=$(date +%s)
+    REVIEW_INTERRUPTED=false
+    REVIEW_STARTING_SESSION=false
+    REVIEW_LAUNCH_OWNED_SESSION=""
+    REVIEW_TRANSITIONING_SESSION=false
+    REVIEW_FINALIZING=false
+    REVIEW_SHUTDOWN_BLOCKED=false
 
     # Parse review-specific arguments
     parse_review_args
@@ -27305,14 +27479,34 @@ cmd_review() {
     # Set up cleanup trap for lock release
     # shellcheck disable=SC2064
     cleanup_review() {
+        local review_exit=$? finalize_code=0
+        trap '' INT TERM
         log_verbose "Cleaning up review session..."
-        release_review_lock
+        if [[ "${ORCH_INITIALIZED:-false}" == true ]]; then
+            # Signals and unexpected exits share the ordinary finalizer, so
+            # the lock is held until all owned agents have stopped and the
+            # completed/pending partition is durably checkpointed.
+            [[ "$review_exit" -ne 0 ]] || review_exit=5
+            review_orchestration_finalize "$review_exit" || finalize_code=$?
+            if [[ "$review_exit" -ne 5 && "$finalize_code" -ne 0 ]]; then
+                review_exit="$finalize_code"
+            fi
+            if [[ "${JSON_OUTPUT:-false}" == true ]]; then
+                build_review_completion_json "$REVIEW_RUN_ID" "$REVIEW_MODE" "${review_start_epoch:-0}" "$review_exit" || true
+            fi
+        fi
+        if [[ "${REVIEW_SHUTDOWN_BLOCKED:-false}" == true ]]; then
+            log_error "Review lock retained because an owned session did not stop; inspect 'ru review --status' before resuming"
+        else
+            release_review_lock
+        fi
         cleanup
+        exit "$review_exit"
     }
     trap cleanup_review EXIT
 
     # Handle interrupts gracefully
-    trap 'echo "" >&2; log_warn "Review interrupted - use --resume to continue"; exit 5' INT TERM
+    trap review_handle_interrupt INT TERM
 
     # Apply mode does not require discovery or a driver.
     if [[ "$REVIEW_MODE" == "apply" ]]; then
