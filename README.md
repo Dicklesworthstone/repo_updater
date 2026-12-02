@@ -3060,9 +3060,14 @@ and namespace overrides are refused before ownership inspection or cloning.
 6. Fast-forward the original branch only while its ownership and clean baseline still match. Retain failed attempts separately and proceed with other requests within the remaining deadline.
 7. Publish only accepted commits through the original captured destination, unless `--no-push` was specified. Report every request separately, including partial failure.
 
-The original `--timeout` budget is shared by isolation, all dependency sessions,
-native inspection, installation, host tests, promotion and requested publication;
-it is not restarted for each dependency. `--max-fix-attempts` remains the requested
+The original `--timeout` budget is shared by manager detection, dependency
+discovery, test-command selection, isolation, all dependency sessions, native
+inspection, installation, host tests, promotion and requested publication. This
+also bounds `--dry-run` scans and is not restarted for each manager or dependency.
+A stalled scan terminates its owned process group, retains its output and
+diagnostics, reports `status: "timeout"` with `error_code: "deadline_expired"`,
+and allows the next repository to proceed with its own budget. Process
+termination has a separate one-second grace period. `--max-fix-attempts` remains the requested
 repair budget inside an agent session; the host independently accepts or rejects
 the final candidate regardless of what that agent reports.
 

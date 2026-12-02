@@ -57,7 +57,7 @@ extract_function() {
 
 source <(extract_function "detect_package_managers" "$PROJECT_DIR/ru")
 for scan_function in _resolve_node_manager _dep_scan_pnpm _dep_scan_yarn_classic _dep_scan_error _dep_scan_pip_pins _check_outdated_for_manager check_outdated_deps \
-    cmd_dep_update _dep_update_skipped_json _filter_outdated_deps _filter_major_updates \
+    cmd_dep_update _dep_update_skipped_json _dep_update_timeout_json supervise_ai_deadline _filter_outdated_deps _filter_major_updates \
     validate_ai_session_result detect_test_command detect_dep_update_test_command run_test_gate \
     dep_update_pip_code _dep_update_evidence_file; do
     source_ru_function "$scan_function"
@@ -1642,6 +1642,110 @@ test_dep_update_counts_scan_failure() {
     )
 }
 
+test_dep_update_discovery_deadline() {
+    (
+        local failures_before=$TF_ASSERTIONS_FAILED fixture result rc started elapsed evidence child_pid
+        fixture=$(mktemp -d "${TMPDIR:-/tmp}/ru-scan-deadline.XXXXXX") || return 1
+        mkdir -p "$fixture/hung" "$fixture/healthy"
+        local JSON_OUTPUT=true ARGS=(--dry-run --major --timeout=2)
+        local PROJECTS_DIR="$fixture" LAYOUT=flat
+        get_all_repos() { printf 'fixture/hung\nfixture/healthy\n'; }
+        resolve_repo_spec() {
+            printf -v "$4" '%s' "$1"
+            printf -v "$5" '%s' ''
+            printf -v "$6" '%s' ''
+            printf -v "$7" '%s' "$fixture/${1##*/}"
+            printf -v "$8" '%s' "$1"
+        }
+        mkdir "$fixture/hung/.git" "$fixture/healthy/.git"
+        detect_package_managers() { printf '{"managers":["npm"]}\n'; }
+        _resolve_node_manager() { printf 'npm\tpackage.json\n'; }
+        npm() {
+            if [[ "$PWD" == "$fixture/hung" ]]; then
+                # A grandchild that ignores TERM must still be contained by
+                # the scan's process group. It must never write after timeout.
+                bash -c 'trap "" TERM; printf "%s\n" "$BASHPID" > "$1"; sleep 5; printf leaked > "$2"' \
+                    _ "$fixture/child.pid" "$fixture/leaked" &
+                wait
+                printf '{}\n'
+            else
+                printf '{"example":{"current":"1.0.0","wanted":"1.1.0","latest":"1.1.0"}}\n'
+                return 1
+            fi
+        }
+        run_dep_update_transactions() { printf 'unexpected update\n' > "$fixture/updated"; return 92; }
+        started=$SECONDS
+        result=$(cmd_dep_update); rc=$?
+        elapsed=$((SECONDS - started))
+        assert_dep_scan_result "$result" "$rc" 1 \
+            '.failed == 1 and .skipped == 0 and .processed == 1 and .updated == 0 and
+             .results[0].status == "timeout" and .results[0].error_code == "deadline_expired" and
+             .results[0].exit_code == 124 and .results[0].phase == "discovery" and
+             .results[0].deps_updated == 0 and .results[1].status == "pending"' \
+            "stalled discovery times out and the next repository still runs"
+        assert_success "scan finishes within the bounded deadline and termination grace" test "$elapsed" -le 5
+        assert_file_not_exists "$fixture/updated" "discovery timeout never starts an update"
+        evidence=$(printf '%s\n' "$result" | jq -r '.results[0].evidence_dir')
+        assert_file_exists "$evidence/scan.json" "partial scan bytes are retained"
+        assert_file_exists "$evidence/scan.stderr" "scan diagnostics are retained"
+        assert_file_exists "$fixture/child.pid" "the controlled scanner actually started its child"
+        child_pid=$(cat "$fixture/child.pid")
+        local child_state
+        child_state=$(ps -o stat= -p "$child_pid" 2>/dev/null) || child_state=""
+        assert_success "timed-out scanner child is stopped" test -z "${child_state//[Z[:space:]]/}"
+        assert_file_not_exists "$fixture/leaked" "timed-out scanner cannot mutate later"
+
+        # Complete-looking output is not usable if the manager never returns.
+        check_outdated_deps() {
+            printf '{"status":"ok","failed_managers":0,"total_outdated":0,"results":[]}\n'
+            sleep 5
+        }
+        ARGS=(--dry-run --major --timeout=1 "--repo=$fixture/healthy")
+        result=$(cmd_dep_update); rc=$?
+        assert_dep_scan_result "$result" "$rc" 1 \
+            '.failed == 1 and .skipped == 0 and .results[0].status == "timeout"' \
+            "partial current JSON cannot turn a hanging scan into success"
+        [[ "$TF_ASSERTIONS_FAILED" -eq "$failures_before" ]]
+    )
+}
+
+test_dep_update_shares_discovery_budget() {
+    (
+        local failures_before=$TF_ASSERTIONS_FAILED fixture result rc
+        fixture=$(mktemp -d "${TMPDIR:-/tmp}/ru-scan-budget.XXXXXX") || return 1
+        local JSON_OUTPUT=true ARGS=(--major --no-push --timeout=8 "--repo=$fixture" --test-cmd=true)
+        detect_package_managers() { printf '{"managers":["npm"]}\n'; }
+        ntm() { return 0; }
+        claude() { return 0; }
+        check_outdated_deps() {
+            sleep 2
+            printf '{"status":"ok","failed_managers":0,"total_outdated":1,"results":[{"manager":"npm","status":"ok","outdated":[{"name":"example","current":"1.0.0","latest":"1.1.0"}]}]}\n'
+        }
+        run_dep_update_transactions() {
+            jq -cn --argjson budget "$4" --argjson deadline "$8" --argjson now "$SECONDS" \
+                '{status:"failed",exit_code:7,deps_updated:0,dependencies:[],budget:$budget,deadline:$deadline,started:$now,
+                  error:"Controlled transaction failure"}'
+            return 7
+        }
+        result=$(cmd_dep_update); rc=$?
+        assert_dep_scan_result "$result" "$rc" 1 \
+            '.results[0].budget > 0 and .results[0].budget <= 6 and
+             .results[0].deadline - .results[0].started <= .results[0].budget' \
+            "updates receive the remaining budget and the original absolute deadline"
+
+        ARGS=(--major --no-push --timeout=1 "--repo=$fixture")
+        check_outdated_deps() {
+            printf '{"status":"ok","failed_managers":0,"total_outdated":1,"results":[{"manager":"npm","status":"ok","outdated":[{"name":"example","current":"1.0.0","latest":"1.1.0"}]}]}\n'
+        }
+        detect_dep_update_test_command() { sleep 5; printf 'true\n'; }
+        result=$(cmd_dep_update); rc=$?
+        assert_dep_scan_result "$result" "$rc" 1 \
+            '.failed == 1 and .results[0].status == "timeout" and .results[0].phase == "test_detection"' \
+            "test discovery also consumes the original deadline"
+        [[ "$TF_ASSERTIONS_FAILED" -eq "$failures_before" ]]
+    )
+}
+
 # Optional argument supplies retained read-only fixtures to the focused helper
 # runner. The stock suite creates and cleans its own fixtures as usual.
 test_dep_scan_npm_lockfile_contract() {
@@ -1836,6 +1940,8 @@ main() {
     run_test test_dep_update_manager_test_selection
     run_test test_dep_scan_missing_tools_and_partial_results
     run_test test_dep_update_counts_scan_failure
+    run_test test_dep_update_discovery_deadline
+    run_test test_dep_update_shares_discovery_budget
     run_test test_dep_scan_npm_lockfile_contract
     run_test test_dep_update_requires_test_command
 

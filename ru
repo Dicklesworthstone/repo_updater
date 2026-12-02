@@ -4577,6 +4577,7 @@ dep_update_promote_candidate() {
 run_dep_update_transactions() {
     (
     local repo="$1" plan="$2" test_command="$3" timeout_seconds="$4" agent="$5" no_push="$6" max_attempts="$7"
+    local inherited_deadline="${8:-}"
     local started=$SECONDS deadline count requests evidence head ref initial_head common lock target=null npm_lock=""
     local status=success result_exit=0 publication=not_requested error="" error_code=repository_preflight_failed records='[]' updated_count=0
     local request ordinal=0 attempt candidate_repo prompt single_plan session session_exit remaining candidate record dep_status operation_exit
@@ -4588,6 +4589,15 @@ run_dep_update_transactions() {
         return 4
     fi
     deadline=$((started + timeout_seconds))
+    if [[ -n "$inherited_deadline" ]]; then
+        if [[ ! "$inherited_deadline" =~ ^(0|[1-9][0-9]*)$ || ${#inherited_deadline} -gt 10 ]]; then
+            jq -cn --arg repo "$repo" '{repo:$repo,status:"failed",exit_code:4,error:"Invalid dependency transaction deadline",deps_updated:0,dependencies:[]}'
+            return 4
+        fi
+        # Discovery and updates share one budget. Never restart the clock at
+        # the transaction boundary, including the time spent validating inputs.
+        (( inherited_deadline >= deadline )) || deadline=$inherited_deadline
+    fi
     if ! requests=$(run_with_input "$plan" jq -cse '
         if length != 1 then error("Expected one plan") else .[0] end |
         . as $plan | [.results[] | .manager as $manager | .outdated[] | . + {manager:$manager}] |
@@ -4995,10 +5005,26 @@ cmd_dep_update() {
     for repo_path in ${repos_to_process[@]+"${repos_to_process[@]}"}; do
         local repo_name
         repo_name=$(basename "$repo_path")
+        local repo_deadline=$((SECONDS + timeout_seconds)) discovery_dir remaining
+        if ! discovery_dir=$(mktemp -d "${TMPDIR:-/tmp}/ru-dep-discovery.XXXXXX"); then
+            log_error "Could not prepare dependency discovery for $repo_name"
+            ((failed++))
+            results+=("$(jq -cn --arg repo "$repo_path" '{repo:$repo,status:"failed",error:"Cannot retain dependency discovery evidence"}')")
+            continue
+        fi
 
         # Detect package managers in this repo
         local managers_json detection_rc=0 managers_array
-        managers_json=$(detect_package_managers "$repo_path") || detection_rc=$?
+        ( supervise_ai_deadline "$repo_deadline" "$discovery_dir/detection.json" "$discovery_dir/detection.stderr" \
+            detect_package_managers "$repo_path" ) || detection_rc=$?
+        cat "$discovery_dir/detection.stderr" >&2
+        managers_json=$(cat "$discovery_dir/detection.json") || detection_rc=3
+        if [[ "$detection_rc" -eq 124 ]]; then
+            log_error "Dependency discovery timed out for $repo_name"
+            ((failed++))
+            results+=("$(_dep_update_timeout_json "$repo_path" detection "$discovery_dir")")
+            continue
+        fi
         if [[ "$detection_rc" -gt 1 ]] || ! managers_array=$(printf '%s\n' "$managers_json" | jq -cse '
             if length == 1 then .[0] else error("Expected one detection result") end |
             if type == "object" and .error == null and (.managers | type == "array")
@@ -5033,7 +5059,18 @@ cmd_dep_update() {
 
         # Check for outdated dependencies
         local outdated_json scan_rc=0 total_outdated
-        outdated_json=$(check_outdated_deps "$repo_path" "$manager_filter") || scan_rc=$?
+        # Supervise the entire scan, not each adapter separately: multiple
+        # managers and workspace members must consume the same repository limit.
+        ( supervise_ai_deadline "$repo_deadline" "$discovery_dir/scan.json" "$discovery_dir/scan.stderr" \
+            check_outdated_deps "$repo_path" "$manager_filter" ) || scan_rc=$?
+        cat "$discovery_dir/scan.stderr" >&2
+        outdated_json=$(cat "$discovery_dir/scan.json") || scan_rc=3
+        if [[ "$scan_rc" -eq 124 ]]; then
+            log_error "Dependency discovery timed out for $repo_name; no update session started"
+            ((failed++))
+            results+=("$(_dep_update_timeout_json "$repo_path" discovery "$discovery_dir")")
+            continue
+        fi
         # Stream JSON concurrently with its consumer; some Bash/macOS
         # here-string writes can block before jq begins reading.
         if [[ "$scan_rc" -gt 1 ]] || ! total_outdated=$(printf '%s\n' "$outdated_json" | jq -rse --argjson rc "$scan_rc" '
@@ -5097,6 +5134,13 @@ cmd_dep_update() {
         ((processed++))
         log_info "Processing $repo_name: $total_outdated outdated dependencies"
 
+        if (( SECONDS >= repo_deadline )); then
+            log_error "Dependency discovery exhausted the deadline for $repo_name"
+            ((failed++))
+            results+=("$(_dep_update_timeout_json "$repo_path" discovery "$discovery_dir")")
+            continue
+        fi
+
         if [[ "$dry_run" == "true" ]]; then
             printf 'Would update %s deps in: %s\n' "$total_outdated" "$repo_path" >&2
             echo "$outdated_json" | jq -r '
@@ -5122,7 +5166,17 @@ cmd_dep_update() {
         if [[ "$custom_test_cmd_set" == true ]]; then
             test_cmd="$custom_test_cmd"
         else
-            test_cmd=$(detect_dep_update_test_command "$repo_path" "$outdated_json") || test_detection_rc=$?
+            ( supervise_ai_deadline "$repo_deadline" "$discovery_dir/test-command.txt" "$discovery_dir/test-command.stderr" \
+                detect_dep_update_test_command "$repo_path" "$outdated_json" ) || test_detection_rc=$?
+            cat "$discovery_dir/test-command.stderr" >&2
+            test_cmd=$(cat "$discovery_dir/test-command.txt") || test_detection_rc=3
+        fi
+        remaining=$((repo_deadline - SECONDS))
+        if [[ "$test_detection_rc" -eq 124 || "$remaining" -le 0 ]]; then
+            log_error "Dependency setup exhausted the deadline for $repo_name; no update session started"
+            ((failed++))
+            results+=("$(_dep_update_timeout_json "$repo_path" test_detection "$discovery_dir")")
+            continue
         fi
         if [[ "$test_detection_rc" -ne 0 || ! "$test_cmd" =~ [^[:space:]] ]]; then
             log_error "No test command available for $repo_name; provide --test-cmd before updating dependencies"
@@ -5137,7 +5191,7 @@ cmd_dep_update() {
         log_info "Updating dependencies individually in $repo_name..."
         local session_result session_exit=0 status=failed
         session_result=$(run_dep_update_transactions "$repo_path" "$outdated_json" "$test_cmd" \
-            "$timeout_seconds" "$agent_type" "$no_push" "$max_fix_attempts") || session_exit=$?
+            "$remaining" "$agent_type" "$no_push" "$max_fix_attempts" "$repo_deadline") || session_exit=$?
         if run_with_input "$session_result" jq -es --argjson exit_code "$session_exit" \
             'length == 1 and (.[0] | .exit_code == $exit_code and
                 (.dependencies | type == "array") and (.deps_updated | type == "number" and . >= 0) and
@@ -5205,6 +5259,14 @@ cmd_dep_update() {
 # Usage: _dep_update_skipped_json <repo_path> <reason>
 _dep_update_skipped_json() {
     jq -cn --arg repo "$1" --arg reason "$2" '{repo:$repo,status:"skipped",reason:$reason}'
+}
+
+# A timed-out scanner may have emitted partial JSON. Retain those bytes as
+# evidence, but never promote them into a verified current/outdated result.
+_dep_update_timeout_json() {
+    jq -cn --arg repo "$1" --arg phase "$2" --arg evidence "$3" \
+        '{repo:$repo,status:"timeout",exit_code:124,error_code:"deadline_expired",phase:$phase,
+          error:"Per-repository dependency deadline expired",deps_updated:0,dependencies:[],evidence_dir:$evidence}'
 }
 
 # Filter outdated deps JSON by include/exclude patterns.
