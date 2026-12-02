@@ -126,6 +126,181 @@ _write_bound_push_plan() {
     ' > "$wt_path/.ru/review-plan.json"
 }
 
+_prepare_review_checkout_fixture() {
+    local env_root="$1" run_id="$2"
+    _setup_review_push_test "$env_root" "$run_id" || return 1
+    local origin="$env_root/origin.git" main_repo="$PROJECTS_DIR/repo"
+    _create_bare_remote "$origin" || return 1
+    _init_main_repo_with_origin "$origin" "$main_repo" || return 1
+    local base_sha wt_branch="ru/review/${REVIEW_RUN_ID}/owner-repo"
+    local wt_path="$RU_STATE_DIR/worktrees/$REVIEW_RUN_ID/owner_repo"
+    base_sha=$(git -C "$main_repo" rev-parse HEAD) || return 1
+    git -C "$main_repo" worktree add -b "$wt_branch" "$wt_path" main >/dev/null 2>&1 || return 1
+    record_worktree_mapping owner/repo "$wt_path" "$wt_branch" main "$main_repo" "$base_sha" || return 1
+    printf 'reviewed change\n' >> "$wt_path/file.txt"
+    git -C "$wt_path" add file.txt || return 1
+    git -C "$wt_path" commit -m 'Reviewed candidate' --quiet || return 1
+    _write_bound_push_plan "$wt_path" "$wt_branch" "$base_sha"
+}
+
+test_review_publication_restores_exact_checkout() {
+    local mode
+    for mode in detached branch; do
+        local env_root
+        env_root=$(create_test_env)
+        assert_exit_code 0 "$mode: prepare a real review candidate" _prepare_review_checkout_fixture "$env_root" "restore-$mode"
+        local main_repo="$PROJECTS_DIR/repo" origin="$env_root/origin.git"
+        local wt_path="$RU_STATE_DIR/worktrees/$REVIEW_RUN_ID/owner_repo"
+        local candidate_sha original_head expected_ref="" actual_ref
+        candidate_sha=$(git -C "$wt_path" rev-parse HEAD)
+        if [[ "$mode" == detached ]]; then
+            git -C "$main_repo" checkout --quiet --detach HEAD || return 1
+        else
+            git -C "$main_repo" checkout --quiet -b personal-work || return 1
+            expected_ref=refs/heads/personal-work
+        fi
+        printf '%s\n' 'useful work outside the reviewed branch' > "$main_repo/personal.txt"
+        git -C "$main_repo" add personal.txt || return 1
+        git -C "$main_repo" commit -m 'Preserved personal work' --quiet || return 1
+        original_head=$(git -C "$main_repo" rev-parse HEAD)
+
+        assert_exit_code 0 "$mode: reviewed candidate is published" push_worktree_changes owner/repo "$wt_path"
+        actual_ref=$(git -C "$main_repo" symbolic-ref --quiet HEAD) || actual_ref=""
+        assert_equals "$expected_ref" "$actual_ref" "$mode: original symbolic or detached state is restored"
+        assert_equals "$original_head" "$(git -C "$main_repo" rev-parse HEAD)" "$mode: exact original commit is restored"
+        assert_file_exists "$main_repo/personal.txt" "$mode: original checkout content is restored"
+        assert_equals "$candidate_sha" "$(git -C "$main_repo" rev-parse refs/heads/main)" "$mode: local published branch retains the candidate"
+        assert_equals "$candidate_sha" "$(git -C "$origin" rev-parse refs/heads/main)" "$mode: receiver retains the candidate"
+        assert_equals "$candidate_sha" "$(jq -r '.repos["owner/repo"].last_push_commit' "$(get_review_state_file)")" "$mode: publication records the candidate, not the restored checkout"
+        assert_equals "" "$(git -C "$main_repo" status --porcelain)" "$mode: restored checkout is clean"
+    done
+}
+
+test_review_rejected_push_restores_detached_checkout_and_retries() {
+    local env_root
+    env_root=$(create_test_env)
+    assert_exit_code 0 "prepare rejected-push fixture" _prepare_review_checkout_fixture "$env_root" restore-rejected
+    local main_repo="$PROJECTS_DIR/repo" origin="$env_root/origin.git"
+    local wt_path="$RU_STATE_DIR/worktrees/$REVIEW_RUN_ID/owner_repo"
+    local base_sha candidate_sha original_head actual_ref
+    base_sha=$(git -C "$origin" rev-parse refs/heads/main)
+    candidate_sha=$(git -C "$wt_path" rev-parse HEAD)
+    git -C "$main_repo" checkout --quiet --detach HEAD || return 1
+    printf 'detached work\n' > "$main_repo/personal.txt"
+    git -C "$main_repo" add personal.txt || return 1
+    git -C "$main_repo" commit -m 'Detached work before rejected publication' --quiet || return 1
+    original_head=$(git -C "$main_repo" rev-parse HEAD)
+    printf '#!/bin/sh\nexit 1\n' > "$origin/hooks/pre-receive"
+    chmod +x "$origin/hooks/pre-receive"
+
+    assert_exit_code 1 "receiver rejection propagates failure" push_worktree_changes owner/repo "$wt_path"
+    actual_ref=$(git -C "$main_repo" symbolic-ref --quiet HEAD) || actual_ref=""
+    assert_equals "" "$actual_ref" "failed push restores detached state"
+    assert_equals "$original_head" "$(git -C "$main_repo" rev-parse HEAD)" "failed push restores exact detached work"
+    assert_file_exists "$main_repo/personal.txt" "failed push restores original file content"
+    assert_equals "$candidate_sha" "$(git -C "$main_repo" rev-parse refs/heads/main)" "failed publication preserves the local fast-forward for retry"
+    assert_equals "$base_sha" "$(git -C "$origin" rev-parse refs/heads/main)" "rejecting receiver has not advanced"
+
+    mkdir -p "$env_root/no-hooks"
+    git -C "$origin" config core.hooksPath "$env_root/no-hooks" || return 1
+    assert_exit_code 0 "retry publishes the same candidate" push_worktree_changes owner/repo "$wt_path"
+    actual_ref=$(git -C "$main_repo" symbolic-ref --quiet HEAD) || actual_ref=""
+    assert_equals "" "$actual_ref" "successful retry preserves detached state"
+    assert_equals "$original_head" "$(git -C "$main_repo" rev-parse HEAD)" "successful retry restores exact original HEAD"
+    assert_equals "$candidate_sha" "$(git -C "$origin" rev-parse refs/heads/main)" "retry reaches the receiver"
+}
+
+test_review_checkout_hook_failure_restores_detached_checkout() {
+    local env_root
+    env_root=$(create_test_env)
+    assert_exit_code 0 "prepare failing-checkout fixture" _prepare_review_checkout_fixture "$env_root" restore-hook
+    local main_repo="$PROJECTS_DIR/repo" origin="$env_root/origin.git"
+    local wt_path="$RU_STATE_DIR/worktrees/$REVIEW_RUN_ID/owner_repo"
+    local original_head actual_ref
+    original_head=$(git -C "$main_repo" rev-parse HEAD)
+    git -C "$main_repo" checkout --quiet --detach "$original_head" || return 1
+    cat > "$main_repo/.git/hooks/post-checkout" <<'EOF'
+#!/usr/bin/env bash
+if [[ "$(git symbolic-ref --quiet HEAD)" == refs/heads/main ]]; then
+    printf 'ran after switch\n' > .git/review-checkout-hook-ran
+    exit 73
+fi
+EOF
+    chmod +x "$main_repo/.git/hooks/post-checkout"
+
+    assert_exit_code 1 "post-checkout hook failure is reported" push_worktree_changes owner/repo "$wt_path"
+    assert_file_exists "$main_repo/.git/review-checkout-hook-ran" "hook proves checkout switched before failing"
+    actual_ref=$(git -C "$main_repo" symbolic-ref --quiet HEAD) || actual_ref=""
+    assert_equals "" "$actual_ref" "failed checkout hook restores detached state"
+    assert_equals "$original_head" "$(git -C "$main_repo" rev-parse HEAD)" "failed checkout hook restores the original commit"
+    assert_equals "$original_head" "$(git -C "$origin" rev-parse refs/heads/main)" "checkout failure prevents remote publication"
+}
+
+test_review_restoration_preserves_new_work_after_checkout() {
+    local env_root
+    env_root=$(create_test_env)
+    assert_exit_code 0 "prepare checkout-ownership fixture" _prepare_review_checkout_fixture "$env_root" preserve-hook-work
+    local main_repo="$PROJECTS_DIR/repo" origin="$env_root/origin.git"
+    local wt_path="$RU_STATE_DIR/worktrees/$REVIEW_RUN_ID/owner_repo"
+    local original_head
+    original_head=$(git -C "$main_repo" rev-parse HEAD)
+    git -C "$main_repo" checkout --quiet --detach "$original_head" || return 1
+    cat > "$main_repo/.git/hooks/post-checkout" <<'EOF'
+#!/usr/bin/env bash
+if [[ "$(git symbolic-ref --quiet HEAD)" == refs/heads/main ]]; then
+    printf 'new local work\n' > personal.txt
+    exit 73
+fi
+EOF
+    chmod +x "$main_repo/.git/hooks/post-checkout"
+
+    assert_exit_code 1 "new work during checkout causes a failure" push_worktree_changes owner/repo "$wt_path"
+    assert_equals refs/heads/main "$(git -C "$main_repo" symbolic-ref --quiet HEAD)" "restoration does not transfer newly created work to the original checkout"
+    assert_equals 'new local work' "$(cat "$main_repo/personal.txt")" "new local work is preserved unchanged"
+    assert_equals "$original_head" "$(git -C "$origin" rev-parse refs/heads/main)" "ownership failure prevents publication"
+}
+
+test_review_restoration_refuses_to_overwrite_new_ignored_work() {
+    local mode
+    for mode in detached branch; do
+        local env_root
+        env_root=$(create_test_env)
+        assert_exit_code 0 "$mode: prepare ignored-work restoration fixture" _prepare_review_checkout_fixture "$env_root" "preserve-ignored-$mode"
+        local main_repo="$PROJECTS_DIR/repo" origin="$env_root/origin.git"
+        local wt_path="$RU_STATE_DIR/worktrees/$REVIEW_RUN_ID/owner_repo"
+        local original_head candidate_sha retaining_refs
+        candidate_sha=$(git -C "$wt_path" rev-parse HEAD)
+        if [[ "$mode" == detached ]]; then
+            git -C "$main_repo" checkout --quiet --detach HEAD || return 1
+        else
+            git -C "$main_repo" checkout --quiet -b personal-work || return 1
+        fi
+        printf 'original personal work\n' > "$main_repo/personal.txt"
+        git -C "$main_repo" add personal.txt || return 1
+        git -C "$main_repo" commit -m 'Personal work to preserve on restoration refusal' --quiet || return 1
+        original_head=$(git -C "$main_repo" rev-parse HEAD)
+        printf 'personal.txt\n' >> "$main_repo/.git/info/exclude"
+        cat > "$main_repo/.git/hooks/post-merge" <<'EOF'
+#!/bin/sh
+printf 'new ignored work\n' > personal.txt
+EOF
+        chmod +x "$main_repo/.git/hooks/post-merge"
+
+        assert_exit_code 1 "$mode: publication reports restoration refusal for new ignored work" push_worktree_changes owner/repo "$wt_path"
+        assert_equals refs/heads/main "$(git -C "$main_repo" symbolic-ref --quiet HEAD)" "$mode: unsafe restoration leaves the checkout on the published branch"
+        assert_equals 'new ignored work' "$(cat "$main_repo/personal.txt")" "$mode: restoration never overwrites ignored data with the original tracked file"
+        assert_equals "$candidate_sha" "$(git -C "$main_repo" rev-parse refs/heads/main)" "$mode: restoration refusal does not roll back the published base"
+        assert_equals "$candidate_sha" "$(git -C "$origin" rev-parse refs/heads/main)" "$mode: published receiver remains at the verified candidate"
+        retaining_refs=$(git -C "$main_repo" for-each-ref --points-at="$original_head" --format='%(refname)' refs/heads/)
+        if [[ "$mode" == detached ]]; then
+            assert_contains "$retaining_refs" refs/heads/rescue/review_ "detached work remains reachable after restoration refusal"
+        else
+            assert_contains "$retaining_refs" refs/heads/personal-work "original branch remains unchanged after restoration refusal"
+        fi
+        assert_equals 'original personal work' "$(git -C "$main_repo" show "$original_head:personal.txt")" "$mode: retained original commit keeps its content"
+    done
+}
+
 test_verify_push_safe_rejects_unanswered_questions() {
     local test_name="verify_push_safe: rejects unanswered questions"
     log_test_start "$test_name"
@@ -271,6 +446,11 @@ test_push_worktree_changes_rejects_wrong_commit_order_then_accepts_correct_plan(
 run_test test_verify_push_safe_rejects_unanswered_questions
 run_test test_push_worktree_changes_ff_only_and_records_state
 run_test test_push_worktree_changes_rejects_wrong_commit_order_then_accepts_correct_plan
+run_test test_review_publication_restores_exact_checkout
+run_test test_review_rejected_push_restores_detached_checkout_and_retries
+run_test test_review_checkout_hook_failure_restores_detached_checkout
+run_test test_review_restoration_preserves_new_work_after_checkout
+run_test test_review_restoration_refuses_to_overwrite_new_ignored_work
 
 print_results
 exit "$(get_exit_code)"

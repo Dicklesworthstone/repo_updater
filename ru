@@ -27538,88 +27538,124 @@ push_worktree_changes() {
         publication_tips=$(run_with_input "$publication_tips" jq -c --arg url "$destination" --arg sha "$old_sha" '. + [{url:$url,sha:$sha}]') || return 1
     done < <(run_with_input "$original_destinations" jq -j '.[] | ., "\u0000"')
 
-    local original_branch
-    original_branch=$(git -C "$main_repo" symbolic-ref --short HEAD 2>/dev/null || echo "")
-
-    if ! git -C "$main_repo" checkout --quiet "$base_ref" 2>/dev/null; then
-        log_error "Failed to checkout base ref $base_ref in $main_repo"
+    local original_head original_ref checkout_git_dir base_head checkout_error
+    original_head=$(git -C "$main_repo" rev-parse --verify 'HEAD^{commit}') || return 1
+    original_ref=$(git -C "$main_repo" symbolic-ref --quiet HEAD 2>/dev/null) || original_ref=""
+    checkout_git_dir=$(git -C "$main_repo" rev-parse --absolute-git-dir) || return 1
+    base_head=$(git -C "$main_repo" rev-parse --verify "${original_base_ref}^{commit}") || return 1
+    if ! checkout_error=$(fork_check_checkout "$main_repo" "$checkout_git_dir" "$original_head" "$original_ref" true); then
+        log_error "Cannot take ownership of review publication checkout: $checkout_error"
         return 1
     fi
 
-    local safe_repo tmp_ref
-    safe_repo="${repo_id//\//_}"
-    tmp_ref="refs/ru/tmp/worktree-${safe_repo}-$$"
-
-    if ! git -C "$main_repo" fetch --quiet "$wt_path" "$candidate_sha:$tmp_ref" 2>/dev/null; then
-        log_error "Failed to fetch worktree branch $wt_branch from $wt_path"
-        [[ -n "$original_branch" ]] && git -C "$main_repo" checkout --quiet "$original_branch" 2>/dev/null || true
-        return 1
-    fi
-
-    if ! git -C "$main_repo" merge --ff-only --quiet "$tmp_ref" 2>/dev/null; then
-        log_error "Cannot fast-forward merge for $repo_id (manual resolution needed)"
-        git -C "$main_repo" update-ref -d "$tmp_ref" 2>/dev/null || true
-        [[ -n "$original_branch" ]] && git -C "$main_repo" checkout --quiet "$original_branch" 2>/dev/null || true
-        return 1
-    fi
-
-    if ! validate_review_identity "$repo_id" "$wt_path" "$plan_file" ||
-       [[ "$(review_plan_digest "$plan_file")" != "$approved_digest" ]] ||
-       ! ensure_review_approval "$repo_id" "$wt_path" "$plan_file"; then
-        log_error "Review identity changed before remote publication for $repo_id"
-        git -C "$main_repo" update-ref -d "$tmp_ref" 2>/dev/null || true
-        [[ -n "$original_branch" ]] && git -C "$main_repo" checkout --quiet "$original_branch" 2>/dev/null || true
-        return 1
-    fi
-    local push_output publication_code=0
-    while IFS= read -r receiver; do
-        destination=$(run_with_input "$receiver" jq -r '.url') || { publication_code=1; break; }
-        old_sha=$(run_with_input "$receiver" jq -r '.sha') || { publication_code=1; break; }
-        if ! tip=$(run_commit_publication_transport "$main_repo" origin "$destination" inspect "$original_base_ref") ||
-           [[ "${tip%%$'\t'*}" != "$old_sha" ]]; then
-            log_error "Prepared receiver changed after review checks for $repo_id"
-            publication_code=1
-            break
+    # Retain otherwise unreferenced detached work even if the process is killed
+    # before restoration. The recovery ref never moves the reviewed base branch.
+    if [[ -z "$original_ref" ]]; then
+        local retaining_ref recovery_ref
+        retaining_ref=$(git -C "$main_repo" for-each-ref --count=1 --contains="$original_head" \
+            --format='%(refname)' refs/heads refs/tags refs/remotes) || return 1
+        if [[ -z "$retaining_ref" ]]; then
+            recovery_ref="refs/heads/rescue/review_${REVIEW_RUN_ID}_${BASHPID}_${RANDOM}"
+            if ! git -C "$main_repo" update-ref "$recovery_ref" "$original_head" ""; then
+                log_error "Cannot retain detached work before review publication for $repo_id"
+                return 1
+            fi
+            log_info "$repo_id: detached work retained at $recovery_ref"
         fi
-    done < <(run_with_input "$publication_tips" jq -c '.[]')
-    if [[ "$publication_code" == 0 ]]; then
+    fi
+
+    local publication_code=0
+    (
+        local switched=false restore_head="$base_head" restore_error="" cleanup_code
+        local tmp_ref="refs/ru/tmp/worktree-${repo_id//\//_}-${BASHPID}"
+        # Keep traps local to this operation. Checkout hooks can fail after HEAD
+        # has already switched, so cleanup is armed before attempting checkout.
+        trap '
+            cleanup_code=$?
+            git -C "$main_repo" update-ref -d "$tmp_ref" "$candidate_sha" 2>/dev/null || true
+            if [[ "$switched" == true && "$original_ref" != "$original_base_ref" ]]; then
+                if [[ "$(git -C "$main_repo" rev-parse --verify "${original_base_ref}^{commit}" 2>/dev/null)" == "$candidate_sha" ]]; then
+                    restore_head="$candidate_sha"
+                fi
+                if ! restore_error=$(fork_restore_checkout "$main_repo" "$checkout_git_dir" "$original_head" "$original_ref" "$restore_head" "$original_base_ref"); then
+                    log_error "Review checkout restoration failed for $repo_id: $restore_error"
+                    cleanup_code=1
+                fi
+            fi
+            exit "$cleanup_code"
+        ' EXIT
+        trap 'exit 5' INT TERM
+
+        if ! checkout_error=$(fork_check_checkout "$main_repo" "$checkout_git_dir" "$original_head" "$original_ref" true); then
+            log_error "Review publication checkout changed before switching: $checkout_error"
+            return 1
+        fi
+        switched=true
+        if ! git -C "$main_repo" checkout --quiet --no-overwrite-ignore "$base_ref" -- 2>/dev/null; then
+            log_error "Failed to checkout base ref $base_ref in $main_repo"
+            return 1
+        fi
+        if ! checkout_error=$(fork_check_checkout "$main_repo" "$checkout_git_dir" "$base_head" "$original_base_ref" true); then
+            log_error "Review publication checkout changed while switching: $checkout_error"
+            return 1
+        fi
+
+        if ! git -C "$main_repo" fetch --quiet "$wt_path" "$candidate_sha:$tmp_ref" 2>/dev/null; then
+            log_error "Failed to fetch worktree branch $wt_branch from $wt_path"
+            return 1
+        fi
+
+        if ! git -C "$main_repo" merge --ff-only --quiet "$tmp_ref" 2>/dev/null; then
+            log_error "Cannot fast-forward merge for $repo_id (manual resolution needed)"
+            return 1
+        fi
+
+        if ! checkout_error=$(fork_check_checkout "$main_repo" "$checkout_git_dir" "$candidate_sha" "$original_base_ref" true) ||
+           ! validate_review_identity "$repo_id" "$wt_path" "$plan_file" ||
+           [[ "$(review_plan_digest "$plan_file")" != "$approved_digest" ]] ||
+           ! ensure_review_approval "$repo_id" "$wt_path" "$plan_file"; then
+            log_error "Review identity changed before remote publication for $repo_id: $checkout_error"
+            return 1
+        fi
+        local push_output
         while IFS= read -r receiver; do
-            destination=$(run_with_input "$receiver" jq -r '.url') || { publication_code=1; break; }
-            old_sha=$(run_with_input "$receiver" jq -r '.sha') || { publication_code=1; break; }
-            if ! validate_review_identity "$repo_id" "$wt_path" "$plan_file" ||
+            destination=$(run_with_input "$receiver" jq -r '.url') || return 1
+            old_sha=$(run_with_input "$receiver" jq -r '.sha') || return 1
+            if ! tip=$(run_commit_publication_transport "$main_repo" origin "$destination" inspect "$original_base_ref") ||
+               [[ "${tip%%$'\t'*}" != "$old_sha" ]]; then
+                log_error "Prepared receiver changed after review checks for $repo_id"
+                return 1
+            fi
+        done < <(run_with_input "$publication_tips" jq -c '.[]')
+        while IFS= read -r receiver; do
+            destination=$(run_with_input "$receiver" jq -r '.url') || return 1
+            old_sha=$(run_with_input "$receiver" jq -r '.sha') || return 1
+            if ! checkout_error=$(fork_check_checkout "$main_repo" "$checkout_git_dir" "$candidate_sha" "$original_base_ref" true) ||
+               ! validate_review_identity "$repo_id" "$wt_path" "$plan_file" ||
                [[ "$(review_plan_digest "$plan_file")" != "$approved_digest" ]] ||
                ! ensure_review_approval "$repo_id" "$wt_path" "$plan_file" ||
                ! push_output=$(run_commit_publication_transport "$main_repo" origin "$destination" push "$original_base_ref" "$candidate_sha" "$old_sha" 2>&1); then
-                log_error "Push failed or review changed for $repo_id: ${push_output:-publication refused}"
-                publication_code=1
-                break
+                log_error "Push failed or review changed for $repo_id: ${checkout_error:-${push_output:-publication refused}}"
+                return 1
             fi
             if ! tip=$(run_commit_publication_transport "$main_repo" origin "$destination" inspect "$original_base_ref") ||
                [[ "${tip%%$'\t'*}" != "$candidate_sha" ]]; then
                 log_error "Prepared receiver does not contain the reviewed candidate for $repo_id"
-                publication_code=1
-                break
+                return 1
             fi
         done < <(run_with_input "$publication_tips" jq -c '.[]')
-    fi
-    if [[ "$publication_code" != 0 ]]; then
-        git -C "$main_repo" update-ref -d "$tmp_ref" 2>/dev/null || true
-        [[ -n "$original_branch" ]] && git -C "$main_repo" checkout --quiet "$original_branch" 2>/dev/null || true
-        return 1
-    fi
 
-    git -C "$main_repo" update-ref -d "$tmp_ref" 2>/dev/null || true
-
-    local head_sha
-    head_sha=$(git -C "$main_repo" rev-parse HEAD 2>/dev/null || echo "")
-    record_review_push "$repo_id" "$base_ref" "$head_sha" || true
-    archive_review_plan "$repo_id" "$plan_file" || true
+        record_review_push "$repo_id" "$base_ref" "$candidate_sha" || true
+        archive_review_plan "$repo_id" "$plan_file" || true
+        if ! checkout_error=$(fork_check_checkout "$main_repo" "$checkout_git_dir" "$candidate_sha" "$original_base_ref" true); then
+            log_error "Review publication checkout changed before completion: $checkout_error"
+            return 1
+        fi
+        return 0
+    ) || publication_code=$?
+    [[ "$publication_code" -eq 0 ]] || return "$publication_code"
 
     log_success "Pushed changes for $repo_id"
-
-    if [[ -n "$original_branch" && "$original_branch" != "$base_ref" ]]; then
-        git -C "$main_repo" checkout --quiet "$original_branch" 2>/dev/null || true
-    fi
 
     return 0
 }
@@ -29075,11 +29111,11 @@ fork_restore_checkout() {
             printf 'original branch changed; checkout was not restored (original HEAD %s)\n' "$original_head"
             return 1
         fi
-        if ! git -C "$path" checkout --quiet "${original_ref#refs/heads/}" -- >&2; then
+        if ! git -C "$path" checkout --quiet --no-overwrite-ignore "${original_ref#refs/heads/}" -- >&2; then
             printf 'original branch checkout failed (original HEAD %s)\n' "$original_head"
             return 1
         fi
-    elif ! git -C "$path" checkout --quiet --detach "$original_head" -- >&2; then
+    elif ! git -C "$path" checkout --quiet --no-overwrite-ignore --detach "$original_head" -- >&2; then
         printf 'original detached checkout failed (original HEAD %s)\n' "$original_head"
         return 1
     fi
