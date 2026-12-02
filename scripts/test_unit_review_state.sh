@@ -563,6 +563,20 @@ test_completion_failure_never_publishes_partial_history() {
     assert_equals item_mismatch "$HANDLE_SESSION_LAST_OUTCOME" "Coverage failure remains visible"
     assert_success "Partial review creates no successful history" jq -e '.items == {} and .runs == {} and .repos["owner/repo"].last_review == null' "$state_file"
     cp "$RECEIPT_TEST_ROOT/complete-plan.json" "$RECEIPT_TEST_PLAN"
+    jq '.questions=[{id:"q1",prompt:"Continue with the fix?",answered:false}]' "$RECEIPT_TEST_PLAN" > "$RECEIPT_TEST_ROOT/unanswered-plan.json"
+    cp "$RECEIPT_TEST_ROOT/unanswered-plan.json" "$RECEIPT_TEST_PLAN"
+    assert_equals Valid "$(validate_review_plan "$RECEIPT_TEST_PLAN")" "Unanswered questions remain valid in draft plans"
+    original=$(cat "$state_file")
+    rc=0
+    record_review_completion owner/repo receipt-session "$RECEIPT_TEST_WT" "$RECEIPT_TEST_PLAN" "${ORCH_REPO_ITEMS[owner/repo]}" || rc=$?
+    assert_equals 1 "$rc" "Direct persistence cannot recover an unfinished plan as completed history"
+    assert_equals "$original" "$(cat "$state_file")" "Rejected recovery leaves existing history byte for byte unchanged"
+    rc=0
+    handle_session_complete receipt-session owner/repo || rc=$?
+    assert_equals 1 "$rc" "A successful provider cannot complete an unanswered final plan"
+    assert_equals unanswered_questions "$HANDLE_SESSION_LAST_OUTCOME" "Unanswered final questions retain a specific failure reason"
+    assert_success "Unanswered review earns no repository or item credit" jq -e '.items == {} and .runs == {} and .repos["owner/repo"].last_review == null' "$state_file"
+    cp "$RECEIPT_TEST_ROOT/complete-plan.json" "$RECEIPT_TEST_PLAN"
     assignments="${ORCH_REPO_ITEMS[owner/repo]}"
     ORCH_REPO_ITEMS[owner/repo]+=$'\n'"${assignments%%$'\n'*}"
     jq '.items += [.items[0]]' "$RECEIPT_TEST_PLAN" > "$RECEIPT_TEST_ROOT/duplicate-plan.json"

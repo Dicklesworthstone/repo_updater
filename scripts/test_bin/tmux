@@ -156,6 +156,9 @@ EOF
                 printf '$%s %s 0.1 %%%s\n' "$identity" "$session" "$identity" ;;
             '#{session_id} #{session_name} #{window_index}.#{pane_index} #{pane_id} #{pid}')
                 printf '$%s %s 0.1 %%%s 7777\n' "$identity" "$session" "$identity" ;;
+            '#{session_id}|#{session_name}|#{pane_id}|#{pane_dead}')
+                printf '$%s|%s|%%%s|0\n' "$identity" "$session" "$identity" ;;
+            '#{session_id}|#{session_name}') printf '$%s|%s\n' "$identity" "$session" ;;
             '#{session_id}') printf '$%s\n' "$identity" ;;
             *) exit 2 ;;
         esac
@@ -194,8 +197,10 @@ EOF
         ;;
     new-session)
         session=""
+        print_identity=false
         while [[ $# -gt 0 ]]; do
             case "$1" in
+                -P) print_identity=true ;;
                 -s) shift; session="${1:-}"; break ;;
                 -s?*) session="${1#-s}"; break ;;
             esac
@@ -208,6 +213,7 @@ EOF
         printf '%s\n' "$session" > "$state_file"
         printf '%s\n' "$session" > "$state_file.sessions/$identity"
         printf 'active\n' > "$state_file.sessions/$identity.status"
+        [[ "$print_identity" != true ]] || printf '$%s|%%%s\n' "$identity" "$identity"
         ;;
     *)
         echo "mock tmux: unhandled args: $*" >&2

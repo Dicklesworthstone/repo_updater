@@ -18082,11 +18082,163 @@ driver_session_alive() {
 # stream-json output format for event detection.
 #------------------------------------------------------------------------------
 
+# Print-mode Claude calls consume finite input and exit. Questions therefore use a
+# durable request and an exact --resume ID, never keystrokes sent to a process
+# that does not read interactive input. Only the owned runner consumes replies.
+local_driver_question_prompt() {
+    local attempt_id="$1" turn="$2" question_file="$3"
+    printf '\n%s\n' \
+        'LOCAL REVIEW QUESTION TRANSPORT (overrides the AskUserQuestion instructions above):' \
+        'This is a non-interactive print-mode turn. If you need a maintainer decision, write exactly one question to the request path below and finish this turn. Do not use AskUserQuestion or wait for terminal input.' \
+        "Request path: $question_file" \
+        'Write a JSON object atomically with these fields:' \
+        "  schema_version: 1; attempt_id: \"$attempt_id\"; turn: $turn" \
+        '  question: a nonempty string; options: an array of at most four {label,description} objects (may be empty for free text); recommended: an optional option label.' \
+        'Ask one question at a time. Keep the corresponding review-plan question unanswered until the next user message answers it. The host will resume this exact conversation with the answer.' \
+        'When finished, write the complete review-plan.json with all questions answered and finish the turn without writing a new question request. Preserve the original plan-mode restrictions: no push or GitHub mutations.'
+}
+
+local_driver_publish_turn() {
+    local attempt="$1" turn="$2" state="$3" provider_id="$4" question="${5:-null}"
+    jq -nc --arg attempt_id "${attempt##*/}" --argjson turn "$turn" \
+        --arg state "$state" --arg provider_id "$provider_id" --argjson question "$question" \
+        '{attempt_id:$attempt_id,turn:$turn,state:$state,provider_session_id:$provider_id,question_event:$question}' \
+        > "$attempt/current.tmp" && mv -- "$attempt/current.tmp" "$attempt/current.json"
+}
+
+# Runs inside the detached tmux session. This function and its two helpers
+# are copied into the private runner, so resumption never sources repo code.
+local_driver_run_turns() {
+    local wt_path="$1" attempt="$2"
+    local turn=1 provider_id="" message_file="$attempt/initial-prompt"
+    local prompt_file turn_log question_file reply_file accepted_file result next_id question
+    local -a provider_args pipeline_status
+
+    while :; do
+        prompt_file="$attempt/turn-$turn.prompt"
+        turn_log="$attempt/turn-$turn.log"
+        question_file="$attempt/turn-$turn.question.json"
+        reply_file="$attempt/turn-$turn.reply.json"
+        accepted_file="$attempt/turn-$turn.accepted.json"
+        { cat -- "$message_file" && local_driver_question_prompt "${attempt##*/}" "$turn" "$question_file"; } \
+            > "$prompt_file" || return 1
+        local_driver_publish_turn "$attempt" "$turn" generating "$provider_id" || return 1
+        # A new provider invocation gets its own inactivity window, even
+        # when the previous question waited a long time for a human answer.
+        touch -- "$wt_path/.ru/session.log" || return 1
+        provider_args=(-p --output-format stream-json --verbose)
+        [[ -z "$provider_id" ]] || provider_args+=(--resume "$provider_id")
+
+        # A finite input file closes stdin after the full prompt; it also
+        # avoids ARG_MAX and terminal line-length limits for large backlogs.
+        claude "${provider_args[@]}" < "$prompt_file" 2>&1 |
+            tee -a -- "$wt_path/.ru/session.log" "$turn_log" >/dev/null
+        pipeline_status=("${PIPESTATUS[@]}")
+        [[ "${pipeline_status[0]}" -eq 0 ]] || return "${pipeline_status[0]}"
+        [[ "${pipeline_status[1]}" -eq 0 ]] || return "${pipeline_status[1]}"
+
+        # Background task notifications can produce several result events
+        # in one invocation. Require success and a consistent identity for
+        # every result, then use the final one after the process has exited.
+        result=$(jq -Rsc '
+            [split("\n")[] | fromjson? | select(type == "object" and .type == "result")] |
+            if length == 0 then error("Missing provider result") else . end |
+            select((map(.session_id // "") | unique | length) == 1 and
+                all(.[];
+                    (.is_error == false or .status == "success" or .subtype == "success") and
+                    .is_error != true and .success != false and .status != "error" and
+                    ((.subtype // "" | startswith("error")) | not))) | .[-1]
+        ' "$turn_log") || return 1
+        [[ -n "$result" ]] || return 1
+        next_id=$(printf '%s' "$result" | jq -r '.session_id // empty') || return 1
+        [[ -z "$provider_id" || "$provider_id" == "$next_id" ]] || return 1
+
+        if [[ ! -e "$question_file" && ! -L "$question_file" ]]; then
+            local_driver_publish_turn "$attempt" "$turn" complete "$next_id" || return 1
+            return 0
+        fi
+        [[ -f "$question_file" && ! -L "$question_file" &&
+           "$next_id" =~ ^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$ ]] || return 1
+        provider_id="$next_id"
+        question=$(jq -ces --arg attempt_id "${attempt##*/}" --argjson turn "$turn" '
+            select(length == 1) | .[0] |
+            select(type == "object" and .schema_version == 1 and .attempt_id == $attempt_id and .turn == $turn and
+                   (.question | type == "string" and length > 0) and
+                   (.options | type == "array" and length <= 4 and
+                       all(.[]; type == "object" and (.label | type == "string" and length > 0) and
+                           (.description | type == "string"))) and
+                   ((.recommended // "") as $recommended | ($recommended | type == "string") and
+                       ($recommended == "" or any(.options[]; .label == $recommended)))) |
+            {type:"tool_use",name:"AskUserQuestion",id:("local-" + $attempt_id + "-" + ($turn|tostring)),
+             input:{questions:[{question:.question,options:.options,recommended:(.recommended // ""),multiSelect:false}]}}
+        ' "$question_file") || return 1
+        local_driver_publish_turn "$attempt" "$turn" waiting "$provider_id" "$question" || return 1
+
+        # Replies are immutable and scoped to this attempt and turn. The
+        # next turn gets a new request path, so an old request cannot replay.
+        while [[ ! -f "$reply_file" ]]; do sleep 0.1; done
+        [[ ! -L "$reply_file" ]] || return 1
+        local question_id
+        question_id=$(printf '%s' "$question" | jq -r .id) || return 1
+        jq -e --arg id "$question_id" '
+            type == "object" and .question_id == $id and (.answer | type == "string" and length > 0)
+        ' "$reply_file" >/dev/null || return 1
+        message_file="$attempt/turn-$turn.answer"
+        jq -r '.answer' "$reply_file" > "$message_file" || return 1
+        cp -- "$reply_file" "$accepted_file.tmp" && mv -- "$accepted_file.tmp" "$accepted_file" || return 1
+        turn=$((turn + 1))
+    done
+}
+
+# Return the immutable ownership record for this local review attempt.
+local_driver_session_record() {
+    local session_id="$1" wt_path state_file
+    wt_path=$(get_worktree_for_session "$session_id" 2>/dev/null) || return 1
+    [[ -n "$wt_path" && -d "$wt_path/.ru" && ! -L "$wt_path/.ru" ]] || return 1
+    state_file="$wt_path/.ru/session.state"
+    [[ -f "$state_file" && ! -L "$state_file" ]] || return 1
+    jq -ces --arg sid "$session_id" --arg wt "$wt_path" '
+        select(length == 1) | .[0] |
+        select(type == "object" and .driver == "local" and .session_id == $sid and .worktree == $wt and
+            (.attempt_id | type == "string" and test("^local-attempt\\.[A-Za-z0-9]+$")) and
+            .attempt_dir == ($wt + "/.ru/" + .attempt_id) and
+            (.tmux_session_id | type == "string" and test("^\\$[0-9]+$")) and
+            (.pane_uid | type == "string" and test("^%[0-9]+$")))
+    ' "$state_file"
+}
+
+local_driver_owned_pane() {
+    local record="$1" expected observed pane_uid
+    pane_uid=$(printf '%s' "$record" | jq -r .pane_uid) || return 1
+    expected=$(printf '%s' "$record" | jq -r '[.tmux_session_id,.session_id,.pane_uid,"0"] | join("|")') || return 1
+    observed=$(tmux display-message -p -t "$pane_uid" '#{session_id}|#{session_name}|#{pane_id}|#{pane_dead}' 2>/dev/null) || return 1
+    [[ "$observed" == "$expected" ]]
+}
+
+local_driver_question_event() {
+    local session_id="$1" record attempt current
+    record=$(local_driver_session_record "$session_id") || return 1
+    local_driver_owned_pane "$record" || return 1
+    attempt=$(printf '%s' "$record" | jq -r .attempt_dir) || return 1
+    [[ -d "$attempt" && ! -L "$attempt" && -f "$attempt/current.json" && ! -L "$attempt/current.json" ]] || return 1
+    current=$(jq -ces --arg attempt_id "${attempt##*/}" '
+        select(length == 1) | .[0] | select(.attempt_id == $attempt_id and .state == "waiting" and
+            (.turn | type == "number" and . >= 1 and . == floor) and
+            .question_event.id == ("local-" + $attempt_id + "-" + (.turn|tostring)))
+    ' "$attempt/current.json") || return 1
+    local turn
+    turn=$(printf '%s' "$current" | jq -r .turn) || return 1
+    [[ ! -e "$attempt/turn-$turn.reply.json" ]] || return 1
+    printf '%s' "$current" | jq -c .question_event
+}
+
 # Local driver: Start a new Claude Code session
 local_driver_start_session() {
     local wt_path="$1"
     local session_name="$2"
     local prompt="$3"
+    REVIEW_LAUNCH_OWNED_SESSION=""
+    REVIEW_LAUNCH_OWNED_TMUX_ID=""
 
     # Validate tmux is available
     if ! command -v tmux &>/dev/null; then
@@ -18108,33 +18260,37 @@ local_driver_start_session() {
     local started_at
     started_at=$(date -u +%Y-%m-%dT%H:%M:%SZ)
 
-    # Build claude command with stream-json output (shell-escaped args)
-    local -a claude_args=(claude -p "$prompt" --output-format stream-json --verbose)
-    local claude_cmd="" q_log="" q_exit="" q_runner="" q_path="" q_ready=""
-    printf -v claude_cmd '%q ' "${claude_args[@]}"
-    claude_cmd="${claude_cmd% }"
-    printf -v q_log '%q' "$log_file"
+    command -v jq >/dev/null 2>&1 || return 1
+    printf '%s\n' "$prompt" > "$attempt/initial-prompt" || return 1
+    local q_exit="" q_runner="" q_path="" q_ready="" q_wt="" q_attempt=""
     printf -v q_exit '%q' "$exit_file"
     printf -v q_runner '%q' "$runner_script"
     printf -v q_ready '%q' "$attempt/ready"
     printf -v q_path '%q' "$PATH"
+    printf -v q_wt '%q' "$wt_path"
+    printf -v q_attempt '%q' "$attempt"
 
     # Write direct log runner so stdout/stderr stream to session.log without FIFO deadlock
     # and provider exit status is durably captured in session.exit.
     local script_header
     script_header="#""!/usr/bin/env bash"
-    printf '%s\n' \
+    { printf '%s\n' \
         "$script_header" \
-        'set -o pipefail' \
+        'set -uo pipefail' \
+        'umask 077' \
         "until [[ -f $q_ready ]]; do (( SECONDS < 60 )) || exit 1; sleep 0.1; done" \
-        "export PATH=${q_path}" \
+        "export PATH=${q_path}"
+      declare -f local_driver_question_prompt local_driver_publish_turn local_driver_run_turns
+      printf '%s\n' \
         'rc=0' \
-        "${claude_cmd} >> ${q_log} 2>&1 || rc=\$?" \
+        "local_driver_run_turns $q_wt $q_attempt || rc=\$?" \
         "printf '%d\n' \"\$rc\" > ${q_exit}.tmp && mv -f -- ${q_exit}.tmp ${q_exit}" \
-        'exit "$rc"' > "$runner_script" || return 1
+        'exit "$rc"'
+    } > "$runner_script" || return 1
 
     # Create tmux session running the direct log runner
-    if ! tmux new-session -d -s "$session_name" -c "$wt_path" "bash ${q_runner}"; then
+    local tmux_identity tmux_id pane_uid
+    if ! tmux_identity=$(tmux new-session -d -P -F '#{session_id}|#{pane_id}' -s "$session_name" -c "$wt_path" "bash ${q_runner}"); then
         log_error "Failed to create tmux session: $session_name"
         return 1
     fi
@@ -18142,6 +18298,9 @@ local_driver_start_session() {
     # The caller must retain this ownership even if artifact setup below
     # fails before the launch can return its normal session state.
     REVIEW_LAUNCH_OWNED_SESSION="$session_name"
+    IFS='|' read -r tmux_id pane_uid < <(printf '%s\n' "$tmux_identity")
+    [[ "$tmux_id" =~ ^\$[0-9]+$ && "$pane_uid" =~ ^%[0-9]+$ ]] || return 1
+    REVIEW_LAUNCH_OWNED_TMUX_ID="$tmux_id"
 
     # Move old results only after tmux has accepted this session name. A
     # duplicate start must not disturb an active provider. The new runner
@@ -18151,20 +18310,14 @@ local_driver_start_session() {
             mv -- "$ru_dir/$artifact" "$attempt/$artifact.previous" || return 1
         fi
     done
-    : > "$log_file" || return 1
-    if command -v jq &>/dev/null; then
-        jq -n --arg sid "$session_name" --arg wt "$wt_path" --arg log_file "$log_file" \
-            --arg exit_file "$exit_file" --arg started_at "$started_at" \
-            '{session_id:$sid,driver:"local",state:"generating",worktree:$wt,log_file:$log_file,exit_file:$exit_file,started_at:$started_at}' > "$attempt/state" || return 1
-    else
-        local esc_sid esc_wt esc_log esc_exit
-        esc_sid=$(json_escape "$session_name")
-        esc_wt=$(json_escape "$wt_path")
-        esc_log=$(json_escape "$log_file")
-        esc_exit=$(json_escape "$exit_file")
-        printf '{\n  "session_id": "%s",\n  "driver": "local",\n  "state": "generating",\n  "worktree": "%s",\n  "log_file": "%s",\n  "exit_file": "%s",\n  "started_at": "%s"\n}\n' \
-            "$esc_sid" "$esc_wt" "$esc_log" "$esc_exit" "$started_at" > "$attempt/state" || return 1
-    fi
+    : > "$log_file" && chmod 600 "$log_file" || return 1
+    jq -n --arg sid "$session_name" --arg wt "$wt_path" --arg log_file "$log_file" \
+        --arg exit_file "$exit_file" --arg started_at "$started_at" \
+        --arg attempt "$attempt" --arg attempt_id "${attempt##*/}" \
+        --arg tmux_id "$tmux_id" --arg pane "$pane_uid" \
+        '{session_id:$sid,driver:"local",state:"generating",worktree:$wt,log_file:$log_file,exit_file:$exit_file,
+          started_at:$started_at,attempt_dir:$attempt,attempt_id:$attempt_id,tmux_session_id:$tmux_id,pane_uid:$pane}' \
+        > "$attempt/state" || return 1
     mv -- "$attempt/state" "$state_file" && : > "$attempt/ready" || return 1
 
     # Return session info on stdout
@@ -18174,19 +18327,53 @@ local_driver_start_session() {
 
 # Local driver: Send a message to an existing session
 local_driver_send_to_session() {
-    local session_id="$1"
-    local message="$2"
-
-    # Check if session exists
-    if ! tmux has-session -t "$session_id" 2>/dev/null; then
-        log_error "Session not found: $session_id"
-        return 1
+    local session_id="$1" message="$2" expected_question="${3:-}"
+    local record question question_id attempt current turn reply_file reply_tmp accepted_file
+    [[ -n "$message" ]] || return 1
+    record=$(local_driver_session_record "$session_id") || return 1
+    attempt=$(printf '%s' "$record" | jq -r .attempt_dir) || return 1
+    [[ -d "$attempt" && ! -L "$attempt" ]] || return 1
+    if [[ -n "$expected_question" ]]; then
+        question_id="$expected_question"
+        turn="${question_id#"local-${attempt##*/}-"}"
+        [[ "$turn" != "$question_id" && "$turn" =~ ^[1-9][0-9]*$ ]] || return 1
+    else
+        question=$(local_driver_question_event "$session_id") || return 1
+        question_id=$(printf '%s' "$question" | jq -r .id) || return 1
+        current=$(cat -- "$attempt/current.json") || return 1
+        turn=$(printf '%s' "$current" | jq -er --arg id "$question_id" 'select(.question_event.id == $id and .state == "waiting") | .turn') || return 1
     fi
-
-    # Send via tmux (each line as Enter-terminated input)
-    tmux send-keys -t "$session_id" "$message" Enter
-
-    return $?
+    reply_file="$attempt/turn-$turn.reply.json"
+    accepted_file="$attempt/turn-$turn.accepted.json"
+    reply_tmp=$(mktemp "$attempt/reply.XXXXXXXX") || return 1
+    printf '%s' "$message" | jq -Rsc --arg id "$question_id" '{question_id:$id,answer:.}' > "$reply_tmp" || return 1
+    if [[ -e "$reply_file" || -L "$reply_file" ]]; then
+        [[ -f "$reply_file" && ! -L "$reply_file" ]] && cmp -s -- "$reply_tmp" "$reply_file" || return 1
+    else
+        question=$(local_driver_question_event "$session_id") || return 1
+        [[ "$(printf '%s' "$question" | jq -r .id)" == "$question_id" ]] || return 1
+        local_driver_owned_pane "$record" || return 1
+        # Hard-link the complete payload once. A second sender cannot
+        # overwrite the answer or race it into a different conversation turn.
+        ln -- "$reply_tmp" "$reply_file" 2>/dev/null || return 1
+    fi
+    # An exact retry may reconcile a previously accepted answer after the
+    # runner advanced or exited, without resuming that turn a second time.
+    local deadline=$((SECONDS + 5))
+    while (( SECONDS <= deadline )); do
+        if [[ -f "$accepted_file" && ! -L "$accepted_file" ]] && cmp -s -- "$reply_file" "$accepted_file"; then
+            return 0
+        fi
+        local_driver_owned_pane "$record" || break
+        sleep 0.1
+    done
+    # A fast continuation can acknowledge the reply and exit between the
+    # receipt check and the liveness observation. Reconcile that final receipt.
+    if [[ -f "$accepted_file" && ! -L "$accepted_file" ]] && cmp -s -- "$reply_file" "$accepted_file"; then
+        return 0
+    fi
+    log_error "Local review runner did not confirm answer receipt for $session_id"
+    return 1
 }
 
 # Local driver: Get current session state
@@ -18229,6 +18416,28 @@ local_driver_get_session_state() {
         return 0
     fi
 
+    # Only a successful question turn can enter waiting. A persisted reply
+    # already belongs to the runner, even before the next turn is visible.
+    local record attempt current turn
+    record=$(local_driver_session_record "$session_id" 2>/dev/null) || record=""
+    if [[ -n "$record" ]]; then
+        if ! local_driver_owned_pane "$record"; then
+            printf '{"driver":"local","session_id":"%s","state":"error","reason":"owned session changed"}\n' "$session_id"
+            return 0
+        fi
+        attempt=$(printf '%s' "$record" | jq -r .attempt_dir)
+        if [[ -f "$attempt/current.json" && ! -L "$attempt/current.json" ]]; then
+            current=$(jq -ces --arg attempt_id "${attempt##*/}" 'select(length == 1) | .[0] | select(.attempt_id == $attempt_id)' "$attempt/current.json" 2>/dev/null) || current=""
+            turn=$(printf '%s' "$current" | jq -r '.turn // empty' 2>/dev/null)
+            if [[ "$turn" =~ ^[1-9][0-9]*$ ]] &&
+               [[ "$(printf '%s' "$current" | jq -r .state)" == waiting ]] &&
+               [[ ! -e "$attempt/turn-$turn.reply.json" ]]; then
+                printf '{"driver":"local","session_id":"%s","state":"waiting"}\n' "$session_id"
+                return 0
+            fi
+        fi
+    fi
+
     # An empty process tree is possible during startup and teardown.
     printf '{"driver":"local","session_id":"%s","state":"generating"}\n' "$session_id"
     return 0
@@ -18239,12 +18448,33 @@ local_driver_stop_session() {
     local session_id="$1"
     [[ -n "$session_id" ]] || return 1
 
-    local target="=$session_id" format='#{session_name}' expected="$session_id"
+    local target="=$session_id" format='#{session_name}' expected="$session_id" verify_local=false
     if [[ -n "${2:-}" ]]; then
         [[ "$2" =~ ^\$[0-9]+$ ]] || return 1
         target="$2" format='#{session_id}' expected="$2"
+    elif [[ "${REVIEW_LAUNCH_OWNED_SESSION:-}" == "$session_id" &&
+            "${REVIEW_LAUNCH_OWNED_TMUX_ID:-}" =~ ^\$[0-9]+$ ]]; then
+        target="$REVIEW_LAUNCH_OWNED_TMUX_ID" format='#{session_id}' expected="$REVIEW_LAUNCH_OWNED_TMUX_ID"
+        verify_local=true
+    elif declare -f get_worktree_for_session >/dev/null; then
+        local record=""
+        record=$(local_driver_session_record "$session_id" 2>/dev/null) || record=""
+        if [[ -n "$record" ]]; then
+            target=$(printf '%s' "$record" | jq -r .tmux_session_id) || return 1
+            format='#{session_id}' expected="$target"
+            verify_local=true
+        fi
     fi
-    tmux kill-session -t "$target" 2>/dev/null && return 0
+    # A restarted tmux server can reuse numeric IDs. Before stopping a local
+    # attempt, bind its captured ID to the original logical session name.
+    # A mismatched ID may only be considered gone through absence checking.
+    local identity=""
+    if [[ "$verify_local" == false ]] || {
+        identity=$(tmux display-message -p -t "$target" '#{session_id}|#{session_name}' 2>/dev/null) &&
+        [[ "$identity" == "$target|$session_id" ]]
+    }; then
+        tmux kill-session -t "$target" 2>/dev/null && return 0
+    fi
     local observed_sessions name
     observed_sessions=$(LC_ALL=C tmux list-sessions -F "$format" 2>&1) || {
         # tmux uses exit 1 for absent servers and for connection errors.
@@ -18263,16 +18493,11 @@ local_driver_stop_session() {
 # Local driver: Interrupt a session (Ctrl+C equivalent)
 local_driver_interrupt_session() {
     local session_id="$1"
-
-    # Check if session exists
-    if ! tmux has-session -t "$session_id" 2>/dev/null; then
-        return 1
-    fi
-
-    # Send Ctrl+C
-    tmux send-keys -t "$session_id" C-c
-
-    return 0
+    local record pane_uid
+    record=$(local_driver_session_record "$session_id") || return 1
+    local_driver_owned_pane "$record" || return 1
+    pane_uid=$(printf '%s' "$record" | jq -r .pane_uid) || return 1
+    tmux send-keys -t "$pane_uid" C-c
 }
 
 #------------------------------------------------------------------------------
@@ -18825,6 +19050,10 @@ get_session_recent_output() {
         tmux capture-pane -p -t "$pane_uid" -S -80 2>/dev/null
         return $?
     fi
+    if [[ "$driver_name" == local ]]; then
+        local_driver_question_event "$session_id"
+        return $?
+    fi
     log_file=$(get_session_log_path "$session_id" 2>/dev/null || true)
     [[ -n "$log_file" && -f "$log_file" ]] || return 1
     tail -c 2000 "$log_file" 2>/dev/null
@@ -19048,6 +19277,13 @@ session_has_error() {
         return 0
     fi
 
+    # In local print mode the runner owns the process exit receipt. Issue
+    # text, failed test output and a model describing a timeout are not
+    # provider errors. Only typed result failures above can preempt it.
+    if [[ "${LOADED_DRIVER:-${REVIEW_DRIVER:-}}" == local ]]; then
+        return 1
+    fi
+
     local pattern
     for pattern in "${SESSION_ERROR_PATTERNS[@]}"; do
         if grep -qiE "$pattern" "$pipe_log" 2>/dev/null; then
@@ -19092,6 +19328,7 @@ detect_session_state_raw() {
         driver_state=$(printf '%s' "$state_json" | jq -r '.state // "unknown"')
         case "$driver_state" in
             dead|error) echo error; return 0 ;;
+            waiting) echo waiting; return 0 ;;
         esac
     fi
     if [[ "$driver_name" != local || "$driver_state" == complete ]] && session_has_result "$session_id"; then
@@ -19150,7 +19387,7 @@ detect_session_state_raw() {
     velocity=$(calculate_output_velocity "$session_id" 5)
 
     # Check for waiting state
-    if is_at_prompt "$session_id"; then
+    if [[ "$driver_name" != local ]] && is_at_prompt "$session_id"; then
         if [[ "$velocity" -lt 1 ]]; then
             echo "waiting"
             return 0
@@ -19158,7 +19395,7 @@ detect_session_state_raw() {
     fi
 
     # Check for thinking indicators
-    if has_thinking_indicators "$session_id"; then
+    if [[ "$driver_name" != local ]] && has_thinking_indicators "$session_id"; then
         echo "thinking"
         return 0
     fi
@@ -19421,6 +19658,9 @@ handle_session_complete() {
                 if [[ "$identity_ok" != "true" ]]; then
                     log_warn "Session $session_id produced plan failing identity binding"
                     outcome="invalid_identity"
+                elif ! jq -e 'all(.questions[]?; .answered == true)' "$plan_file" >/dev/null 2>&1; then
+                    log_error "Final plan still has unanswered questions for $repo_id"
+                    outcome="unanswered_questions"
                 elif [[ -z "${ORCH_REPO_ITEMS[$repo_id]:-}" ]] ||
                      ! assigned_items=$(printf '%s\n' "${ORCH_REPO_ITEMS[$repo_id]}" | awk -F'|' '{print $2 "#" $3}' | LC_ALL=C sort) ||
                      ! reviewed_items=$(jq -r '.items[] | "\(.type)#\(.number)"' "$plan_file" | LC_ALL=C sort) ||
@@ -22742,7 +22982,7 @@ mark_question_skipped() {
 # send leaves the question pending so the operator can retry it.
 send_question_answer() {
     local question_json="$1" answer="$2" outcome="${3:-answered}"
-    local question_id session_id send_rc=0
+    local question_id session_id source_id send_rc=0
     question_id=$(question_get_id "$question_json") || return 1
     session_id=$(question_get_session_id "$question_json") || return 1
     if [[ -z "$question_id" || -z "$session_id" || -z "$answer" ]]; then
@@ -22751,7 +22991,8 @@ send_question_answer() {
     fi
     case "$outcome" in answered|skipped) ;; *) return 1 ;; esac
 
-    driver_send_to_session "$session_id" "$answer" || send_rc=$?
+    source_id=$(printf '%s' "$question_json" | jq -r '.source_id // .context.tool_use_id // empty') || return 1
+    driver_send_to_session "$session_id" "$answer" "$source_id" || send_rc=$?
     if [[ "$send_rc" -ne 0 ]]; then
         log_error "Answer delivery was not confirmed for $session_id; question remains pending"
         return "$send_rc"
@@ -24953,6 +25194,7 @@ record_review_completion() {
         # Validate the frozen bytes that will supply both the digest and the
         # recorded decisions. Recheck identity after waiting for the state lock.
         [[ "$(validate_review_plan "$snapshot" 2>/dev/null)" == Valid ]] || exit 1
+        jq -e 'all(.questions[]?; .answered == true)' "$snapshot" >/dev/null 2>&1 || exit 1
         git_routing_environment_safe || exit 1
         validate_review_identity "$repo_id" "$wt_path" "$snapshot" || exit 1
         local digest head_sha base_sha now_epoch run_dir completion receipt_id

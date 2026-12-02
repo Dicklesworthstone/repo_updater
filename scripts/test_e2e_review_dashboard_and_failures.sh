@@ -56,17 +56,30 @@ create_tracking_mock_tmux() {
         "      shift" \
         "    done" \
         "    printf \"%s\\n\" \"\$sid\" >> \"$spawn_log\"" \
+        '    n=$(wc -l < "$TRACKING_TMUX_STARTS"); uid="$((41 + n))"; pane="$((42 + n))"' \
+        '    printf '\''%s|$%s|%%%s\n'\'' "$sid" "$uid" "$pane" > "$TRACKING_TMUX_STARTS.$sid.identity"' \
         '    printf "%s\n" "${runner%/*}/ready" > "$TRACKING_TMUX_STARTS.$sid"' \
         '    if [[ -f "$TRACKING_TMUX_STARTS.fail-after-start" ]]; then mkdir "${runner%/*}/state"; fi' \
         '    if [[ -f "$TRACKING_TMUX_STARTS.signal-during-start" ]]; then kill -TERM "$PPID"; fi' \
-        "    exit 0 ;;" \
+        '    printf '\''$%s|%%%s\n'\'' "$uid" "$pane"; exit 0 ;;' \
         "  has-session) exit 0 ;;" \
         "  list-panes) echo \"1\"; exit 0 ;;" \
+        '  display-message)' \
+        '    while IFS= read -r sid; do' \
+        '      IFS="|" read -r name uid pane < "$TRACKING_TMUX_STARTS.$sid.identity"' \
+        '      if [[ "${3:-}" == "$uid" && "${4:-}" == "#{session_id}|#{session_name}" ]]; then printf '\''%s|%s\n'\'' "$uid" "$name"; exit 0; fi' \
+        '      if [[ "${3:-}" == "$pane" ]]; then printf '\''%s|%s|%s|0\n'\'' "$uid" "$name" "$pane"; exit 0; fi' \
+        '    done < "$TRACKING_TMUX_STARTS"; exit 1 ;;' \
         '  list-sessions)' \
         '    if [[ -f "$TRACKING_TMUX_STARTS.block-stop" ]]; then' \
-        '      if [[ "${2:-}" == "#{session_id} #{session_name}" ]]; then' \
-        '        while IFS= read -r sid; do printf '\''$42 %s\n'\'' "$sid"; done < "$TRACKING_TMUX_STARTS"' \
-        '      else cat "$TRACKING_TMUX_STARTS"; fi' \
+        '      while IFS= read -r sid; do' \
+        '        IFS="|" read -r name uid pane < "$TRACKING_TMUX_STARTS.$sid.identity"' \
+        '        case "${2:-}" in' \
+        '          "#{session_id} #{session_name}") printf '\''%s %s\n'\'' "$uid" "$name" ;;' \
+        '          "#{session_id}") printf '\''%s\n'\'' "$uid" ;;' \
+        '          *) printf '\''%s\n'\'' "$name" ;;' \
+        '        esac' \
+        '      done < "$TRACKING_TMUX_STARTS"' \
         '    fi; exit 0 ;;' \
         '  kill-session)' \
         '    printf '\''%s\n'\'' "${2:-}" >> "$TRACKING_TMUX_STARTS.stops"' \
@@ -168,7 +181,20 @@ write_pipe_event() {
             mkdir -p "$wt_path/.ru"
             printf "%s\n" "$payload" | tee "$wt_path/.ru/session.log" >/dev/null
             if printf '%s\n' "$payload" | jq -e '.type == "result"' >/dev/null; then
-                printf '0\n' > "$wt_path/.ru/session.exit"
+                local provider_rc=0
+                printf '%s\n' "$payload" | jq -e '.is_error == true or .status == "error"' >/dev/null && provider_rc=1
+                printf '%s\n' "$provider_rc" > "$wt_path/.ru/session.exit.tmp" &&
+                    mv "$wt_path/.ru/session.exit.tmp" "$wt_path/.ru/session.exit"
+            elif printf '%s\n' "$payload" | head -1 | jq -e '.name == "AskUserQuestion"' >/dev/null; then
+                # The print-mode host publishes a typed waiting receipt only
+                # after a successful provider turn has yielded a question.
+                local attempt event
+                attempt=$(jq -r .attempt_dir "$wt_path/.ru/session.state")
+                event=$(printf '%s\n' "$payload" | head -1 |
+                    jq -c --arg id "local-${attempt##*/}-1" '.id=$id')
+                jq -n --arg attempt_id "${attempt##*/}" --argjson event "$event" \
+                    '{attempt_id:$attempt_id,turn:1,state:"waiting",provider_session_id:"11111111-1111-4111-8111-111111111111",question_event:$event}' \
+                    > "$attempt/current.tmp" && mv "$attempt/current.tmp" "$attempt/current.json"
             fi
         fi
     fi
@@ -443,7 +469,7 @@ CLOCK
     assert_equals 'pending' "$(jq -r '.data.repos["owner/repo0"].status' "$output")" "Stopped review is no longer running"
     assert_file_exists "$spawn.stops" "Driver was told to stop"
     assert_not_empty "$(cat "$spawn")" "A real review session dispatch reached tmux"
-    assert_equals "=$(cat "$spawn")" "$(cat "$spawn.stops")" "Stopped exactly the dispatched session"
+    assert_equals '$42' "$(cat "$spawn.stops")" "Stopped exactly the dispatched stable session ID"
     assert_equals '["owner/repo0"]' "$(jq -c '.pending_repos' "$checkpoint")" "Resume retains the active repository"
     assert_equals '[]' "$(jq -c '.completed_repos' "$checkpoint")" "Unfinished review earns no completion"
     e2e_cleanup
@@ -467,7 +493,7 @@ test_signal_during_launch_registers_then_stops_session() {
         assert_success "Launch interruption is truthful in machine output" \
             jq -e '.data.status == "interrupted" and ._meta.exit_code == 5' "$E2E_LOG_DIR/launch-signal.json"
         assert_equals 1 "$(wc -l < "$spawn" | tr -d ' ')" "No second repository starts after cancellation"
-        assert_equals "=$(cat "$spawn")" "$(cat "$spawn.stops")" "The partially launched session is stopped"
+        assert_equals '$42' "$(cat "$spawn.stops")" "The partially launched stable session is stopped"
         assert_success "Both repositories remain pending after cancelled launch" \
             jq -e '.completed_repos == [] and (.pending_repos | sort) == ["owner/repo0","owner/repo1"]' \
             "$RU_STATE_DIR/review/review-checkpoint.json"
@@ -531,12 +557,21 @@ case "$1" in
             case "$1" in
                 -s) sid="$2"; shift 2 ;;
                 -c) wt="$2"; shift 2 ;;
-                -d) shift ;;
+                -d|-P) shift ;;
+                -F) shift 2 ;;
                 *) exit 2 ;;
             esac
         done
         ( cd "$wt" && exec bash -c "$1" ) </dev/null >/dev/null 2>&1 &
-        printf '%s\n' "$!" > "$LOCAL_REVIEW_FIXTURE/$sid.pid" ;;
+        printf '%s\n' "$!" > "$LOCAL_REVIEW_FIXTURE/$sid.pid"
+        printf '%s\n' "$sid" > "$LOCAL_REVIEW_FIXTURE/session"
+        printf '$42|%%43\n' ;;
+    display-message)
+        if [[ "$5" == '#{session_id}|#{session_name}' ]]; then
+            printf '$42|%s\n' "$(cat "$LOCAL_REVIEW_FIXTURE/session")"
+        else
+            printf '$42|%s|%%43|0\n' "$(cat "$LOCAL_REVIEW_FIXTURE/session")"
+        fi ;;
     has-session)
         pid_file="$LOCAL_REVIEW_FIXTURE/${3#=}.pid"
         [[ -f "$pid_file" ]] && kill -0 "$(cat "$pid_file")" 2>/dev/null ;;
@@ -548,9 +583,30 @@ TMUX
     cat > "$E2E_MOCK_BIN/claude" <<'CLAUDE'
 #!/usr/bin/env bash
 set -eu
-[[ "$1" == -p && "$3" == --output-format && "$4" == stream-json && "$5" == --verbose ]] || exit 2
+[[ "$#" -eq 4 || ( "$#" -eq 6 && "$LOCAL_REVIEW_MODE" == question_success ) ]] || exit 2
+[[ "$1" == -p && "$2" == --output-format && "$3" == stream-json && "$4" == --verbose ]] || exit 2
+jq -nc --arg mode "$LOCAL_REVIEW_MODE" --args '{mode:$mode,args:$ARGS.positional}' -- "$@" >> "$LOCAL_REVIEW_FIXTURE/argv.jsonl"
+cat > "$LOCAL_REVIEW_FIXTURE/last-prompt"
+if [[ "$LOCAL_REVIEW_MODE" == question_success ]]; then
+    provider_id=11111111-1111-4111-8111-111111111111
+    if [[ "$#" -eq 4 ]]; then
+        question_file=$(sed -n 's/^Request path: //p' "$LOCAL_REVIEW_FIXTURE/last-prompt" | tail -1)
+        [[ -n "$question_file" ]] || exit 75
+        attempt_dir="${question_file%/*}"
+        jq -n --arg attempt_id "${attempt_dir##*/}" \
+            '{schema_version:1,attempt_id:$attempt_id,turn:1,question:"Should I fix the parser?",
+              options:[{label:"Fix",description:"Repair the parser"},{label:"Skip",description:"Leave unchanged"}],recommended:"Fix"}' \
+            > "$question_file.tmp"
+        mv "$question_file.tmp" "$question_file"
+        jq -nc --arg sid "$provider_id" '{type:"result",subtype:"success",is_error:false,session_id:$sid}'
+        exit 0
+    fi
+    [[ "$5" == --resume && "$6" == "$provider_id" ]] || exit 76
+    [[ "$(head -1 "$LOCAL_REVIEW_FIXTURE/last-prompt")" == Fix ]] || exit 77
+fi
 if [[ "$LOCAL_REVIEW_MODE" == empty ]]; then
     echo 'New attempt produced no plan'
+    printf '%s\n' '{"type":"result","status":"success"}'
     exit 0
 fi
 mapping=$(dirname "$PWD")/mapping.json
@@ -564,16 +620,24 @@ jq -n --arg run "$run_id" --arg path "$PWD" --arg mode "$LOCAL_REVIEW_MODE" --sl
      metadata:{started_at:"2026-10-13T10:00:00Z",completed_at:"2026-10-13T10:01:00Z",model:"controlled",driver:"local"}} |
     if $mode == "partial" then .items |= .[:1]
     elif $mode == "substituted" then .items[1].type = "issue"
+    elif $mode == "unanswered" then
+        .questions=[{id:"q1",prompt:"Should I fix the parser?",answered:false}]
+    elif $mode == "question_success" then
+        .questions=[{id:"q1",prompt:"Should I fix the parser?",answered:true,answer:"Fix",answered_at:"2026-10-13T10:01:00Z"}]
     else . end
 ' > .ru/review-plan.json
-printf '%s\n' '{"type":"result","status":"success"}'
+if [[ "$LOCAL_REVIEW_MODE" == question_success ]]; then
+    jq -nc --arg sid "$provider_id" '{type:"result",subtype:"success",is_error:false,session_id:$sid}'
+else
+    printf '%s\n' '{"type":"result","status":"success"}'
+fi
 [[ "$LOCAL_REVIEW_MODE" != fail ]] || exit 17
 CLAUDE
     chmod +x "$E2E_MOCK_BIN/tmux" "$E2E_MOCK_BIN/claude"
 
     local mode rc run_id="" wt="" checkpoint="$RU_STATE_DIR/review/review-checkpoint.json"
     local -a args=(review --mode=local --parallel=1 --plan --json --non-interactive)
-    for mode in fail empty partial substituted success; do
+    for mode in fail empty partial substituted unanswered success; do
         rc=0
         LOCAL_REVIEW_MODE="$mode" "$E2E_RU_SCRIPT" "${args[@]}" > "$E2E_LOG_DIR/$mode.out" 2> "$E2E_LOG_DIR/$mode.err" &
         wait_pid "$!" 45 || rc=$?
@@ -594,12 +658,14 @@ CLAUDE
             empty)
                 assert_equals 1 "$rc" "A resumed provider exiting zero without writing a new plan cannot complete"
                 assert_equals no_plan "$(jq -r '.repos["owner/repo0"].outcome' "$RU_STATE_DIR/review/review-state.json")" "The retry cannot reuse the failed provider's plan"
-                assert_equals 'New attempt produced no plan' "$(cat "$wt/.ru/session.log")" "Only the retry's output appears in the current log"
+                assert_equals $'New attempt produced no plan\n{"type":"result","status":"success"}' "$(cat "$wt/.ru/session.log")" "Only the retry's output and successful terminal event appear in the current log"
                 assert_success "The earlier provider plan is preserved for inspection" bash -c '[[ -n "$(find "$1" -name review-plan.json.previous -print -quit)" ]]' _ "$wt/.ru"
                 ;;
-            partial|substituted)
+            partial|substituted|unanswered)
+                local expected_outcome=item_mismatch
+                [[ "$mode" != unanswered ]] || expected_outcome=unanswered_questions
                 assert_equals 1 "$rc" "A fresh $mode plan cannot complete the assigned review"
-                assert_equals item_mismatch "$(jq -r '.data.repos["owner/repo0"].outcome' "$E2E_LOG_DIR/$mode.out")" "Report preserves the assignment mismatch"
+                assert_equals "$expected_outcome" "$(jq -r '.data.repos["owner/repo0"].outcome' "$E2E_LOG_DIR/$mode.out")" "Report preserves the final-plan rejection reason"
                 assert_equals '[0,0,0]' "$(jq -c '.data.summary | [.repos_reviewed,.items_processed,.items_fixed]' "$E2E_LOG_DIR/$mode.out")" "Rejected plans earn no repository, item or decision credit"
                 assert_equals '["owner/repo0"]' "$(jq -c '.pending_repos' "$checkpoint")" "Incomplete assignment remains resumable"
                 ;;
@@ -611,6 +677,26 @@ CLAUDE
                 ;;
         esac
     done
+    local remote_before
+    remote_before=$(git --git-dir="$E2E_TEMP_DIR/remotes/repo0.git" show-ref)
+    rc=0
+    LOCAL_REVIEW_MODE=question_success "$E2E_RU_SCRIPT" review --mode=local --parallel=1 --plan --json \
+        --non-interactive --auto-answer=auto --skip-days=0 > "$E2E_LOG_DIR/question.out" 2> "$E2E_LOG_DIR/question.err" &
+    wait_pid "$!" 45 || rc=$?
+    assert_equals 0 "$rc" "A real runner question, recommended answer and exact resume complete the CLI review"
+    assert_equals completed "$(jq -r '.data.repos["owner/repo0"].status' "$E2E_LOG_DIR/question.out")" "Answered review is marked complete"
+    assert_equals '[1,2,1,1]' "$(jq -c '.data.summary | [.repos_reviewed,.items_processed,.items_fixed,.items_skipped]' "$E2E_LOG_DIR/question.out")" "Question handoff preserves complete assignment credit"
+    assert_success "The CLI starts one initial call and one exact-ID resume" jq -es '
+        [.[] | select(.mode == "question_success") | .args] ==
+        [["-p","--output-format","stream-json","--verbose"],
+         ["-p","--output-format","stream-json","--verbose","--resume","11111111-1111-4111-8111-111111111111"]]
+    ' "$LOCAL_REVIEW_FIXTURE/argv.jsonl"
+    run_id=$(jq -r '.data.run_id' "$E2E_LOG_DIR/question.out")
+    wt=$(jq -r '.["owner/repo0"].worktree_path' "$RU_STATE_DIR/worktrees/$run_id/mapping.json")
+    assert_success "The final plan records the acknowledged answer" jq -e '.questions[0] | .answered == true and .answer == "Fix"' "$wt/.ru/review-plan.json"
+    assert_equals 0 "$(cat "$wt/.ru/session.exit")" "The full CLI observes a successful final provider exit"
+    assert_file_not_exists "$checkpoint" "Question-driven completion clears the checkpoint"
+    assert_equals "$remote_before" "$(git --git-dir="$E2E_TEMP_DIR/remotes/repo0.git" show-ref)" "Planning and resumption do not publish remote changes"
     e2e_cleanup
 }
 
@@ -708,7 +794,8 @@ test_local_driver_direct_log_no_fifo_deadlock_and_nonzero_exit() {
     local shb="#""!/usr/bin/env bash"
     printf "%s\n" \
         "$shb" \
-        "if [[ \"\$*\" == *\"FAIL_17\"* ]]; then" \
+        'prompt=$(cat)' \
+        "if [[ \"\$prompt\" == *\"FAIL_17\"* ]]; then" \
         "  echo \"provider fatal error\"" \
         "  exit 17" \
         "fi" \
@@ -728,6 +815,11 @@ test_local_driver_direct_log_no_fifo_deadlock_and_nonzero_exit() {
         source_ru_function "local_driver_start_session"
         source_ru_function "local_driver_get_session_state"
         source_ru_function "local_driver_stop_session"
+        source_ru_function "local_driver_session_record"
+        source_ru_function "local_driver_owned_pane"
+        source_ru_function "local_driver_question_prompt"
+        source_ru_function "local_driver_publish_turn"
+        source_ru_function "local_driver_run_turns"
         log_error() { echo "ERR: $*" >&2; }
         get_worktree_for_session() {
             case "$1" in

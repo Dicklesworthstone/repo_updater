@@ -1689,9 +1689,17 @@ pending so it can be retried.
 
 **Fallback Behavior:**
 
-When ntm is not available, ru falls back to the `local` driver which uses raw tmux commands. The local driver provides the same core functionality but without:
-- Activity state detection
-- Native robot delivery receipts
+When ntm is unavailable, ru uses the `local` driver through tmux. Each Claude
+print-mode invocation reads its full prompt from finite stdin. Questions use
+an artifact tied to the current attempt and turn; after acknowledging the
+answer, the runner continues with `--resume` and the exact Claude session ID.
+Replies are recorded only after acknowledgment, and retrying an identical
+answer does not start another turn.
+
+Local completion requires a successful provider exit, typed success results,
+and a valid final plan with every question answered. Inactive providers still
+trigger stall recovery. NTM uses its interactive pane and native activity and
+delivery receipts for the corresponding lifecycle.
 
 ### Claude Code Integration
 

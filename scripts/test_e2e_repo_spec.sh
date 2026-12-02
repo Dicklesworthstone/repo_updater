@@ -150,36 +150,39 @@ test_deduplication() {
     # Initialize ru config
     "$E2E_RU_SCRIPT" init --non-interactive >/dev/null 2>&1
 
-    # Create a repos file with duplicate paths
+    # Equivalent URL forms at the same path and pin are duplicate requests.
     local repos_file="$XDG_CONFIG_HOME/ru/repos.d/public.txt"
     cat > "$repos_file" << 'EOF'
-# These should dedupe to one entry (same local path)
-owner/repo
+# These should dedupe to one entry (same repository, path, and pin)
 owner/repo@develop
+https://github.com/owner/repo.git@develop
+git@github.com:owner/repo.git@develop
 
 # These are different (different custom names)
 cli/cli as github-cli-1
 cli/cli as github-cli-2
 EOF
 
-    # Run sync --dry-run to see deduplication in action
-    local output
-    output=$("$E2E_RU_SCRIPT" sync --dry-run --non-interactive 2>&1) || true
+    local output="$E2E_LOG_DIR/deduplication.json" rc=0
+    "$E2E_RU_SCRIPT" sync --dry-run --non-interactive --json > "$output" 2> "$E2E_LOG_DIR/deduplication.stderr" || rc=$?
+    assert_equals 0 "$rc" "Equivalent requests do not produce a conflict exit"
+    assert_success "Equivalent requests plus distinct custom names produce three selected destinations" jq -e \
+        '.data.summary.total == 3 and .data.summary.conflicts == 0' "$output"
+    assert_success "The equivalent pinned repository is scheduled exactly once" jq -e \
+        '[.data.repos[] | select(.name == "owner/repo" and .action == "clone" and .status == "dry_run")] | length == 1' "$output"
+    assert_success "Both custom destinations are retained" jq -e --arg projects "$RU_PROJECTS_DIR" \
+        '[.data.repos[] | select(.name == "cli/cli as github-cli-1" or .name == "cli/cli as github-cli-2") | .path] |
+         sort == [$projects + "/github-cli-1", $projects + "/github-cli-2"]' "$output"
 
-    # The first two should dedupe to one, but the custom-named ones are different paths
-    # So we should see github-cli-1 and github-cli-2
-    assert_contains "$output" "github-cli-1" "First custom name is processed"
-    assert_contains "$output" "github-cli-2" "Second custom name is processed"
-
-    # Should only see one "repo" entry due to deduplication
-    local repo_count
-    repo_count=$(printf '%s\n' "$output" | grep -c "owner/repo" || true)
-    # We expect to see owner/repo once (the duplicate is skipped)
-    if [[ "$repo_count" -le 2 ]]; then
-        pass "Duplicate repos are deduplicated or processed correctly"
-    else
-        fail "Expected at most 2 mentions of owner/repo, got $repo_count"
-    fi
+    # An incompatible pin at the same destination must remain visible.
+    printf '%s\n' owner/repo@main >> "$repos_file"
+    rc=0
+    "$E2E_RU_SCRIPT" sync --dry-run --non-interactive --json > "$output" 2> "$E2E_LOG_DIR/collision.stderr" || rc=$?
+    assert_equals 2 "$rc" "A different pin at the same destination reports a collision"
+    assert_success "Only the incompatible pin adds a conflict result" jq -e \
+        '.data.summary.total == 4 and .data.summary.conflicts == 1 and
+         ([.data.repos[] | select(.status == "collision" and .action == "skip" and
+             .configured_spec == "owner/repo@main" and .selected_spec == "owner/repo@develop")] | length) == 1' "$output"
 
     e2e_cleanup
 }

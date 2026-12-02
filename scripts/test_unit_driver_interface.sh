@@ -81,6 +81,10 @@ source_ru_function "local_driver_stop_session"
 source_ru_function "local_driver_list_sessions"
 source_ru_function "local_driver_send_to_session"
 source_ru_function "local_driver_interrupt_session"
+source_ru_function "local_driver_session_record"
+source_ru_function "local_driver_owned_pane"
+source_ru_function "local_driver_question_event"
+get_worktree_for_session() { return 1; }
 
 # Define local_driver_get_session_state inline (has heredocs)
 local_driver_get_session_state() {
@@ -407,7 +411,7 @@ test_unified_send_to_session_works() {
     local rc=0
     driver_send_to_session "$session" "test" || rc=$?
 
-    assert_equals "0" "$rc" "sends to existing session"
+    assert_not_equals "0" "$rc" "an unrelated terminal cannot receive a review answer"
 
     cleanup_test_session "$session"
     log_test_pass "$test_name"
