@@ -45,6 +45,7 @@ AGENT_SWEEP_MAX_UNTRACKED=""
 
 # Source required functions from ru
 source_preflight_functions() {
+    source_ru_function "git_routing_environment_safe"
     source_ru_function "agent_sweep_operation_in_progress"
     source_ru_function "repo_preflight_check"
     source_ru_function "preflight_skip_reason_message"

@@ -149,8 +149,14 @@ get_run_id() {
 
 inject_plan_files() {
     local run_id="$1"
+    local result_mode="${2:-complete}"
     local mapping_file="$RU_STATE_DIR/worktrees/$run_id/mapping.json"
     local repo_id wt_path
+
+    case "$result_mode" in
+        complete|empty|incomplete) ;;
+        *) return 1 ;;
+    esac
 
     for repo_id in "${REVIEW_REPO_SPECS[@]}"; do
         wt_path=$(jq -r --arg repo "$repo_id" '.[$repo].worktree_path // empty' "$mapping_file" 2>/dev/null)
@@ -159,12 +165,19 @@ inject_plan_files() {
             # queued repository has no live attempt to receive a plan yet.
             wait_for_file "$wt_path/.ru/session.state" 15 || continue
             mkdir -p "$wt_path/.ru"
-            jq -n --arg run "$run_id" --arg repo "$repo_id" --arg path "$wt_path" \
+            # Return an explicit decision for each issue and PR supplied by
+            # the discovery fixture, bound to the host's saved Git identity.
+            jq -n --arg result_mode "$result_mode" \
+                --argjson discovered "$(e2e_graphql_repo_with_items "$repo_id")" \
                 --argjson mapping "$(jq --arg repo "$repo_id" '.[$repo]' "$mapping_file")" '
-                {schema_version:1,run_id:$run,repo:$repo,worktree_path:$path,items:[],
+                [($discovered.issues.nodes[] | {type:"issue",number,title}),
+                 ($discovered.pullRequests.nodes[] | {type:"pr",number,title})] |
+                map(. + {priority:"normal",decision:"skip",notes:"Controlled review found no changes required."}) as $items |
+                {schema_version:1,run_id:$mapping.run_id,repo:$mapping.repo,worktree_path:$mapping.worktree_path,
+                 items:(if $result_mode == "empty" then [] elif $result_mode == "incomplete" then $items[:1] else $items end),
                  git:{branch:$mapping.branch,base_ref:$mapping.base_ref,base_sha:$mapping.base_sha,commits:[]},
                  metadata:{started_at:"2026-10-13T10:00:00Z",completed_at:"2026-10-13T10:01:00Z",model:"controlled",driver:"local"}}
-            ' > "$wt_path/.ru/review-plan.json"
+            ' > "$wt_path/.ru/review-plan.json" || return 1
             printf '{"type":"result","status":"success"}\n' > "$wt_path/.ru/session.log"
             # Match the real runner: readers must never observe a present
             # exit receipt before its complete numeric status is available.
@@ -427,11 +440,57 @@ test_integration_review_preparation_failure_is_not_success() {
     e2e_cleanup
 }
 
+test_integration_review_incomplete_results_are_rejected() {
+    require_tools || return 0
+    local result_mode run_id before exit_code expected_count wt_path
+
+    for result_mode in empty incomplete; do
+        setup_integration_env 1
+        before=$(git -C "$RU_PROJECTS_DIR/repo0" rev-parse HEAD)
+        start_review_background --mode=local --parallel=1
+
+        local info_file="$RU_STATE_DIR/review.lock.info"
+        wait_for_file "$info_file" 10 || true
+        assert_file_exists "$info_file" "$result_mode result test observes an active review"
+        run_id=$(get_run_id "$info_file")
+        assert_not_empty "$run_id" "$result_mode result belongs to the observed run"
+
+        local mapping_file="$RU_STATE_DIR/worktrees/$run_id/mapping.json"
+        wait_for_mapping "$mapping_file" 1 10 || true
+        assert_file_exists "$mapping_file" "$result_mode result uses a prepared worktree"
+        inject_plan_files "$run_id" "$result_mode"
+
+        exit_code=0
+        wait_for_pid_exit "$REVIEW_PID" 25 || exit_code=$?
+        assert_equals 1 "$exit_code" "$result_mode review result fails the actual command"
+        assert_contains "$(cat "$E2E_LOG_DIR/ru_stderr.txt")" \
+            'Final plan does not cover the assigned review items' \
+            "$result_mode result fails assigned-item validation"
+
+        wt_path=$(jq -r '."owner/repo0".worktree_path' "$mapping_file")
+        expected_count=0
+        [[ "$result_mode" == incomplete ]] && expected_count=1
+        assert_equals "$expected_count" "$(jq '.items | length' "$wt_path/.ru/review-plan.json")" \
+            "$result_mode fixture omitted the intended assignments"
+        assert_equals error "$(jq -r '.repos["owner/repo0"].status' "$RU_STATE_DIR/review/review-state.json")" \
+            "$result_mode result is not recorded as completed"
+        assert_success "$result_mode result remains pending for a later retry" \
+            jq -e '.completed_repos == [] and (.pending_repos | index("owner/repo0") != null)' \
+                "$RU_STATE_DIR/review/review-checkpoint.json"
+        assert_equals "$before" "$(git -C "$RU_PROJECTS_DIR/repo0" rev-parse HEAD)" \
+            "$result_mode result preserves repository HEAD"
+
+        e2e_preserve_on_failure
+        e2e_cleanup
+    done
+}
+
 run_test test_integration_review_plan_completes
 run_test test_integration_review_max_repos_budget
 run_test test_integration_review_checkpoint_created_and_cleared
 run_test test_integration_review_lock_released
 run_test test_integration_review_session_ids_recorded
 run_test test_integration_review_preparation_failure_is_not_success
+run_test test_integration_review_incomplete_results_are_rejected
 
 print_results

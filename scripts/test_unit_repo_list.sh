@@ -30,6 +30,7 @@ source_ru_function "url_to_local_path"
 source_ru_function "dedupe_repos"
 source_ru_function "detect_collisions"
 source_ru_function "get_all_repos"
+source_ru_function "git_routing_environment_safe"
 
 # Stub logging functions for testing
 log_verbose() { :; }
@@ -843,6 +844,7 @@ test_configured_commands_reject_list_failure() {
             RU_CONFIG_DIR="$test_env"
             PROJECTS_DIR="$test_env/projects"
             JSON_OUTPUT=false
+            DRY_RUN=false
             ARGS=()
             get_all_repos() { printf '%s\n' 'controlled repository-list read failure' >&2; return 42; }
             ensure_dir() { :; }

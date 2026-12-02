@@ -1214,16 +1214,19 @@ case "${1:-}" in
         mapping=$(jq -c --arg path "$worktree" '.[] | select(.worktree_path == $path)' "$mapping_file")
         attempt=$(sed -n 's/.*metadata.review_attempt set to "\([^"]*\)".*/\1/p' "$NATIVE_REVIEW_ROOT/prompt")
         [[ -n "$attempt" ]] || exit 2
-        printf 'native review candidate\n' > "$worktree/fix.txt"
+        printf 'native review candidate %s\n' "$attempt" > "$worktree/fix.txt"
         git -C "$worktree" add fix.txt && git -C "$worktree" commit -qm 'native review fix' || exit 1
         head=$(git -C "$worktree" rev-parse HEAD)
-        jq -n --argjson mapping "$mapping" --arg head "$head" --arg mode "$NATIVE_REVIEW_MODE" --arg attempt "$attempt" '{
+        base=$(printf '%s\n' "$mapping" | jq -r .base_sha)
+        commits=$(git -C "$worktree" rev-list --reverse --topo-order "$base..$head" |
+            jq -Rsc 'split("\n") | map(select(length > 0) | {sha:.,subject:"native review fix"})')
+        jq -n --argjson mapping "$mapping" --argjson commits "$commits" --arg mode "$NATIVE_REVIEW_MODE" --arg attempt "$attempt" '{
             schema_version:1,run_id:$mapping.run_id,
             repo:(if $mode == "bad-identity" then "other/repo" else $mapping.repo end),
             worktree_path:$mapping.worktree_path,
             items:[{type:"issue",number:42,title:"Issue 42",priority:"high",decision:"fix"},
                    {type:"pr",number:7,title:"PR 7",priority:"high",decision:"fix"}],
-            questions:[],git:{branch:$mapping.branch,base_ref:$mapping.base_ref,base_sha:$mapping.base_sha,commits:[{sha:$head,subject:"native review fix"}]},
+            questions:[],git:{branch:$mapping.branch,base_ref:$mapping.base_ref,base_sha:$mapping.base_sha,commits:$commits},
             metadata:{started_at:"2026-11-30T10:00:00Z",completed_at:"2026-11-30T10:01:00Z",model:"controlled",driver:"ntm",review_attempt:$attempt}
         }' > "$worktree/.ru/review-plan.json"
         printf '# Verified native review digest\n' > "$worktree/.ru/repo-digest.md"
@@ -1339,6 +1342,101 @@ test_native_interactive_review_completion_and_questions() {
     done
 }
 
+test_review_history_cli_discovery_failure_and_resume() {
+    log_test_start "e2e: successful history drives discovery and pending checkpoints remain resumable"
+    require_review_tools || return 0
+    setup_review_env 1
+    local NATIVE_REVIEW_ROOT="$E2E_TEMP_DIR/history-first" NATIVE_REVIEW_MODE=complete
+    export NATIVE_REVIEW_ROOT NATIVE_REVIEW_MODE
+    create_interactive_review_fixture
+    local out="$E2E_LOG_DIR/history.stdout" err="$E2E_LOG_DIR/history.stderr" rc=0
+    history_cli() { "$E2E_RU_SCRIPT" review "$@" > "$out" 2> "$err"; }
+    "$E2E_RU_SCRIPT" review --mode=ntm --parallel=1 --plan --json --non-interactive > "$out" 2> "$err" || rc=$?
+    assert_equals 0 "$rc" "The real CLI completes the controlled provider plan"
+    local state_file="$RU_STATE_DIR/review/review-state.json" first_run history before_summary
+    first_run=$(jq -r '.repos["owner/repo0"].last_review_run_id' "$state_file")
+    assert_success "Completion persists both host source revisions and neutral proposals" jq -e '
+        (.items | length) == 2 and
+        .items["owner/repo0#issue-42"].source_updated_at == "2026-01-02T00:00:00Z" and
+        .items["owner/repo0#pr-7"].source_updated_at == "2026-01-03T00:00:00Z" and
+        all(.items[]; .outcome == "reviewed" and .proposed_decision == "fix")
+    ' "$state_file"
+    history=$(jq -cS .items "$state_file")
+    before_summary=$(jq -cS '.repos["owner/repo0"] | {last_review,last_review_run_id,issues_reviewed,prs_reviewed}' "$state_file")
+    assert_success "Unchanged discovery succeeds" history_cli --dry-run --json --non-interactive
+    assert_equals 0 "$(jq '.data.summary.items_found' "$out")" "A subsequent CLI discovery skips both unchanged items"
+
+    local gql changed_gql
+    gql=$(e2e_graphql_response_with_items 1)
+    changed_gql=$(printf '%s\n' "$gql" | jq '.data.repo0.issues.nodes[0].updatedAt = "2026-01-04T00:00:00Z"')
+    e2e_create_mock_gh 0 "$changed_gql"
+    assert_success "Changed source discovery succeeds" history_cli --dry-run --priority=normal --json --non-interactive
+    assert_equals 1 "$(jq '.data.summary.items_found' "$out")" "A changed issue is eligible at its full normal priority"
+    assert_equals 42 "$(jq '.data.items[0].number' "$out")" "Only the changed GitHub item returns"
+    assert_success "Zero is a valid force-review option" history_cli --dry-run --skip-days=0 --json --non-interactive
+    assert_equals 2 "$(jq '.data.summary.items_found' "$out")" "Forced discovery includes all matching items"
+    e2e_create_mock_gh 0 "$gql"
+    assert_success "Decimal skip-days accepts a leading zero" history_cli --dry-run --skip-days=08 --json --non-interactive
+    assert_equals 0 "$(jq '.data.summary.items_found' "$out")" "Leading-zero days use decimal arithmetic"
+
+    # Fail only the new successful receipt replacement. Pending/error state
+    # and the checkpoint remain writable, exposing the real caller behavior.
+    local HISTORY_REAL_MV HISTORY_FAIL_COMPLETION=true HISTORY_FIRST_RUN="$first_run"
+    HISTORY_REAL_MV=$(type -P mv)
+    export HISTORY_REAL_MV HISTORY_FAIL_COMPLETION HISTORY_FIRST_RUN
+    cat > "$E2E_TEMP_DIR/mock_bin/mv" <<'HISTORY_MV'
+#!/usr/bin/env bash
+set -uo pipefail
+if [[ "${HISTORY_FAIL_COMPLETION:-false}" == true && "${!#}" == "$RU_STATE_DIR/review/review-state.json" ]] &&
+   jq -e --arg first "$HISTORY_FIRST_RUN" '.repos["owner/repo0"].status == "completed" and .repos["owner/repo0"].last_review_run_id != $first' "$1" >/dev/null 2>&1; then
+    exit 1
+fi
+exec "$HISTORY_REAL_MV" "$@"
+HISTORY_MV
+    chmod +x "$E2E_TEMP_DIR/mock_bin/mv"
+    NATIVE_REVIEW_ROOT="$E2E_TEMP_DIR/history-failed"
+    create_interactive_review_fixture
+    rc=0
+    "$E2E_RU_SCRIPT" review --mode=ntm --parallel=1 --plan --skip-days=0 --json --non-interactive > "$out" 2> "$err" || rc=$?
+    assert_equals 1 "$rc" "Successful provider output cannot hide failed history persistence"
+    assert_contains "$(cat "$err")" history_failed "The CLI explains its persistence failure"
+    assert_equals "$history" "$(jq -cS .items "$state_file")" "Failed replacement preserves every earlier item receipt"
+    assert_equals "$before_summary" "$(jq -cS '.repos["owner/repo0"] | {last_review,last_review_run_id,issues_reviewed,prs_reviewed}' "$state_file")" "Initialization and failure preserve the previous successful repository summary"
+    local checkpoint="$RU_STATE_DIR/review/review-checkpoint.json" pending_run
+    assert_success "Failed persistence keeps this repository pending" jq -e '.completed_repos == [] and .pending_repos == ["owner/repo0"]' "$checkpoint"
+    pending_run=$(jq -r .run_id "$checkpoint")
+    cp "$checkpoint" "$E2E_TEMP_DIR/pending-checkpoint.json"
+    assert_success "Failed attempts remain discoverable" history_cli --dry-run --json --non-interactive
+    assert_equals 2 "$(jq '.data.summary.items_found' "$out")" "Earlier receipts cannot hide a newer failed attempt"
+
+    HISTORY_FAIL_COMPLETION=false
+    NATIVE_REVIEW_ROOT="$E2E_TEMP_DIR/history-resumed"
+    create_interactive_review_fixture
+    rc=0
+    "$E2E_RU_SCRIPT" review --resume --mode=ntm --parallel=1 --plan --json --non-interactive > "$out" 2> "$err" || rc=$?
+    assert_equals 0 "$rc" "The pending failed attempt resumes successfully"
+    assert_file_not_exists "$checkpoint" "Successful resumed completion clears its checkpoint"
+    assert_equals 1 "$(jq --arg run "$pending_run" '.runs[$run].reviews | length' "$state_file")" "Resume records one valid completion for its saved run"
+
+    # Simulate the interruption window after a completion receipt is durable
+    # but before its pending checkpoint is replaced. A new validated attempt
+    # must be allowed, even with the same run ID and unchanged recent history.
+    cp "$E2E_TEMP_DIR/pending-checkpoint.json" "$checkpoint"
+    assert_success "Unchanged history would normally suppress the completed repository" history_cli --dry-run --json --non-interactive
+    assert_equals 0 "$(jq '.data.summary.items_found' "$out")" "The pending-resume test starts with genuinely skippable items"
+    NATIVE_REVIEW_ROOT="$E2E_TEMP_DIR/history-checkpoint-replay"
+    create_interactive_review_fixture
+    rc=0
+    "$E2E_RU_SCRIPT" review --resume --mode=ntm --parallel=1 --plan --json --non-interactive > "$out" 2> "$err" || rc=$?
+    assert_equals 0 "$rc" "Pending checkpoint bypasses recency and accepts a fresh same-run plan"
+    assert_file_exists "$NATIVE_REVIEW_ROOT/prompt" "Resume actually launches the controlled provider instead of silently skipping"
+    assert_equals 2 "$(jq --arg run "$pending_run" '.runs[$run].reviews | length' "$state_file")" "Both validated same-run attempts remain idempotently addressable"
+    assert_file_not_exists "$checkpoint" "Completed checkpoint replay clears pending work"
+    assert_equals 1 "$(git -C "$RU_PROJECTS_DIR/repo0" rev-list --count HEAD)" "History does not imply that proposed commits were applied"
+    assert_equals 1 "$(git --git-dir="$E2E_TEMP_DIR/remotes/repo0.git" rev-list --count main)" "History does not imply publication"
+    e2e_cleanup
+}
+
 #------------------------------------------------------------------------------
 # Run Tests
 #------------------------------------------------------------------------------
@@ -1356,6 +1454,7 @@ run_test test_dashboard_pty_pause_resume_controls_scheduler
 run_test test_dashboard_pty_apply_and_bulk_apply_use_shared_engine
 run_test test_portable_stat_and_date_capability_detection
 run_test test_native_interactive_review_completion_and_questions
+run_test test_review_history_cli_discovery_failure_and_resume
 
 print_results
 exit "$(get_exit_code)"

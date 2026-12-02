@@ -11086,7 +11086,7 @@ REVIEW OPTIONS:
     --parallel=N, -jN    Concurrent review sessions (default: 4)
     --repos=PATTERN      Filter repos by pattern
     --priority=LEVEL     Min priority: all, critical, high, normal, low
-    --skip-days=N        Skip repos reviewed within N days (default: 7)
+    --skip-days=N        Skip unchanged items reviewed within N days (default: 7; 0 forces review)
     --dry-run            Discovery only, don'\''t start sessions
     --status             Show review lock/checkpoint status and exit
     --actions            Inspect unresolved GitHub action receipts and exit
@@ -19041,8 +19041,13 @@ handle_session_complete() {
                     [[ "$items_count" =~ ^[0-9]+$ ]] || items_count=0
                     [[ "$issues_count" =~ ^[0-9]+$ ]] || issues_count=0
                     [[ "$prs_count" =~ ^[0-9]+$ ]] || prs_count=0
-                    log_info "Session $session_id completed: $items_count items reviewed"
-                    outcome="success"
+                    if record_review_completion "$repo_id" "$session_id" "$wt_path" "$plan_file" "${ORCH_REPO_ITEMS[$repo_id]}"; then
+                        log_info "Session $session_id completed: $items_count items reviewed"
+                        outcome="success"
+                    else
+                        log_error "Could not persist validated review history for $repo_id"
+                        outcome="history_failed"
+                    fi
                 fi
             else
                 log_warn "Session $session_id produced invalid plan: ${validation:-unknown error}"
@@ -19059,8 +19064,10 @@ handle_session_complete() {
 
     HANDLE_SESSION_LAST_OUTCOME="$outcome"
 
-    # Record outcome
-    record_session_outcome "$session_id" "$outcome" "$issues_count" "$prs_count" "$repo_id" 2>/dev/null || true
+    # Successful completion already persisted the entire plan atomically.
+    if [[ "$outcome" != "success" ]]; then
+        record_session_outcome "$session_id" "$outcome" "$issues_count" "$prs_count" "$repo_id" 2>/dev/null || true
+    fi
 
     # Clear stall counter and state history
     unset "SESSION_STALL_COUNTS[$session_id]"
@@ -19706,12 +19713,12 @@ review_orchestration_init() {
     COST_BUDGET_QUESTIONS_ASKED=0
 
     # Initialize review state
-    init_review_state
+    init_review_state || return 1
     idx=0
     local n_pending=${#ORCH_PENDING_REPOS[@]}
     while (( idx < n_pending )); do
         repo_id="${ORCH_PENDING_REPOS[$idx]}"
-        update_review_state ".repos[\"$repo_id\"] = {\"run_id\": \"$REVIEW_RUN_ID\", \"status\": \"pending\", \"started_at\": null}"
+        update_review_state ".repos[\"$repo_id\"] = (.repos[\"$repo_id\"] // {}) + {\"run_id\": \"$REVIEW_RUN_ID\", \"status\": \"pending\", \"started_at\": null}" || return 1
         idx=$((idx + 1))
     done
 
@@ -19843,7 +19850,6 @@ review_orchestration_tick() {
                 unset "ORCH_ACTIVE_SESSIONS[$repo_id]"
                 if handle_session_complete "$session_id" "$repo_id"; then
                     ORCH_COMPLETED_REPOS+=("$repo_id")
-                    update_review_state ".repos[\"$repo_id\"].status = \"completed\""
                     local repo_item_lines=0
                     if [[ -n "${ORCH_REPO_ITEMS[$repo_id]:-}" ]]; then
                         repo_item_lines=$(printf "%s\n" "${ORCH_REPO_ITEMS[$repo_id]}" | wc -l | tr -d " ")
@@ -24001,10 +24007,11 @@ parse_review_args() {
                 ;;
             --skip-days=*)
                 REVIEW_SKIP_DAYS="${arg#--skip-days=}"
-                if ! is_positive_int "$REVIEW_SKIP_DAYS"; then
+                if [[ ! "$REVIEW_SKIP_DAYS" =~ ^[0-9]{1,6}$ ]]; then
                     log_error "Invalid --skip-days value: $REVIEW_SKIP_DAYS"
                     exit 4
                 fi
+                REVIEW_SKIP_DAYS=$((10#$REVIEW_SKIP_DAYS))
                 ;;
             --priority=*)
                 REVIEW_PRIORITY="${arg#--priority=}"
@@ -24383,7 +24390,13 @@ update_review_state() {
     # Apply jq update if jq is available
     if command -v jq &>/dev/null; then
         local updated
-        if ! updated=$(echo "$current" | jq "$updates" 2>/dev/null); then
+        if ! updated=$(printf '%s\n' "$current" | jq -es '
+            if length != 1 or (.[0] | type) != "object" then error("Invalid review state") else .[0] end |
+            . as $state |
+            if all(["repos","items","runs"][]; . as $key |
+                ($state | has($key) | not) or ($state[$key] | type) == "object")
+            then . else error("Invalid review state maps") end |
+            '"$updates" 2>/dev/null); then
             log_error "Failed to apply state update: $updates"
             release_state_lock
             return 1
@@ -24398,6 +24411,120 @@ update_review_state() {
     fi
 
     release_state_lock
+}
+
+# Persist one validated plan as an indivisible completion. Assigned source
+# revisions come from discovery, while decisions remain proposals, not actions.
+# Args: repo_id, session_id, worktree_path, plan_file, assigned item rows
+record_review_completion() {
+    local repo_id="$1" session_id="$2" wt_path="$3" plan_file="$4" assigned_items="$5"
+    (
+        acquire_state_lock || exit 1
+        local snapshot=""
+        trap '[[ -z "$snapshot" ]] || rm -f -- "$snapshot"; release_state_lock' EXIT
+        snapshot=$(mktemp "$(get_review_state_dir)/completion.XXXXXX") || exit 1
+        cp -- "$plan_file" "$snapshot" || exit 1
+
+        # Validate the frozen bytes that will supply both the digest and the
+        # recorded decisions. Recheck identity after waiting for the state lock.
+        [[ "$(validate_review_plan "$snapshot" 2>/dev/null)" == Valid ]] || exit 1
+        git_routing_environment_safe || exit 1
+        validate_review_identity "$repo_id" "$wt_path" "$snapshot" || exit 1
+        local digest head_sha base_sha now_epoch run_dir completion receipt_id
+        digest=$(review_plan_digest "$snapshot") || exit 1
+        head_sha=$(git -C "$wt_path" rev-parse HEAD) || exit 1
+        run_dir=$(get_worktrees_dir) || exit 1
+        base_sha=$(jq -er --arg repo "$repo_id" '.[$repo].base_sha' "$run_dir/mapping.json") || exit 1
+        [[ "$digest" =~ ^[0-9a-f]{64}$ && "$head_sha" =~ ^([0-9a-f]{40}|[0-9a-f]{64})$ &&
+           "$base_sha" =~ ^([0-9a-f]{40}|[0-9a-f]{64})$ ]] || exit 1
+        now_epoch=$(date +%s) || exit 1
+        [[ "$now_epoch" =~ ^[0-9]+$ ]] || exit 1
+
+        # Stream the assignments and read the plan from a file: large plans
+        # must not become an oversized --argjson command-line argument.
+        completion=$(printf '%s\n' "$assigned_items" | jq -Rsc \
+            --slurpfile plan "$snapshot" --arg repo "$repo_id" --arg run "${REVIEW_RUN_ID:-}" \
+            --arg session "$session_id" --arg digest "$digest" --arg head "$head_sha" \
+            --arg base "$base_sha" --arg path "$wt_path" --argjson epoch "$now_epoch" '
+            split("\n") | map(select(length > 0) | split("|")) as $rows |
+            if ($rows | length) == 0 or
+               (all($rows[]; length == 8 and .[0] == $repo and
+                   (.[1] == "issue" or .[1] == "pr") and (.[2] | test("^[1-9][0-9]*$"))) | not) or
+               ($rows | map(.[1] + "#" + .[2]) | unique | length) != ($rows | length) or
+               ($rows | map(.[1] + "#" + .[2]) | sort) !=
+                   ($plan[0].items | map(.type + "#" + (.number | tostring)) | sort)
+            then error("Invalid or incomplete assigned review items") else . end |
+            ($rows | map({key:($repo + "#" + .[1] + "-" + .[2]), value:.[6]}) | from_entries) as $versions |
+            {identity:{repo:$repo,run_id:$run,plan_digest:$digest,candidate_head:$head,
+                       base_sha:$base,worktree_path:$path,source_versions:$versions},
+             session_id:$session,last_review:($epoch | todateiso8601),last_review_epoch:$epoch,
+             items:($plan[0].items | map({key:($repo + "#" + .type + "-" + (.number | tostring)),
+                 value:{type:.type,number:.number,title:.title,proposed_decision:.decision,notes:(.notes // "")}}) | from_entries)}
+        ') || exit 1
+        if command -v sha256sum >/dev/null 2>&1; then
+            receipt_id=$(printf '%s\n' "$completion" | jq -cS '.identity' | sha256sum) || exit 1
+        else
+            receipt_id=$(printf '%s\n' "$completion" | jq -cS '.identity' | shasum -a 256) || exit 1
+        fi
+        receipt_id="${receipt_id%% *}"
+        [[ "$receipt_id" =~ ^[0-9a-f]{64}$ ]] || exit 1
+
+        local state_file current updated
+        state_file=$(get_review_state_file)
+        if [[ -f "$state_file" ]]; then
+            current=$(cat "$state_file") || exit 1
+        else
+            current='{"version":2,"repos":{},"items":{},"runs":{}}'
+        fi
+        # Keep completed receipts across retries, including multiple valid
+        # attempts in one resumed run. An old replay cannot replace newer work.
+        updated=$(printf '%s\n%s\n' "$current" "$completion" | jq -csS --arg receipt "$receipt_id" '
+            if length != 2 or (.[0] | type) != "object" or
+               (.[0] | (.version // 1) as $v | $v != 1 and $v != 2)
+            then error("Invalid review state") else . end |
+            .[0] as $old | .[1] as $done |
+            if all(["repos","items","runs"][]; . as $key |
+                ($old | has($key) | not) or ($old[$key] | type) == "object")
+            then $old | .version = 2 | .repos //= {} | .items //= {} | .runs //= {}
+            else error("Invalid review state maps") end |
+            $done.identity.repo as $repo | $done.identity.run_id as $run |
+            if (.runs[$run] != null and (.runs[$run] | type) != "object") or
+               (.runs[$run].reviews != null and (.runs[$run].reviews | type) != "object") or
+               (.repos[$repo] != null and (.repos[$repo] | type) != "object")
+            then error("Invalid review history") else . end |
+            if .runs[$run].reviews[$receipt] != null then
+                if .runs[$run].reviews[$receipt].identity != $done.identity
+                then error("Review receipt identity changed")
+                elif .repos[$repo].run_id == $run and .repos[$repo].review_receipt == $receipt
+                then .repos[$repo].status = "completed" | .repos[$repo].outcome = "success"
+                else . end
+            else
+                ($done.items | [.[] | select(.type == "issue")] | length) as $issues |
+                ($done.items | [.[] | select(.type == "pr")] | length) as $prs |
+                .runs[$run].reviews[$receipt] = ($done | del(.items)) |
+                .items += ($done.items | with_entries(. as $entry | .value += {
+                    repo:$repo,run_id:$run,review_receipt:$receipt,outcome:"reviewed",
+                    source_updated_at:$done.identity.source_versions[$entry.key],
+                    last_review:$done.last_review,last_review_epoch:$done.last_review_epoch,
+                    plan_digest:$done.identity.plan_digest,candidate_head:$done.identity.candidate_head,
+                    base_sha:$done.identity.base_sha})) |
+                .repos[$repo] = ((.repos[$repo] // {}) + {
+                    run_id:$run,status:"completed",outcome:"success",review_receipt:$receipt,
+                    last_review:$done.last_review,last_review_epoch:$done.last_review_epoch,last_review_run_id:$run,
+                    last_attempt:$done.last_review,last_attempt_run_id:$run,
+                    issues_reviewed:$issues,prs_reviewed:$prs,
+                    plan_digest:$done.identity.plan_digest,candidate_head:$done.identity.candidate_head,
+                    base_sha:$done.identity.base_sha})
+            end
+        ') || exit 1
+
+        # Do not claim a completion if the provider changed its artifact or
+        # candidate while the host prepared the receipt.
+        validate_review_identity "$repo_id" "$wt_path" "$snapshot" || exit 1
+        [[ "$(review_plan_digest "$plan_file")" == "$digest" &&
+           "$(git -C "$wt_path" rev-parse HEAD)" == "$head_sha" ]] || exit 1
+        [[ "$current" == "$updated" ]] || write_json_atomic "$state_file" "$updated"
+    )
 }
 
 # Record outcome for a reviewed item (issue or PR)
@@ -24441,15 +24568,18 @@ record_repo_outcome() {
     now=$(date -u +%Y-%m-%dT%H:%M:%SZ)
     local run_id="${REVIEW_RUN_ID:-unknown}"
 
+    local successful_review='{}'
+    if [[ "$outcome" == success || "$outcome" == completed ]]; then
+        successful_review="{\"last_review\":\"$now\",\"last_review_run_id\":\"$run_id\",\"issues_reviewed\":$issues_reviewed,\"prs_reviewed\":$prs_reviewed}"
+    fi
+
     update_review_state "
         .repos[\"$repo_id\"] = (.repos[\"$repo_id\"] // {}) + {
-            \"last_review\": \"$now\",
-            \"last_review_run_id\": \"$run_id\",
-            \"issues_reviewed\": $issues_reviewed,
-            \"prs_reviewed\": $prs_reviewed,
+            \"last_attempt\": \"$now\",
+            \"last_attempt_run_id\": \"$run_id\",
             \"outcome\": \"$outcome\",
             \"duration_seconds\": $duration
-        }
+        } + $successful_review
     "
 }
 
@@ -24468,7 +24598,7 @@ record_review_run() {
     local start_time="${REVIEW_START_TIME:-$now}"
 
     update_review_state "
-        .runs[\"$run_id\"] = {
+        .runs[\"$run_id\"] = (.runs[\"$run_id\"] // {}) + {
             \"started_at\": \"$start_time\",
             \"completed_at\": \"$now\",
             \"repos_processed\": $repos_processed,
@@ -25836,26 +25966,69 @@ days_since_timestamp() {
     echo $(( (now - then_ts) / 86400 ))
 }
 
-# Check if an item was recently reviewed
-# Args: item_key (format: owner/repo#type-number)
+# Match against the batch history snapshot loaded by discovery.
+# Args: item_key (owner/repo#type-number), source updatedAt
 # Returns: 0 if recently reviewed, 1 if not
 item_recently_reviewed() {
-    local item_key="$1"
-    local state_file
-    state_file=$(get_review_state_file 2>/dev/null || echo "")
-    local skip_days="${REVIEW_SKIP_DAYS:-7}"
+    local item_key="$1" source_updated_at="${2:-}"
+    declare -p REVIEW_RECENT_ITEMS &>/dev/null || return 1
+    [[ -n "$source_updated_at" && "${REVIEW_RECENT_ITEMS[$item_key]:-}" == "$source_updated_at" ]]
+}
 
-    [[ -z "$state_file" || ! -f "$state_file" ]] && return 1
+# Filter one complete discovery batch using one immutable state read. Old
+# history without a host-bound receipt cannot suppress previously unseen work.
+# Args: TSV input (from parse_graphql_work_items)
+filter_recently_reviewed_work_items() {
+    local tsv_input="$1" skip_days="${REVIEW_SKIP_DAYS:-7}" state_file
+    state_file=$(get_review_state_file)
+    if [[ "$skip_days" == 0 || ! -f "$state_file" ]]; then
+        printf '%s\n' "$tsv_input"
+        return 0
+    fi
+    local now_epoch recent_items
+    now_epoch=$(date +%s) || return 1
+    recent_items=$(jq -rs --argjson now "$now_epoch" --argjson days "$skip_days" '
+        if length != 1 or (.[0] | type) != "object" then error("Invalid review state") else .[0] end |
+        . as $state |
+        if all(["repos","items","runs"][]; . as $key |
+            ($state | has($key) | not) or ($state[$key] | type) == "object")
+        then . else error("Invalid review state maps") end |
+        (.items // {}) | to_entries[] |
+        select(.value | type == "object") |
+        select(.value | .outcome == "reviewed" and
+            (.repo | type == "string") and (.run_id | type == "string" and length > 0) and
+            (.review_receipt | type == "string" and test("^[0-9a-f]{64}$")) and
+            (.source_updated_at | type == "string" and test("^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:.]+Z$")) and
+            (.plan_digest | type == "string" and test("^[0-9a-f]{64}$")) and
+            (.candidate_head | type == "string" and test("^([0-9a-f]{40}|[0-9a-f]{64})$")) and
+            (.base_sha | type == "string" and test("^([0-9a-f]{40}|[0-9a-f]{64})$")) and
+            (.last_review_epoch | type == "number" and floor == .)) as $item |
+        $item.value as $review |
+        select($state.repos[$review.repo].status == "completed" and
+            ($state.repos[$review.repo].outcome == "success" or $state.repos[$review.repo].outcome == "completed")) |
+        $state.runs[$review.run_id].reviews[$review.review_receipt] as $receipt |
+        select($receipt | type == "object") |
+        select($receipt.identity.repo == $review.repo and $receipt.identity.run_id == $review.run_id and
+            $receipt.identity.plan_digest == $review.plan_digest and $receipt.identity.candidate_head == $review.candidate_head and
+            $receipt.identity.base_sha == $review.base_sha and
+            $receipt.identity.source_versions[$item.key] == $review.source_updated_at and
+            $receipt.last_review_epoch == $review.last_review_epoch and $receipt.last_review == $review.last_review and
+            $review.last_review_epoch > ($now - $days * 86400) and $review.last_review_epoch <= $now and
+            $review.last_review == ($review.last_review_epoch | todateiso8601)) |
+        [$item.key, $review.source_updated_at] | @tsv
+    ' "$state_file") || { log_error "Could not read review history; discovery is incomplete"; return 1; }
 
-    local last_review
-    last_review=$(jq -r --arg key "$item_key" '.items[$key].last_review // ""' "$state_file" 2>/dev/null)
-
-    [[ -z "$last_review" ]] && return 1
-
-    local days_since
-    days_since=$(days_since_timestamp "$last_review")
-
-    [[ $days_since -lt $skip_days ]]
+    local -A REVIEW_RECENT_ITEMS=()
+    local key source_updated_at
+    while IFS=$'\t' read -r key source_updated_at; do
+        [[ -n "$key" ]] && REVIEW_RECENT_ITEMS["$key"]="$source_updated_at"
+    done < <(printf '%s\n' "$recent_items")
+    local row repo_id item_type number updated_at
+    while IFS= read -r row; do
+        [[ -n "$row" ]] || continue
+        IFS='|' run_with_input "${row//$'\t'/|}" read -r repo_id item_type number _ _ _ updated_at _
+        item_recently_reviewed "${repo_id}#${item_type}-${number}" "$updated_at" || printf '%s\n' "$row"
+    done < <(printf '%s\n' "$tsv_input")
 }
 
 # Calculate priority score for a work item (0-200+ scale)
@@ -25867,8 +26040,6 @@ calculate_item_priority_score() {
     local created_at="$3"
     local updated_at="$4"
     local is_draft="$5"
-    local repo_id="$6"
-    local number="$7"
 
     local score=0
 
@@ -25930,12 +26101,8 @@ calculate_item_priority_score() {
         score=$((score + 10))
     fi
 
-    # Component 5: Staleness Penalty (-20 points)
-    local item_key="${repo_id}#${item_type}-${number}"
-    if item_recently_reviewed "$item_key"; then
-        score=$((score - 20))
-    fi
-    # Review recency may change ordering within CRITICAL, not hide the label.
+    # Eligibility is filtered in one batch before scoring. Changed items keep
+    # their full priority even when an older revision was recently reviewed.
     [[ "$critical_label" != true || $score -ge 150 ]] || score=150
 
     # Ensure non-negative
@@ -26165,6 +26332,12 @@ discover_work_items() {
             log_error "GraphQL batch query failed; discovery is incomplete"
             return 1
         fi
+    fi
+
+    # A pending resume must retry unfinished work even when an earlier attempt
+    # persisted its receipt just before the process or checkpoint write failed.
+    if [[ -z "$allowed_repos" ]]; then
+        all_work_items=$(filter_recently_reviewed_work_items "$all_work_items") || return 1
     fi
 
     # Rank/filter the complete backlog before applying a repository budget.
@@ -33471,7 +33644,7 @@ _robot_docs_commands() {
         {"flag": "--parallel=N, -jN", "description": "Concurrent review sessions (default: 4)"},
         {"flag": "--repos=PATTERN", "description": "Filter repos by glob (or plain-text substring)"},
         {"flag": "--priority=LEVEL", "description": "Min priority: all, critical, high, normal, low"},
-        {"flag": "--skip-days=N", "description": "Skip recently reviewed repos (default: 7)"},
+        {"flag": "--skip-days=N", "description": "Skip unchanged recently reviewed items (default: 7; 0 forces review)"},
         {"flag": "--dry-run", "description": "Discovery only"},
         {"flag": "--status", "description": "Show review lock/checkpoint status"},
         {"flag": "--actions", "description": "Inspect unresolved GitHub action receipts without contacting GitHub or starting agents"},

@@ -615,7 +615,7 @@ ru sync owner/repo1 owner/repo2 https://github.com/owner/repo3
 | `--parallel N`, `-j N` | Run N review sessions concurrently (default: 4) |
 | `--repos=PATTERN` | Filter repos: a glob (`*`, `?`, `[`) matches the repo name or owner/repo; plain text matches as a substring |
 | `--priority=LEVEL` | Minimum priority threshold: `critical`, `high`, `normal`, `low`, `all` |
-| `--skip-days=N` | Skip items reviewed within N days (default: 7) |
+| `--skip-days=N` | Skip unchanged items successfully reviewed within N days (default: 7; `0` forces review) |
 | `--max-repos=N` | Limit number of repos to review (cost budget) |
 | `--max-runtime=N` | Maximum runtime in minutes (time budget) |
 | `--resume` | Resume an interrupted review session |
@@ -1788,9 +1788,19 @@ ru review --max-repos=10 --plan
 # Maximum 30 minutes runtime
 ru review --max-runtime=30 --plan
 
-# Skip recently reviewed items
+# Skip unchanged items successfully reviewed in the last two weeks
 ru review --skip-days=14 --plan
+
+# Review every matching item, including recently reviewed items
+ru review --skip-days=0 --plan
 ```
+
+Review history records each validated plan atomically with the GitHub `updatedAt`
+value seen during discovery. A changed item becomes eligible immediately; older
+history without a source revision does not suppress review. Pending repositories
+in a resumed checkpoint are retried even when a completion receipt was saved
+before the interruption. Recorded decisions are proposals: history does not mean
+that commits or GitHub actions were applied or published.
 
 The review scheduler checks `--max-runtime` while agents are active and before
 starting another session. When the deadline expires, it stops active sessions,

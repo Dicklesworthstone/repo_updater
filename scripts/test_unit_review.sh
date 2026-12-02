@@ -248,8 +248,8 @@ test_calculate_item_priority_score_components() {
     log_test_pass "$test_name"
 }
 
-test_calculate_item_priority_score_recent_review_penalty() {
-    local test_name="calculate_item_priority_score: recent review penalty"
+test_calculate_item_priority_score_eligible_revision_keeps_priority() {
+    local test_name="calculate_item_priority_score: eligible revision keeps its full priority"
     log_test_start "$test_name"
 
     days_since_timestamp() {
@@ -260,14 +260,15 @@ test_calculate_item_priority_score_recent_review_penalty() {
         esac
     }
 
-    # Recently reviewed
+    # Older revisions may have history, but eligibility is decided before scoring.
     item_recently_reviewed() { return 0; }
 
     local score
     score=$(calculate_item_priority_score "issue" "bug" "created" "updated" "false" "octo/repo1" "7")
 
-    # Base issue 10 + bug label 30 + recency 15 - staleness 20 = 35
-    assert_equals "35" "$score" "Score should include recent-review penalty"
+    # Base issue 10 + bug label 30 + recency 15 = 55.
+    assert_equals "55" "$score" "Prior review history cannot hide an eligible changed item"
+    assert_exit_code 0 "Eligible changed bug remains above the normal priority threshold" passes_priority_threshold "$(get_priority_level "$score")" normal
 
     log_test_pass "$test_name"
 }
@@ -408,13 +409,13 @@ test_calculate_item_priority_score_clamps_to_zero() {
         esac
     }
 
-    # Recently reviewed - applies -20 penalty
+    # History does not change the score of an eligible source revision.
     item_recently_reviewed() { return 0; }
 
     local score
     score=$(calculate_item_priority_score "pr" "" "created" "updated" "true" "octo/repo1" "400")
 
-    # Draft PR: 20 - 15 (draft) - 20 (recent review) = -15 -> clamped to 0
+    # Draft PR: 20 - 15 (draft) - 10 (old feature) = -5 -> clamped to 0
     assert_equals "0" "$score" "Negative scores should clamp to 0"
 
     log_test_pass "$test_name"
@@ -800,7 +801,7 @@ run_test test_discover_work_items_builds_items_from_fixture
 run_test test_discover_work_items_handles_empty_graphql_response
 run_test test_discover_work_items_repos_pattern_selects_repos
 run_test test_calculate_item_priority_score_components
-run_test test_calculate_item_priority_score_recent_review_penalty
+run_test test_calculate_item_priority_score_eligible_revision_keeps_priority
 run_test test_calculate_item_priority_score_draft_pr_penalty
 run_test test_calculate_item_priority_score_security_label
 run_test test_explicit_critical_labels_survive_recent_review
