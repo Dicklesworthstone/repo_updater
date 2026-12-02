@@ -906,11 +906,6 @@ test_dep_scan_yarn_classic() {
         local JSON_OUTPUT=true ARGS=(--dry-run --major "--repo=$project")
         result=$(cmd_dep_update); rc=$?
         assert_dep_scan_result "$result" "$rc" 0 '.results[0].outdated.results[0].outdated == [{name:"example",current:"1.0.0",wanted:"1.1.0",latest:"2.0.0",dependencyType:"devDependencies"}]' "Classic preview uses the project lock and manifest"
-        ARGS=(--major "--repo=$project")
-        ntm() { return 98; }
-        claude() { return 98; }
-        result=$(cmd_dep_update); rc=$?
-        assert_dep_scan_result "$result" "$rc" 1 '.results[0].error_code == "unsupported_update"' "Classic apply stops before opening an update session"
         yarn_rc=0 yarn_output=''
         result=$(check_outdated_deps "$project" yarn); rc=$?
         assert_dep_scan_result "$result" "$rc" 1 '.total_outdated == 0 and .status == "ok"' "Classic has empty stdout for current dependencies"

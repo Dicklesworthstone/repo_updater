@@ -493,6 +493,204 @@ test_dep_transaction_native_npm() {
     [[ "$failures" -eq 0 ]]
 }
 
+tx_yarn_registry_fixture() {
+    local root="$1" package name version
+    mkdir "$root/registry" || return 1
+    for name in alpha beta; do
+        for version in 1.0.0 1.1.0; do
+            package="$root/$name-$version"
+            mkdir "$package" || return 1
+            jq -cn --arg name "$name" --arg version "$version" '{name:$name,version:$version,main:"index.js"} |
+                if $name == "beta" then .dependencies={alpha:"~1.0.0"} else . end' > "$package/package.json" || return 1
+            if [[ "$name" == alpha ]]; then printf 'module.exports = "%s";\n' "$version" > "$package/index.js";
+            else printf 'module.exports = require("alpha");\n' > "$package/index.js"; fi
+            (cd "$package" && "$TX_REAL_NPM" pack --json --pack-destination "$root/registry" --ignore-scripts) \
+                > "$root/pack-$name-$version.json" 2> "$root/pack-$name-$version.stderr" || return 1
+        done
+    done
+    cat > "$root/registry.py" <<'REGISTRY'
+import http.server
+import json
+from pathlib import Path
+import sys
+
+root = Path(sys.argv[1])
+packs = {}
+for name in ("alpha", "beta"):
+    for version in ("1.0.0", "1.1.0"):
+        data = json.loads((root / ("pack-" + name + "-" + version + ".json")).read_text())
+        packs[(name, version)] = data[0] if isinstance(data, list) else next(iter(data.values()))
+
+class Handler(http.server.BaseHTTPRequestHandler):
+    def log_message(self, *_args):
+        pass
+
+    def do_GET(self):
+        with (root / "registry.requests").open("a") as log:
+            log.write(self.path + "\n")
+        name = self.path.strip("/")
+        if name in ("alpha", "beta"):
+            base = "http://127.0.0.1:" + str(self.server.server_port)
+            versions = {}
+            for version in (("1.0.0", "1.1.0") if (root / "publish-new").exists() else ("1.0.0",)):
+                pack = packs[(name, version)]
+                versions[version] = {"name": name, "version": version, "dist": {
+                    "tarball": base + "/" + name + "/-/" + pack["filename"],
+                    "integrity": pack["integrity"], "shasum": pack["shasum"]}}
+                if name == "beta":
+                    versions[version]["dependencies"] = {"alpha": "~1.0.0"}
+            payload = json.dumps({"name": name, "dist-tags": {"latest": max(versions)}, "versions": versions}).encode()
+            mime = "application/json"
+        elif self.path.rsplit("/", 1)[-1] in {pack["filename"] for pack in packs.values()}:
+            payload = (root / "registry" / self.path.rsplit("/", 1)[-1]).read_bytes()
+            mime = "application/octet-stream"
+        else:
+            self.send_error(404)
+            return
+        self.send_response(200)
+        self.send_header("Content-Type", mime)
+        self.send_header("Content-Length", str(len(payload)))
+        self.end_headers()
+        self.wfile.write(payload)
+
+server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+(root / "registry.port").write_text(str(server.server_port))
+server.serve_forever()
+REGISTRY
+}
+
+tx_yarn_evidence_refusals() {
+    local root="$1" repo="$2" request="$3" before after result rc=0 original_context selector
+    before=$(cat "$root/before-evidence.json") || return 1
+    (cd "$repo" && yarn upgrade beta@1.1.0 --ignore-scripts --production=false --non-interactive --no-progress) \
+        > "$root/unrequested.stdout" 2> "$root/unrequested.stderr" || return 1
+    after=$(dep_update_snapshot "$repo" "$request") || return 1
+    result=$(dep_update_verify "$before" "$after" "$request") || rc=$?
+    assert_not_equals 0 "$rc" 'Native Yarn refuses an additional direct dependency change'
+    tx_json_assert "$result" '.error_code=="unexpected_dependency_change"' 'Yarn identifies the unrequested direct package change'
+
+    cp "$repo/yarn.lock" "$root/valid.lock" || return 1
+    selector=$(jq -r '.resolution | keys[0]' <<< "$after") || return 1
+    printf '\n"%s":\n  version "1.1.0"\n' "$selector" >> "$repo/yarn.lock"
+    rc=0
+    result=$(dep_update_snapshot "$repo" "$request") 2> "$root/duplicate.stderr" || rc=$?
+    assert_equals 3 "$rc" 'Yarn refuses an ambiguous repeated lock selector'
+    tx_json_assert "$result" '.status=="unverified"' 'Repeated lock selectors produce a typed refusal'
+    cp "$root/valid.lock" "$repo/yarn.lock" || return 1
+
+    printf '\n.npmrc\n' >> "$repo/.git/info/exclude"
+    printf 'ignore-scripts=true\n' > "$repo/.npmrc"
+    rc=0
+    result=$(dep_update_snapshot "$repo" "$request") 2> "$root/untracked-config.stderr" || rc=$?
+    assert_equals 3 "$rc" 'Yarn refuses root configuration that cannot survive the clone'
+    tx_json_assert "$result" '.error_code=="unsupported_update"' 'Untracked Yarn inputs receive an explicit unsupported-context refusal'
+    mv "$repo/.npmrc" "$root/untracked.npmrc" || return 1
+
+    original_context="$root/bound-yarn-inputs.json"
+    (unset dep_update_yarn_context; _dep_update_yarn_inputs "$repo") > "$original_context" || return 1
+    rc=0
+    (local dep_update_yarn_context="$original_context"; export YARN_REGISTRY=http://127.0.0.1:1; _dep_update_yarn_inputs "$repo") \
+        > "$root/changed-config.json" 2> "$root/changed-config.stderr" || rc=$?
+    assert_not_equals 0 "$rc" 'Yarn refuses an effective native registry change after context binding'
+}
+
+tx_native_yarn_case() (
+    local mode="$1" root repo server_pid registry_port before after request snapshot result attempt rc=0
+    local failures_before=$TF_ASSERTIONS_FAILED
+    root=$(tx_create_fixture "$mode" '["alpha"]') || return 1
+    repo="$root/project"
+    export TX_ROOT="$root" TX_MODE="$mode" TX_NATIVE_NPM=true TX_REAL_NPM
+    export PATH="$root/bin:$TX_ORIGINAL_PATH" CI=true RU_CHECK_UPDATES=false
+    export NPM_CONFIG_CACHE="$root/npm-cache" YARN_CACHE_FOLDER="$root/yarn-cache"
+    # Yarn's explicit proxy option overrides NO_PROXY. These archives belong to
+    # this fixture's loopback registry rather than a public package endpoint.
+    export YARN_PROXY=false YARN_HTTPS_PROXY=false
+    printf 'Retained native Yarn fixture %s: %s\n' "$mode" "$root" >&2
+    tx_yarn_registry_fixture "$root" || return 1
+    python3 "$root/registry.py" "$root" > "$root/registry.stdout" 2> "$root/registry.stderr" &
+    server_pid=$!
+    trap 'kill "$server_pid" 2>/dev/null || true; wait "$server_pid" 2>/dev/null || true' EXIT
+    for _ in {1..100}; do
+        [[ ! -s "$root/registry.port" ]] || break
+        kill -0 "$server_pid" 2>/dev/null || { cat "$root/registry.stderr" >&2; return 1; }
+        sleep 0.05
+    done
+    registry_port=$(cat "$root/registry.port") || return 1
+    printf 'registry "http://127.0.0.1:%s"\n' "$registry_port" > "$repo/.yarnrc"
+    mv "$repo/package-lock.json" "$root/synthetic-initial-lock.json" || return 1
+    printf '%s\n' '{"name":"ru-yarn-fixture","version":"1.0.0","private":true,"scripts":{"test":"node test.js"},"dependencies":{"alpha":"^1.0.0"},"devDependencies":{"beta":"1.0.0"}}' > "$repo/package.json"
+    cat > "$repo/test.js" <<'TEST'
+const assert = require('assert');
+const fs = require('fs');
+const cp = require('child_process');
+assert.strictEqual(require('alpha'), '1.1.0');
+assert.strictEqual(require('beta'), '1.0.0');
+fs.writeFileSync(process.env.TX_ROOT + '/yarn-tested', cp.execFileSync('git', ['rev-parse', 'HEAD']));
+if (process.env.TX_MODE === 'yarn-test-failure') process.exit(17);
+if (process.env.TX_MODE === 'yarn-test-tamper') {
+    fs.writeFileSync('node_modules/alpha/package.json', JSON.stringify({name: 'alpha', version: '1.0.0'}));
+}
+TEST
+    (cd "$repo" && yarn install --ignore-scripts --production=false --non-interactive --no-progress) \
+        > "$root/baseline.stdout" 2> "$root/baseline.stderr" || return 1
+    git -C "$repo" add -A || return 1
+    git -C "$repo" commit -qm 'Native Yarn grouped-selector baseline' || return 1
+    before=$(git -C "$repo" rev-parse HEAD) || return 1
+    request='{"manager":"yarn","name":"alpha","current":"1.0.0","latest":"1.1.0","dependencyType":"dependencies"}'
+    snapshot=$(dep_update_snapshot "$repo" "$request") 2> "$root/before-evidence.stderr" || return 1
+    printf '%s\n' "$snapshot" > "$root/before-evidence.json"
+    tx_json_assert "$snapshot" '.actual_version=="1.0.0" and .direct_versions.beta.version=="1.0.0" and .resolution["alpha@^1.0.0"]==.resolution["alpha@~1.0.0"]' 'Native Yarn binds the grouped direct and transitive selectors to the baseline lock'
+    printf 'publish new versions\n' > "$root/publish-new"
+    printf '%s\n' '{"results":[{"outdated":[{"name":"alpha"}]}]}' > "$root/plan.json"
+    cat > "$root/agent.sh" <<'AGENT'
+#!/usr/bin/env bash
+set -uo pipefail
+repo=$(cat "$TX_ROOT/ntm.repo") || exit 2
+(cd "$repo" && yarn upgrade alpha@1.1.0 --ignore-scripts --production=false --non-interactive --no-progress) || exit 2
+git -C "$repo" add package.json yarn.lock || exit 2
+git -C "$repo" commit -qm 'Update only the requested Yarn package' || exit 2
+AGENT
+    bash "$TX_PROJECT_DIR/ru" dep-update --repo="$repo" --manager=yarn --include=alpha --agent=codex \
+        --timeout=120 --no-push --json > "$root/cli.json" 2> "$root/cli.stderr" || rc=$?
+    result=$(jq -ce '.data.results[0]' "$root/cli.json") || return 1
+    printf '%s\n' "$result" > "$root/result.json"
+    printf '%s\n' "$rc" > "$root/result.exit"
+    after=$(git -C "$repo" rev-parse HEAD) || return 1
+    tx_json_assert "$result" '.deps_outdated_before==1 and (.dependencies|length)==1' "$mode accounts for the natively discovered direct dependency"
+    attempt="$(jq -er '.evidence_dir' <<< "$result")/1/repository"
+    if [[ "$mode" == yarn-success ]]; then
+        assert_equals 0 "$rc" 'Yarn CLI discovery, native update, frozen installation and automatically selected host test succeed'
+        tx_json_assert "$result" '.deps_updated==1 and .dependencies[0].actual_version=="1.1.0" and .dependencies[0].installed.installed==true and .dependencies[0].installed_after_tests.installed==true and .dependencies[0].tests.command=="yarn test"' 'Yarn receipt records the verified version and manager-correct project test'
+        assert_equals "$before" "$(git -C "$repo" rev-parse HEAD^)" 'Yarn promotes exactly the verified dependency commit'
+        assert_file_contains "$root/yarn-tested" "$after" 'The Yarn test loads real packages and binds the accepted commit'
+        assert_equals $'package.json\nyarn.lock' "$(git -C "$repo" diff --name-only "$before" "$after")" 'Yarn promotion changes only the requested manifest and lock'
+        assert_equals 1.0.0 "$(jq -r '.version' "$attempt/node_modules/beta/node_modules/alpha/package.json")" 'The original grouped transitive selector keeps its required old version'
+        assert_file_contains "$root/registry.requests" '/alpha/-/alpha-1.1.0.tgz' 'Native Yarn fetches the new real archive payload'
+        tx_yarn_evidence_refusals "$root" "$repo" "$request" || return 1
+    else
+        assert_not_equals 0 "$rc" 'Yarn cannot report a successful update after a failed verification gate'
+        tx_json_assert "$result" '.deps_updated==0 and .dependencies[0].status!="success"' 'Yarn failures do not increment verified update accounting'
+        assert_equals "$before" "$after" 'A failed Yarn attempt preserves the original branch'
+        assert_equals "" "$(git -C "$repo" status --porcelain)" 'A failed Yarn attempt preserves the clean original checkout'
+        if [[ "$mode" == yarn-test-failure ]]; then
+            tx_json_assert "$result" '.dependencies[0].error_code=="tests_failed"' 'A real Yarn test failure receives the test-gate error'
+        else
+            tx_json_assert "$result" '.dependencies[0].error_code=="post_test_dependency_changed"' 'Post-test physical package tampering receives an explicit refusal'
+        fi
+    fi
+    [[ "$TF_ASSERTIONS_FAILED" -eq "$failures_before" ]]
+)
+
+test_dep_transaction_native_yarn() {
+    local mode failures=0 version
+    version=$(yarn --version 2>/dev/null) || { skip_test 'Yarn Classic is not installed'; return 0; }
+    [[ "$version" == 1.* ]] || { skip_test 'Yarn Classic is required for native Yarn fixtures'; return 0; }
+    for mode in yarn-success yarn-test-failure yarn-test-tamper; do
+        tx_native_yarn_case "$mode" || ((failures+=1))
+    done
+    [[ "$failures" -eq 0 ]]
+}
+
 tx_python_wheels() {
     python3 -I - "$1" <<'PY'
 import base64
@@ -759,6 +957,7 @@ if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
         run_test test_dep_transaction_deadlines_and_rejected_publication
         run_test test_dep_transaction_git_environment
         run_test test_dep_transaction_native_npm
+        run_test test_dep_transaction_native_yarn
         run_test test_dep_transaction_native_pip
         run_test test_dep_transaction_python_scope_deadline
     fi

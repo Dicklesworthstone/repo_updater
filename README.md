@@ -2948,7 +2948,16 @@ produce a failed scan. A standalone `package.json` with no manager declaration
 defaults to npm. For a standalone Yarn Classic project, `ru dep-update --dry-run`
 reads the locked version, wanted version, registry latest version and dependency
 type. It includes development dependencies. Yarn workspaces, modern Yarn and Bun
-still require manual discovery. Yarn Classic updates require manual application.
+still require manual discovery. Automatic Yarn Classic updates support standalone
+projects with tracked `package.json`, a v1 `yarn.lock`, and any root `.yarnrc` or
+`.npmrc`. They additionally require Python 3 for strict lockfile evidence.
+RU checks direct registry version ranges against Yarn's native offline resolver,
+installs the frozen lock with lifecycle scripts disabled, and verifies physical
+installed package names and versions before and after the project tests.
+Automatic test selection uses `yarn test`. The effective Yarn configuration is
+bound to the original checkout and checked again before promotion; workspace,
+PnP, alias, linked-dependency and custom installation-directory setups require
+manual handling.
 
 For pnpm, `ru dep-update --manager=pnpm --dry-run` discovers direct dependencies
 using the native registry and lockfile configuration. In a workspace, RU lists
@@ -3003,6 +3012,7 @@ Discovery support and automatic update verification are separate contracts:
 |---------|---------------------------------------|
 | npm | One root project with tracked `package.json` and a tracked v2/v3 npm lockfile. A root `npm-shrinkwrap.json` takes precedence over `package-lock.json`. The selected lockfile must be tracked in the original checkout and still active at promotion. Updates leave any inactive lockfile untouched. Native lock validation and the installed package must agree on the requested name and version. Workspaces, competing managers, aliases and linked direct dependencies are unsupported. |
 | pnpm | A root project or workspace with tracked manifests, configuration and one shared root lockfile. Only the target importer's manifest and the root lock may change. All other direct importer resolutions must remain unchanged. Standard isolated and hoisted installation layouts are supported; separate or branch lockfiles, custom module/lock directories, aliases and linked target dependencies are refused. |
+| Yarn Classic | One standalone project with a tracked manifest, v1 lockfile and root configuration. The native offline resolver, frozen installation and physical installed package metadata must agree. The target keeps its package identity and registry origin; every other direct lock entry stays unchanged. Grouped selectors retain resolutions still needed by transitive dependencies. Workspaces, modern Yarn, PnP, aliases, linked direct dependencies and custom installation routing are unsupported. |
 | Cargo | A direct member/kind/platform dependency resolved by `cargo metadata --locked --offline`. Only lockfile updates within existing manifest requirements are accepted; tracked Cargo manifests stay unchanged. The required resolution must already be available to the offline reader. |
 | Go | A root module with tracked `go.mod` and `go.sum`, an unambiguous native read-only module graph, and target archive/module checksums. Workspaces and replacement-based resolutions require manual handling. |
 | Composer | One direct locked package with native manifest/lock validation and the standard `vendor` layout. Installed package metadata must agree with the requested package and locked version. |
@@ -3016,7 +3026,8 @@ count of requested updates. Changes to source files, test commands, file types
 or unsupported manifest layouts are refused. A Cargo update that must advance
 another direct member/kind/platform edge is also refused.
 
-RU runs `npm ci` or `pnpm install --frozen-lockfile` with lifecycle scripts
+RU runs `npm ci`, `pnpm install --frozen-lockfile` or
+`yarn install --frozen-lockfile` with lifecycle scripts
 disabled, `composer install` with scripts and plugins disabled,
 `cargo fetch --locked`, or `go mod download` before tests.
 Projects requiring those disabled installation hooks need a separately reviewed

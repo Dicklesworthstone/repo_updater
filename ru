@@ -963,12 +963,13 @@ detect_test_command() {
     if [[ -z "$repo_path" || ! -d "$repo_path" ]]; then
         return 1
     fi
-    case "$requested_manager" in ''|npm|pnpm|cargo|go|composer|pip) ;; *) return 1 ;; esac
+    case "$requested_manager" in ''|npm|pnpm|yarn|cargo|go|composer|pip) ;; *) return 1 ;; esac
 
     # 1. Check package.json scripts.test (npm/node projects)
-    if [[ ( -z "$requested_manager" || "$requested_manager" == npm || "$requested_manager" == pnpm ) && -f "$repo_path/package.json" ]]; then
+    if [[ ( -z "$requested_manager" || "$requested_manager" == npm || "$requested_manager" == pnpm || "$requested_manager" == yarn ) && -f "$repo_path/package.json" ]]; then
         local test_script test_runner=npm test_exec=npx
         [[ "$requested_manager" != pnpm ]] || { test_runner=pnpm; test_exec='pnpm exec'; }
+        [[ "$requested_manager" != yarn ]] || { test_runner=yarn; test_exec=yarn; }
         test_script=$(jq -r '.scripts.test // empty' "$repo_path/package.json" 2>/dev/null)
         if [[ -n "$test_script" && "$test_script" != "null" ]]; then
             echo "$test_runner test"
@@ -1107,7 +1108,7 @@ detect_dep_update_test_command() {
         if type == "object" and .status == "ok" and .failed_managers == 0
             and (.results | type == "array")
             and all(.results[]; .status == "ok" and
-                (.manager == "npm" or .manager == "pnpm" or .manager == "cargo" or .manager == "go" or .manager == "composer" or .manager == "pip")
+                (.manager == "npm" or .manager == "pnpm" or .manager == "yarn" or .manager == "cargo" or .manager == "go" or .manager == "composer" or .manager == "pip")
                 and (.outdated | type == "array"))
         then [.results[] | select(.outdated | length > 0) | .manager] |
             reduce .[] as $manager ([]; if index($manager) == null then . + [$manager] else . end) |
@@ -1577,6 +1578,211 @@ dep_update_pnpm_snapshot() {
     printf '%s\n' "$state"
 }
 
+# Keep Classic commands on the selected executable and checkout. A yarn-path
+# redirect is inspected as configuration and refused before agent execution.
+_dep_update_yarn_command() {
+    local repo="$1"
+    shift
+    (cd "$repo" && YARN_IGNORE_PATH=1 yarn --cwd "$repo" --non-interactive --no-progress "$@")
+}
+
+# The clone must reproduce the authoritative lock and all project settings.
+# Native configuration can contain credentials; retain only its digest.
+_dep_update_yarn_inputs() {
+    local repo="$1" selection parent version declared config digest file hash
+    local hashes='{}' config_hashes='{}' context
+    selection=$(_resolve_node_manager "$repo") || return 1
+    [[ "${selection%%$'\t'*}" == yarn ]] || return 1
+    command -v python3 >/dev/null && command -v yarn >/dev/null || return 1
+    for file in package.json yarn.lock .yarnrc .npmrc; do
+        [[ "$file" == package.json || "$file" == yarn.lock || -e "$repo/$file" || -L "$repo/$file" ]] || continue
+        _dep_update_evidence_file "$repo" "$file" || return 1
+        hash=$(git -C "$repo" hash-object -- "$file") || return 1
+        hashes=$(run_with_input "$hashes" jq -c --arg file "$file" --arg hash "$hash" '. + {($file):$hash}') || return 1
+        if [[ "$file" != package.json && "$file" != yarn.lock ]]; then
+            config_hashes=$(run_with_input "$config_hashes" jq -c --arg file "$file" --arg hash "$hash" '. + {($file):$hash}') || return 1
+        fi
+    done
+    for file in .yarnrc.yml .pnp.js .pnp.cjs; do
+        [[ ! -e "$repo/$file" && ! -L "$repo/$file" ]] || return 1
+    done
+    grep -Fqx '# yarn lockfile v1' "$repo/yarn.lock" || return 1
+    declared=$(jq -er 'select(type == "object" and .workspaces == null and
+        (.installConfig.pnp // false) == false and (.flat // false) == false and
+        (.resolutions // {} | length) == 0) | (.packageManager // "")' "$repo/package.json") || return 1
+    parent=$repo
+    while [[ "$parent" != / ]]; do
+        parent=${parent%/*}; parent=${parent:-/}
+        if [[ -f "$parent/package.json" ]]; then
+            jq -e 'type == "object" and .workspaces == null' "$parent/package.json" >/dev/null || return 1
+        fi
+    done
+    version=$(_dep_update_yarn_command "$repo" --version) || return 1
+    [[ "$version" =~ ^1\.[0-9]+\.[0-9]+$ && ( -z "$declared" || "${declared%%+*}" == "yarn@$version" ) ]] || return 1
+    config=$(_dep_update_yarn_command "$repo" config list --json) || return 1
+    digest=$(printf '%s\n' "$config" | jq -cseS '
+        if length > 0 and all(.[]; type == "object" and (.type == "info" or .type == "inspect" or .type == "warning"))
+        then map(select(.type == "inspect") | .data) else error("Invalid Yarn configuration") end |
+        if length == 2 and all(.[]; type == "object" and
+            all(keys[]; (startswith("--") | not)) and
+            .["yarn-path"] == null and .["modules-folder"] == null and .["lockfile-folder"] == null and
+            .["link-folder"] == null and .["use-yarnrc"] == null and
+            (.pnp // false) == false and (.["enable-pnp"] // false) == false and
+            (.["ignore-optional"] // false) == false and (.["ignore-platform"] // false) == false and
+            (.["ignore-engines"] // false) == false and (.["no-lockfile"] // false) == false and
+            .lockfile != false and (.flat // false) == false and (.focus // false) == false)
+        then . else error("Unsupported Yarn installation routing") end
+    ' | git -C "$repo" hash-object --stdin) || return 1
+    context=$(jq -cn --arg version "$version" --arg config "$digest" --argjson files "$config_hashes" \
+        '{version:$version,configuration_digest:$config,configuration_files:$files}') || return 1
+    if [[ -n "${dep_update_yarn_context:-}" ]]; then
+        printf '%s\n' "$context" | jq -e --slurpfile original "$dep_update_yarn_context" \
+            '. == $original[0].context' >/dev/null || return 1
+    fi
+    run_with_input "$hashes" jq -c --argjson context "$context" '{context:$context,file_hashes:.}'
+}
+
+# Read the standard v1 lock grammar strictly, then require Yarn's own offline
+# resolver to report each direct package at that same version. Unsupported
+# syntax or ambiguous declarations fail instead of becoming guessed versions.
+dep_update_yarn_snapshot() {
+    local repo="$1" request="$2" name inputs native state after_inputs
+    name=$(run_with_input "$request" jq -r '.name') || return 3
+    if ! inputs=$(_dep_update_yarn_inputs "$repo"); then
+        _dep_update_evidence_error yarn "$name" unsupported_update "Yarn updates require a standalone Classic project with tracked manifest, v1 lockfile and reproducible configuration"
+        return 3
+    fi
+    if ! native=$(_dep_update_yarn_command "$repo" list --offline --frozen-lockfile --production=false --depth=0 --json); then
+        _dep_update_evidence_error yarn "$name" manager_validation_failed "Yarn could not resolve the locked direct dependencies offline"
+        return 3
+    fi
+    if ! state=$(run_with_input "$native" python3 -I -c '
+import copy
+import json
+from pathlib import Path
+import re
+import sys
+from urllib.parse import urlsplit
+
+def require(condition, message):
+    if not condition:
+        raise ValueError(message)
+
+def token(text):
+    if text.startswith("\""):
+        value, end = json.JSONDecoder().raw_decode(text)
+        require(isinstance(value, str), "Expected a string")
+        return value, text[end:]
+    match = re.match(r"[^\s,:'\''\"]+", text)
+    require(match is not None, "Invalid lockfile token")
+    return match[0], text[match.end():]
+
+def parse_lock(text):
+    entries, current, nested = {}, None, None
+    require("# yarn lockfile v1" in text.splitlines(), "Expected Classic lockfile")
+    for line in text.splitlines():
+        if not line.strip() or line.lstrip().startswith("#"):
+            continue
+        require("\t" not in line, "Tabs in lockfile indentation")
+        indent = len(line) - len(line.lstrip(" "))
+        body = line[indent:]
+        if indent == 0:
+            require(body.endswith(":"), "Expected grouped selectors")
+            selectors, rest = [], body[:-1]
+            while rest:
+                key, rest = token(rest)
+                selectors.append(key)
+                rest = rest.lstrip()
+                if rest:
+                    require(rest.startswith(","), "Invalid selector separator")
+                    rest = rest[1:].lstrip()
+                    require(bool(rest), "Missing grouped selector")
+            require(bool(selectors), "Missing selector")
+            current, nested = {}, None
+            for key in selectors:
+                require(key not in entries, "Repeated lockfile selector")
+                entries[key] = current
+        else:
+            require(current is not None and indent in (2, 4), "Unexpected lockfile structure")
+            key, rest = token(body)
+            if indent == 2:
+                nested = None
+            target = current if indent == 2 else nested
+            require(target is not None and key not in target, "Repeated or misplaced property")
+            if rest == ":":
+                require(indent == 2, "Unsupported nested lockfile property")
+                nested = {}
+                target[key] = nested
+            else:
+                require(rest.startswith(" "), "Expected property value")
+                value, tail = token(rest.lstrip())
+                require(not tail.strip() or tail.lstrip().startswith("#"), "Unexpected property data")
+                target[key] = value
+    require(bool(entries), "Empty dependency lock")
+    return entries
+
+try:
+    repo, request = Path(sys.argv[1]), json.loads(sys.argv[2])
+    manifest = json.loads((repo / "package.json").read_text())
+    lock = parse_lock((repo / "yarn.lock").read_text(encoding="utf-8-sig"))
+    records = [json.loads(line) for line in sys.stdin if line.strip()]
+    require(all(row.get("type") in ("tree", "info", "finished", "warning") for row in records), "Yarn reported a diagnostic")
+    trees = [row["data"]["trees"] for row in records if row["type"] == "tree"]
+    require(len(trees) == 1 and isinstance(trees[0], list), "Expected one Yarn resolution tree")
+    native = {}
+    for row in trees[0]:
+        require(isinstance(row, dict) and isinstance(row.get("name"), str), "Invalid Yarn tree entry")
+        name, at, version = row["name"].rpartition("@")
+        require(at and name not in native and not row.get("shadow"), "Ambiguous Yarn resolution")
+        native[name] = version
+    scopes = ("dependencies", "devDependencies", "optionalDependencies")
+    versions, declarations = {}, {}
+    for scope in scopes:
+        declared = manifest.get(scope, {})
+        require(isinstance(declared, dict), "Invalid dependency declarations")
+        for name, spec in declared.items():
+            require(re.fullmatch(r"(?:@[A-Za-z0-9._-]+/)?[A-Za-z0-9_-][A-Za-z0-9._-]*", name) is not None and
+                    isinstance(spec, str) and re.fullmatch(r"[vV~^<>=0-9*xX][0-9A-Za-z*<>=~^| .+\-]*", spec) is not None,
+                    "Only registry version ranges are supported")
+            require(name not in declarations, "Duplicate direct declaration")
+            declarations[name] = (scope, spec)
+            entry = lock.get(name + "@" + spec)
+            require(isinstance(entry, dict) and re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+(?:[-+][0-9A-Za-z.+-]+)?",
+                    entry.get("version", "")) is not None, "Missing direct lock resolution")
+            require(entry.get("name", name) == name and entry.get("registry", "npm") == "npm", "Changed package identity")
+            source = urlsplit(entry.get("resolved", ""))
+            require(source.scheme in ("http", "https") and source.hostname and
+                    (entry.get("integrity") or re.fullmatch(r"[0-9a-fA-F]{40}", source.fragment)),
+                    "Registry archive must have a locked integrity value")
+            require(native.get(name) == entry["version"], "Native Yarn resolution differs from lock")
+            versions[name] = entry
+    name = request["name"]
+    require(name in declarations, "Requested package is not direct")
+    scope, spec = declarations[name]
+    require(request.get("dependencyType", scope) == scope, "Requested dependency scope changed")
+    stable = copy.deepcopy(manifest)
+    del stable[scope][name]
+    source = urlsplit(versions[name]["resolved"])
+    print(json.dumps({"actual_version": versions[name]["version"], "dependency_key": name,
+        "target_requirements": {scope: spec}, "stable_manifest": stable, "direct_versions": versions,
+        "target_source": {"name": name, "registry": "npm", "origin": source.scheme + "://" + source.netloc},
+        "resolution": lock}))
+except (OSError, ValueError, KeyError, TypeError, AttributeError) as error:
+    print("Yarn dependency evidence: " + str(error), file=sys.stderr)
+    sys.exit(3)
+' "$repo" "$request"); then
+        _dep_update_evidence_error yarn "$name" unsupported_update "Cannot bind this registry dependency to its Classic manifest, lock and native resolution"
+        return 3
+    fi
+    if ! after_inputs=$(_dep_update_yarn_inputs "$repo") || [[ "$inputs" != "$after_inputs" ]]; then
+        _dep_update_evidence_error yarn "$name" validation_mutated_files "Native Yarn inspection changed the verified project inputs"
+        return 3
+    fi
+    printf '%s\n' "$state" "$inputs" | jq -cn --arg name "$name" 'input as $state | input as $inputs |
+        $state + {status:"success",manager:"yarn",name:$name,manifest_path:"package.json",lockfile_path:"yarn.lock",
+            files:["package.json","yarn.lock"],file_hashes:$inputs.file_hashes,lock_metadata:$inputs.context}'
+}
+
 # Native readers inherit the session deadline. They must not rewrite files.
 dep_update_snapshot() {
     local repo="$1" request="$2" manager name manifest_path lock_path state native manifest lock rc=0
@@ -1593,6 +1799,7 @@ dep_update_snapshot() {
     repo=$(cd "$repo" && pwd -P) || { _dep_update_evidence_error "$manager" "$name" invalid_repo "Dependency repository is unavailable"; return 3; }
     case "$manager" in
         pnpm) dep_update_pnpm_snapshot "$repo" "$request"; return $? ;;
+        yarn) dep_update_yarn_snapshot "$repo" "$request"; return $? ;;
         npm)
             if ! lock_path=$(_dep_update_npm_lock_path "$repo"); then
                 _dep_update_evidence_error npm "$name" unsupported_update "Cannot verify a root npm project with conflicting or invalid package manager evidence"
@@ -1882,6 +2089,40 @@ dep_update_verify_installed() {
         return 3
     fi
     case "$manager" in
+        yarn)
+            local direct version installed_snapshot checked
+            if ! run_with_input "$snapshot" jq -e --arg name "$name" --arg version "$expected" '
+                (.direct_versions | type) == "object" and .direct_versions[$name].version == $version and
+                all(.direct_versions | to_entries[]; (.key | test("^(?:@[A-Za-z0-9._-]+/)?[A-Za-z0-9_-][A-Za-z0-9._-]*$")) and
+                    (.value.version | type == "string" and length > 0))' >/dev/null; then
+                _dep_update_evidence_error yarn "$name" invalid_snapshot "Locked direct package identities are required before installed verification"
+                return 3
+            fi
+            while IFS=$'\t' read -r direct version; do
+                if ! _dep_update_evidence_file "$repo" "node_modules/$direct/package.json" false ||
+                   ! jq -se --arg name "$direct" --arg expected "$version" \
+                        'length == 1 and (.[0] | .name == $name and .version == $expected)' "$repo/node_modules/$direct/package.json" >/dev/null; then
+                    _dep_update_evidence_error yarn "$name" installed_version_mismatch "An installed direct Yarn package does not contain its locked name and version"
+                    return 3
+                fi
+            done < <(run_with_input "$snapshot" jq -r '.direct_versions | to_entries[] | [.key,.value.version] | @tsv')
+            if ! checked=$(_dep_update_yarn_command "$repo" check --offline --production=false --json) ||
+               ! run_with_input "$checked" jq -se 'length > 0 and any(.[]; .type == "success") and
+                    all(.[]; .type == "success" or .type == "warning" or .type == "info")' >/dev/null; then
+                _dep_update_evidence_error yarn "$name" installed_validation_failed "Yarn rejected the installed dependency tree against its lockfile"
+                return 3
+            fi
+            if ! installed_snapshot=$(dep_update_yarn_snapshot "$repo" "$request"); then
+                _dep_update_evidence_error yarn "$name" installed_validation_failed "The installed Yarn project no longer matches its authoritative dependency inputs"
+                return 3
+            fi
+            if ! printf '%s\n' "$snapshot" "$installed_snapshot" | jq -ne 'input as $before | input as $after |
+                    $before.file_hashes == $after.file_hashes and $before.lock_metadata == $after.lock_metadata and
+                    $before.actual_version == $after.actual_version' >/dev/null; then
+                _dep_update_evidence_error yarn "$name" installed_validation_failed "Yarn installation changed the verified dependency inputs"
+                return 3
+            fi
+            ;;
         pnpm)
             local project installed_path installed_inputs package_root
             project=$(run_with_input "$snapshot" jq -er '.project') || return 3
@@ -3422,8 +3663,11 @@ run_ai_session_workflow() {
             return 1
         fi
         local GOWORK=off GOTOOLCHAIN=local COMPOSER=composer.json COMPOSER_VENDOR_DIR=vendor COMPOSER_BIN_DIR=vendor/bin
-        local NPM_CONFIG_PREFIX="$repo_path"
-        export GOWORK GOTOOLCHAIN COMPOSER COMPOSER_VENDOR_DIR COMPOSER_BIN_DIR NPM_CONFIG_PREFIX
+        export GOWORK GOTOOLCHAIN COMPOSER COMPOSER_VENDOR_DIR COMPOSER_BIN_DIR
+        if run_with_input "$dependency_request" jq -e '(.validation_managers // [.manager]) | index("npm") != null' >/dev/null; then
+            local NPM_CONFIG_PREFIX="$repo_path"
+            export NPM_CONFIG_PREFIX
+        fi
         if run_with_input "$dependency_request" jq -e '(.validation_managers // [.manager]) | index("pip") != null' >/dev/null; then
             if [[ -z "$dep_update_python_context" ]]; then
                 dep_update_python_context="$artifact_dir/python-context.json"
@@ -4494,7 +4738,11 @@ dep_update_repo_matches() {
             (cd "$path" && "$python" -I -c "$(dep_update_pip_code)" scope "$path" "$dep_update_python_context") || return 1
         fi
     fi
-    if [[ "$expected_npm_lock" == pnpm-lock.yaml ]]; then
+    if [[ "$expected_npm_lock" == yarn.lock ]]; then
+        [[ "$inspection_deadline" =~ ^[0-9]+$ && -d "$inspection_dir" ]] || return 1
+        run_inherited_ai_deadline "$inspection_deadline" "$inspection_dir/yarn-layout.json" "$inspection_dir/yarn-layout.stderr" \
+            _dep_update_yarn_inputs "$path" || return "$?"
+    elif [[ "$expected_npm_lock" == pnpm-lock.yaml ]]; then
         [[ "$inspection_deadline" =~ ^[0-9]+$ && -d "$inspection_dir" ]] || return 1
         run_inherited_ai_deadline "$inspection_deadline" "$inspection_dir/pnpm-layout.json" "$inspection_dir/pnpm-layout.stderr" \
             _dep_update_pnpm_inputs "$path" || return "$?"
@@ -4522,6 +4770,7 @@ dep_update_install_command() {
     while IFS= read -r manager; do
         case "$manager" in
             pnpm) command='pnpm install --frozen-lockfile --ignore-scripts --prod=false --dev=false --optional=true' ;;
+            yarn) command='YARN_IGNORE_PATH=1 yarn install --frozen-lockfile --ignore-scripts --production=false --non-interactive --no-progress' ;;
             npm) command='npm ci --ignore-scripts --no-audit --no-fund --include=dev --include=optional --include=peer --global=false --workspaces=false' ;;
             cargo) command='cargo fetch --locked' ;;
             go) command='go mod download' ;;
@@ -4581,7 +4830,7 @@ run_dep_update_transactions() {
     local started=$SECONDS deadline count requests evidence head ref initial_head common lock target=null npm_lock=""
     local status=success result_exit=0 publication=not_requested error="" error_code=repository_preflight_failed records='[]' updated_count=0
     local request ordinal=0 attempt candidate_repo prompt single_plan session session_exit remaining candidate record dep_status operation_exit
-    local dep_update_python_context=""
+    local dep_update_python_context="" dep_update_yarn_context=""
     if [[ ! "$timeout_seconds" =~ ^[1-9][0-9]*$ || ${#timeout_seconds} -gt 5 || "$timeout_seconds" -gt 86400 ||
           ! "$max_attempts" =~ ^[1-9][0-9]*$ || ${#max_attempts} -gt 3 || "$max_attempts" -gt 100 ||
           ! "$test_command" =~ [^[:space:]] || ( "$no_push" != true && "$no_push" != false ) ]]; then
@@ -4657,6 +4906,19 @@ run_dep_update_transactions() {
             if [[ "$operation_exit" -eq 124 ]]; then status=timeout; error_code=deadline_expired; fi
         else
             npm_lock=pnpm-lock.yaml
+        fi
+    fi
+    if [[ -z "$error" ]] && run_with_input "$requests" jq -e 'any(.[]; .manager == "yarn")' >/dev/null; then
+        operation_exit=0
+        run_inherited_ai_deadline "$deadline" "$evidence/yarn-inputs.json" "$evidence/yarn-inputs.stderr" \
+            _dep_update_yarn_inputs "$repo" || operation_exit=$?
+        if [[ "$operation_exit" -ne 0 ]]; then
+            error='The original Yarn checkout must have tracked Classic inputs and reproducible standalone configuration'
+            error_code=unsupported_update
+            if [[ "$operation_exit" -eq 124 ]]; then status=timeout; error_code=deadline_expired; fi
+        else
+            npm_lock=yarn.lock
+            dep_update_yarn_context="$evidence/yarn-inputs.json"
         fi
     fi
     if [[ -z "$error" ]] && run_with_input "$requests" jq -e 'any(.[]; .manager == "go")' >/dev/null; then
@@ -5150,14 +5412,6 @@ cmd_dep_update() {
                 "  \($mgr) \(if .crate_name or .project then "[\(.crate_name // .project)] " else "" end)\(.name): \(.current) -> \(.latest)"
             ' >&2 || true
             results+=("$(printf '%s\n' "$outdated_json" | jq -ce --arg repo "$repo_path" '{repo:$repo,status:"pending",outdated:.}')")
-            continue
-        fi
-
-        if printf '%s\n' "$outdated_json" | jq -e 'any(.results[]; .manager == "yarn" and (.outdated | length > 0))' >/dev/null; then
-            log_error "Yarn Classic dependency updates require manual application"
-            ((failed++))
-            results+=("$(jq -cn --arg repo "$repo_path" '{repo:$repo,status:"failed",error_code:"unsupported_update",
-                error:"Yarn Classic supports discovery only"}')")
             continue
         fi
 
