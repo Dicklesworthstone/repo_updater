@@ -12,15 +12,12 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 source "$SCRIPT_DIR/test_framework.sh"
 
-# Source ru functions needed by these tests (if present)
-source_ru_function "dir_lock_acquire"
-source_ru_function "dir_lock_release"
-source_ru_function "json_get_field"
-source_ru_function "json_escape"
-source_ru_function "agent_sweep_backoff_trigger"
-source_ru_function "agent_sweep_backoff_wait_if_needed"
-source_ru_function "run_sequential_agent_sweep"
-source_ru_function "run_parallel_agent_sweep"
+# Load the same helper graph used by the command, including shared cooldown
+# persistence and cancellation. Keep the original test-directory binding.
+PARALLEL_TEST_SCRIPT_DIR="$SCRIPT_DIR"
+# shellcheck source=../ru
+source "$SCRIPT_DIR/../ru"
+SCRIPT_DIR="$PARALLEL_TEST_SCRIPT_DIR"
 
 # Mock logging to keep test output clean
 log_verbose() { :; }
@@ -318,6 +315,103 @@ STATE_EOF
     log_test_pass "$test_name"
 }
 
+test_backoff_escalation_and_active_extension() {
+    setup_parallel_env
+    local RUN_ID=backoff-escalation state_file="$AGENT_SWEEP_STATE_DIR/backoff.state" expected now pause
+    for expected in 30 60 120 240 480 600 600; do
+        now=$(date +%s)
+        assert_success "A confirmed limit publishes the next shared delay" agent_sweep_backoff_trigger rate_limited 30
+        assert_equals "$expected" "$(jq -r .delay "$state_file")" "Repeated limits double the stored nominal delay up to the cap"
+        pause=$(jq -r .pause_until "$state_file")
+        assert_true "[[ $pause -le $((now + 601)) ]]" "Jitter never creates a delay beyond the 600 second cap"
+    done
+    now=$(date +%s)
+    jq -cn --argjson pause "$((now + 500))" '{pause_until:$pause,delay:30,run_id:"peer"}' > "$state_file"
+    assert_success "A peer limit can extend an already active cooldown" agent_sweep_backoff_trigger rate_limited 30
+    assert_true "[[ $(jq -r .pause_until "$state_file") -ge $((now + 500)) ]]" "A shorter new delay never shortens a peer cooldown"
+    jq -cn '{pause_until:0,delay:600,run_id:"previous-run"}' > "$state_file"
+    assert_success "A new run can start a fresh delay after an expired cooldown" agent_sweep_backoff_trigger rate_limited 30
+    assert_equals 30 "$(jq -r .delay "$state_file")" "Expired delays from another run do not retain escalation"
+}
+
+test_backoff_rechecks_extensions_and_cancellation() {
+    setup_parallel_env
+    local clock_file="$AGENT_SWEEP_STATE_DIR/clock" state_file="$AGENT_SWEEP_STATE_DIR/backoff.state"
+    (
+        reset_subshell_counters
+        local SWEEP_CANCEL_FILE="$AGENT_SWEEP_STATE_DIR/cancelled" sleeps=0
+        printf '1000\n' > "$clock_file"
+        printf '%s\n' '{"pause_until":1001}' > "$state_file"
+        date() { if [[ "$*" == +%s ]]; then cat "$clock_file"; else command date "$@"; fi; }
+        sleep() {
+            sleeps=$((sleeps + 1))
+            printf '%s\n' "$(($(cat "$clock_file") + 1))" > "$clock_file"
+            if [[ "$sleeps" -eq 1 ]]; then
+                printf '%s\n' '{"pause_until":1004}' > "$state_file"
+            fi
+        }
+        assert_success "A waiting worker observes a peer's extension" agent_sweep_backoff_wait_if_needed 1010
+        assert_equals 1004 "$(cat "$clock_file")" "The worker waits through the extended timestamp"
+        printf '%s\n' '{"pause_until":1020}' > "$state_file"
+        assert_fails "Cooldown cannot exceed a phase deadline" agent_sweep_backoff_wait_if_needed 1006
+        assert_equals 1006 "$(cat "$clock_file")" "Deadline checks stop the sleep at its original budget"
+        sleep() {
+            printf '%s\n' "$(($(cat "$clock_file") + 1))" > "$clock_file"
+            : > "$SWEEP_CANCEL_FILE"
+        }
+        assert_fails "Cancellation interrupts an active cooldown" agent_sweep_backoff_wait_if_needed
+        assert_equals 1007 "$(cat "$clock_file")" "Cancellation is observed within one polling interval"
+        exit "$(get_exit_code)"
+    )
+    assert_equals 0 "$?" "Shared cooldown extension, deadline, and cancellation invariants hold"
+}
+
+test_backoff_blocks_serial_and_parallel_work() {
+    local mode state_kind
+    for mode in serial parallel; do
+        for state_kind in active invalid; do
+            setup_parallel_env
+            (
+                reset_subshell_counters
+                local marker="$AGENT_SWEEP_STATE_DIR/started" state_file="$AGENT_SWEEP_STATE_DIR/backoff.state"
+                local SWEEP_CANCEL_FILE='' rc=0 deadline
+                local -a target_repos=("test/repo1" "test/repo2")
+                : > "$marker"
+                deadline=$(($(date +%s) + 2))
+                if [[ "$state_kind" == active ]]; then
+                    jq -cn --argjson pause "$deadline" '{pause_until:$pause}' > "$state_file"
+                else
+                    printf 'incomplete state\n' > "$state_file"
+                fi
+                run_single_agent_workflow() { printf '%s %s\n' "$1" "$(date +%s)" >> "$marker"; }
+                progress_init() { :; }
+                progress_start_repo() { :; }
+                progress_complete_repo() { :; }
+                progress_summary() { :; }
+                record_repo_result() { :; }
+                get_repo_name() { printf '%s\n' "${1##*/}"; }
+                if [[ "$mode" == serial ]]; then
+                    run_sequential_agent_sweep target_repos || rc=$?
+                else
+                    run_parallel_agent_sweep target_repos 2 || rc=$?
+                fi
+                if [[ "$state_kind" == active ]]; then
+                    assert_equals 0 "$rc" "$mode continues after the cooldown expires"
+                    assert_equals 2 "$(wc -l < "$marker" | tr -d ' ')" "$mode processes each queued repository once"
+                    assert_success "$mode starts no repository before the shared deadline" awk -v deadline="$deadline" '$2 < deadline {exit 1}' "$marker"
+                else
+                    assert_true "[[ $rc -ne 0 ]]" "$mode fails when shared cooldown state cannot be trusted"
+                    assert_equals '' "$(cat "$marker")" "$mode starts no work with malformed cooldown state"
+                    assert_equals 'incomplete state' "$(cat "$state_file")" "Malformed state is retained for diagnosis"
+                    assert_fails "A trigger cannot replace unreadable shared state" agent_sweep_backoff_trigger rate_limited 30
+                fi
+                exit "$(get_exit_code)"
+            )
+            assert_equals 0 "$?" "$mode honors $state_kind shared cooldown state"
+        done
+    done
+}
+
 test_parallel_agent_sweep_requires_function() {
     local test_name="run_parallel_agent_sweep: function exists"
     log_test_start "$test_name"
@@ -571,6 +665,9 @@ run_test test_backoff_trigger_creates_state
 run_test test_backoff_trigger_writes_reason
 run_test test_backoff_trigger_extends_when_active
 run_test test_backoff_wait_skips_when_expired
+run_test test_backoff_escalation_and_active_extension
+run_test test_backoff_rechecks_extensions_and_cancellation
+run_test test_backoff_blocks_serial_and_parallel_work
 run_test test_parallel_agent_sweep_requires_function
 run_test test_parallel_sweep_falls_back_to_sequential_for_single_repo
 run_test test_parallel_sweep_processes_all_repos

@@ -2076,48 +2076,25 @@ The governor runs as a background monitor during review sessions, checking rate 
 
 ### Global Backoff Coordination
 
-When running parallel agent-sweep operations, ru uses a shared backoff mechanism to coordinate pause signals across all worker processes:
+Agent-sweep coordinates provider cooldowns across both sequential and parallel
+workers. When NTM reports `AGENT_ERROR` for the owned Claude pane, ru checks
+NTM's native `rate_limited` condition for that exact pane before publishing a
+shared pause. Generic agent errors and ordinary timeouts remain failures.
 
-```
-┌─────────────────────────────────────────────────────────────────┐
-│                   Global Backoff Coordination                    │
-└─────────────────────────────────────────────────────────────────┘
-                              │
-                              ▼
-                    ┌─────────────────┐
-                    │  Worker detects │
-                    │  rate limit 429 │
-                    └────────┬────────┘
-                             │
-                             ▼
-                    ┌─────────────────┐
-                    │ agent_sweep_    │◀─────── Acquire lock
-                    │ backoff_trigger │         Write pause_until + reason
-                    └────────┬────────┘         Release lock
-                             │
-    ┌────────────────────────┼────────────────────────┐
-    ▼                        ▼                        ▼
-┌─────────┐            ┌─────────┐            ┌─────────┐
-│Worker 1 │            │Worker 2 │            │Worker 3 │
-│ check   │            │ check   │            │ check   │
-│backoff.─┼────────────┼────┬────┼────────────┼─state   │
-│state    │            │    │    │            │         │
-└────┬────┘            └────┼────┘            └────┬────┘
-     │                      │                      │
-     ▼                      ▼                      ▼
-┌─────────────────────────────────────────────────────────────────┐
-│          All workers sleep until pause_until expires            │
-└─────────────────────────────────────────────────────────────────┘
-```
+After the cooldown, ru waits for the same pane's native `rate_limit_lifted`
+condition and then its idle completion. The existing planning turn is retained:
+recovery sends no additional prompt and does not replay hooks or Git operations.
+The cooldown and all recovery waits share the original phase deadline. A limit
+that outlasts that deadline leaves the workflow failed and resumable.
 
 **Backoff behavior:**
 
 | Trigger | Initial Delay | Behavior |
 |---------|---------------|----------|
-| First rate limit | 30 seconds | Wait, then resume |
-| Repeated rate limit | Previous × 2 | Exponential backoff |
-| Maximum delay | 10 minutes | Capped to prevent infinite wait |
-| Jitter | ±25% | Prevents thundering herd |
+| First confirmed rate limit | 30 seconds | Wait, confirm provider recovery, then await completion |
+| Repeated rate limit in the run | Previous nominal delay × 2 | Preserve escalation after a cooldown expires |
+| Maximum delay | 10 minutes | Cap applies after jitter; the phase deadline still bounds the wait |
+| Jitter | ±25% | Spread retries within the maximum delay |
 
 **State file format (`backoff.state`):**
 
@@ -2125,11 +2102,16 @@ When running parallel agent-sweep operations, ru uses a shared backoff mechanism
 {
   "reason": "rate_limited",
   "pause_until": 1704307200,
-  "delay": 60
+  "delay": 60,
+  "run_id": "20260104_120000"
 }
 ```
 
-Workers check this file before starting work on each repo. If `pause_until` is in the future, they sleep until it expires. This ensures all workers respect a global cooldown without requiring inter-process communication.
+Workers check this file before starting each repository and before sending each
+phase's prompt. Waiting workers re-read it once per second, so they observe a
+peer's extension and respond to cancellation. Concurrent triggers publish the
+state atomically under a lock and never shorten an active cooldown. Malformed
+shared state stops new work until it can be inspected.
 
 ### Quality Gates
 

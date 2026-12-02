@@ -144,6 +144,44 @@ handle_send() {
 }
 
 handle_wait() {
+    local wait_session="" wait_pane="" wait_condition=idle wait_identity argument
+    for argument in "$@"; do
+        case "$argument" in
+            --robot-wait=*) wait_session="${argument#*=}" ;;
+            --panes=*) wait_pane="${argument#*=}" ;;
+            --condition=*) wait_condition="${argument#*=}" ;;
+        esac
+    done
+    [[ -n "$wait_session" ]] || wait_session=$(session_from_state)
+    wait_identity=$(printf '%s' "$wait_session" | cksum)
+    wait_identity="${wait_identity%% *}"
+    [[ -n "$wait_pane" ]] || wait_pane="%$wait_identity"
+    case "$scenario" in
+        rate_limit_recover|rate_limit_wrong_pane|agent_error_native)
+            if [[ "$wait_condition" == rate_limited ]]; then
+                if [[ "$scenario" == agent_error_native ]]; then
+                    jq -cn --arg session "$wait_session" '{success:false,session:$session,condition:"rate_limited",error_code:"TIMEOUT",timed_out:true,agents:[]}'
+                    return 1
+                fi
+                [[ "$scenario" != rate_limit_wrong_pane ]] || wait_pane='%999999999'
+                jq -cn --arg session "$wait_session" --arg pane "$wait_pane" \
+                    '{success:true,session:$session,condition:"rate_limited",agents:[{pane:$pane,state:"ERROR",agent_type:"claude"}]}'
+                return 0
+            fi
+            if [[ "$wait_condition" == rate_limit_lifted ]]; then
+                jq -cn --arg session "$wait_session" --arg pane "$wait_pane" \
+                    '{success:true,session:$session,condition:"rate_limit_lifted",agents:[{pane:$pane,state:"WAITING",agent_type:"claude"}]}'
+                return 0
+            fi
+            if [[ -f "$prompt_file" ]] && grep -q 'RU_COMMIT_PLAN_JSON_BEGIN' "$prompt_file" &&
+               [[ ! -e "$state_file.rate-limit.$wait_identity" ]]; then
+                printf 'observed\n' > "$state_file.rate-limit.$wait_identity"
+                jq -cn --arg session "$wait_session" --arg pane "$wait_pane" \
+                    '{success:false,session:$session,condition:"idle",error_code:"AGENT_ERROR",error:"agent error detected",agents:[{pane:$pane,state:"ERROR",agent_type:"claude"}]}'
+                return 1
+            fi
+            ;;
+    esac
     if [[ " $* " == *' --transition '* ]]; then
         delay_controlled_stage transition
     else
@@ -212,7 +250,8 @@ handle_wait() {
                 ;;
         esac
     fi
-    echo '{"success":true,"condition":"idle","waited_seconds":45.2}'
+    jq -cn --arg session "$wait_session" --arg pane "$wait_pane" \
+        '{success:true,session:$session,condition:"idle",waited_seconds:0,agents:[{pane:$pane,state:"WAITING",agent_type:"claude"}]}'
 }
 
 handle_activity() {

@@ -560,7 +560,50 @@ case "${1:-}" in
         ;;
     --robot-wait=*)
         if [[ "$SWEEP_NATIVE_SCENARIO" == replace_wait ]]; then printf 'replaced\n' > "$SWEEP_NATIVE_ROOT/replaced"; fi
-        printf '%s\n' '{"success":true,"condition":"idle","agents_pending":[]}'
+        case "$SWEEP_NATIVE_SCENARIO" in
+            rate_limit_*|agent_error_native)
+                condition=idle
+                targeted=false
+                typed=false
+                for arg in "$@"; do
+                    case "$arg" in
+                        --condition=*) condition=${arg#*=} ;;
+                        --panes=%101) targeted=true ;;
+                        --type=claude) typed=true ;;
+                    esac
+                done
+                [[ "$targeted" == true && "$typed" == true ]] || exit 4
+                case "$condition" in
+                    rate_limited)
+                        if [[ "$SWEEP_NATIVE_SCENARIO" == agent_error_native ]]; then
+                            jq -cn --arg session "${1#*=}" '{success:false,session:$session,condition:"rate_limited",timed_out:true,error_code:"TIMEOUT",agents:[]}'
+                            exit 1
+                        fi
+                        pane=%101
+                        [[ "$SWEEP_NATIVE_SCENARIO" != rate_limit_wrong_pane ]] || pane=%102
+                        jq -cn --arg session "${1#*=}" --arg pane "$pane" '{success:true,session:$session,condition:"rate_limited",agents:[{pane:$pane,state:"ERROR",agent_type:"claude"}],agents_pending:[]}'
+                        exit 0
+                        ;;
+                    rate_limit_lifted)
+                        if [[ "$SWEEP_NATIVE_SCENARIO" == rate_limit_replace_clearance ]]; then
+                            printf 'replaced\n' > "$SWEEP_NATIVE_ROOT/replaced"
+                        fi
+                        pane=%101
+                        [[ "$SWEEP_NATIVE_SCENARIO" != rate_limit_bad_clearance ]] || pane=%102
+                        jq -cn --arg session "${1#*=}" --arg pane "$pane" '{success:true,session:$session,condition:"rate_limit_lifted",agents:[{pane:$pane,state:"WAITING",agent_type:"claude"}],agents_pending:[]}'
+                        exit 0
+                        ;;
+                    idle)
+                        if [[ ! -f "$SWEEP_NATIVE_ROOT/observed-error" ]]; then
+                            : > "$SWEEP_NATIVE_ROOT/observed-error"
+                            jq -cn --arg session "${1#*=}" '{success:false,session:$session,condition:"idle",error_code:"AGENT_ERROR",error:"agent error detected",agents:[{pane:"%101",state:"ERROR",agent_type:"claude"}]}'
+                            exit 1
+                        fi
+                        ;;
+                esac
+                ;;
+        esac
+        jq -cn --arg session "${1#*=}" '{success:true,session:$session,condition:"idle",agents:[{pane:"%101",state:"WAITING",agent_type:"claude"}],agents_pending:[]}'
         ;;
     *) printf 'unowned endpoint operation\n' > "$SWEEP_NATIVE_ROOT/forbidden"; exit 4 ;;
 esac
@@ -676,6 +719,142 @@ test_sweep_partial_spawn_cleanup_uses_confirmed_identity() {
     assert_contains "$(cat "$fixture_dir/tmux.calls")" "kill-session -t '\$42'" "Partial cleanup uses the stable session ID"
     assert_file_not_exists "$fixture_dir/delivered" "An unready partial session receives no prompt"
     assert_file_not_exists "$fixture_dir/forbidden" "Partial cleanup never falls back to a session name"
+}
+
+test_sweep_native_rate_limit_recovery() {
+    local fixture_dir
+    fixture_dir=$(create_native_sweep_ntm_fixture) || return 1
+    (
+        reset_subshell_counters
+        local PATH="$fixture_dir:$PATH" SWEEP_NATIVE_ROOT="$fixture_dir" SWEEP_NATIVE_SCENARIO=rate_limit_recover
+        local RUN_ID=native-cooldown RUN_ARTIFACTS_DIR="$fixture_dir/artifacts" SWEEP_SESSION_DIR="$fixture_dir/sessions"
+        local AGENT_SWEEP_STATE_DIR="$fixture_dir/state" SWEEP_CANCEL_FILE="$fixture_dir/cancelled"
+        local SWEEP_JOURNAL_FAILED=false rp="$PROJECT_DIR" rn=cooldown repo_key=native_cooldown artifact_dir session_name='' SWEEP_LAST_SESSION_NAME=''
+        local clock_file="$fixture_dir/clock" output rc=0 calls elapsed remaining
+        export PATH SWEEP_NATIVE_ROOT SWEEP_NATIVE_SCENARIO
+        mkdir -p "$RUN_ARTIFACTS_DIR" "$SWEEP_SESSION_DIR" "$AGENT_SWEEP_STATE_DIR/locks"
+        printf '1000\n' > "$clock_file"
+        # Only time is controlled: native-shaped CLI receipts, session/pane
+        # binding, shared-state I/O, and prompt transport all run normally.
+        date() { if [[ "$*" == +%s ]]; then cat "$clock_file"; else command date "$@"; fi; }
+        sleep() { printf '%s\n' "$(($(cat "$clock_file") + 1))" > "$clock_file"; }
+        artifact_dir=$(setup_repo_artifact_dir "$rp") || exit 1
+        assert_success "Recovery fixture owns its ready session" start_sweep_workflow_session
+        assert_success "The planning prompt is delivered once" sweep_send_prompt "$session_name" 'One retained planning turn' 1120
+        output=$(sweep_wait_completion "$session_name" 120 1120) || rc=$?
+        assert_equals 0 "$rc" "A native-confirmed provider limit recovers within the phase budget"
+        assert_success "Recovered receipt confirms the original pane" sweep_wait_receipt_matches "$output" "$session_name" idle %101
+        calls=$(cat "$fixture_dir/ntm.calls")
+        assert_equals 1 "$(grep -c '^--robot-send=' "$fixture_dir/ntm.calls")" "Recovery never resends the planning prompt"
+        assert_equals 2 "$(grep -c -- '--condition=idle' "$fixture_dir/ntm.calls")" "Only the retained turn is waited twice"
+        assert_equals 1 "$(grep -c -- '--transition' "$fixture_dir/ntm.calls")" "Recovery does not require a second busy transition"
+        assert_contains "$calls" '--condition=rate_limited --wait-timeout=1s --panes=%101 --type=claude' "Native predicate confirms only the owned pane"
+        elapsed=$(($(cat "$clock_file") - 1000))
+        remaining=$((120 - elapsed))
+        assert_true "[[ $elapsed -ge 23 && $elapsed -le 37 ]]" "The first shared cooldown uses 30 seconds with bounded jitter"
+        assert_contains "$calls" "--condition=rate_limit_lifted --wait-timeout=${remaining}s --panes=%101 --type=claude" "Provider recovery receives only the remaining phase budget"
+        assert_contains "$calls" "--condition=idle --wait-timeout=${remaining}s --exit-on-error --panes=%101 --type=claude" "The final completion wait shares the original deadline"
+        assert_equals 30 "$(jq -r .delay "$AGENT_SWEEP_STATE_DIR/backoff.state")" "The nominal shared delay is persisted"
+        assert_file_not_exists "$fixture_dir/forbidden" "No recovery operation falls back to an unowned endpoint"
+        exit "$(get_exit_code)"
+    )
+    assert_equals 0 "$?" "Native rate-limit recovery invariants hold"
+}
+
+test_sweep_native_rate_limit_failure_boundaries() {
+    local mode fixture_dir
+    for mode in agent_error_native rate_limit_wrong_pane rate_limit_bad_clearance rate_limit_replace_clearance rate_limit_deadline rate_limit_cancel; do
+        fixture_dir=$(create_native_sweep_ntm_fixture) || return 1
+        (
+            reset_subshell_counters
+            local PATH="$fixture_dir:$PATH" SWEEP_NATIVE_ROOT="$fixture_dir" SWEEP_NATIVE_SCENARIO="$mode"
+            local RUN_ID=native-cooldown RUN_ARTIFACTS_DIR="$fixture_dir/artifacts" SWEEP_SESSION_DIR="$fixture_dir/sessions"
+            local AGENT_SWEEP_STATE_DIR="$fixture_dir/state" SWEEP_CANCEL_FILE="$fixture_dir/cancelled"
+            local SWEEP_JOURNAL_FAILED=false rp="$PROJECT_DIR" rn=cooldown repo_key=native_cooldown artifact_dir session_name='' SWEEP_LAST_SESSION_NAME=''
+            local clock_file="$fixture_dir/clock" output rc=0 deadline=1120 expected=AGENT_ERROR
+            export PATH SWEEP_NATIVE_ROOT SWEEP_NATIVE_SCENARIO
+            mkdir -p "$RUN_ARTIFACTS_DIR" "$SWEEP_SESSION_DIR" "$AGENT_SWEEP_STATE_DIR/locks"
+            printf '1000\n' > "$clock_file"
+            date() { if [[ "$*" == +%s ]]; then cat "$clock_file"; else command date "$@"; fi; }
+            sleep() {
+                printf '%s\n' "$(($(cat "$clock_file") + 1))" > "$clock_file"
+                if [[ "$mode" == rate_limit_cancel ]]; then : > "$SWEEP_CANCEL_FILE"; fi
+            }
+            artifact_dir=$(setup_repo_artifact_dir "$rp") || exit 1
+            assert_success "$mode starts with an owned session" start_sweep_workflow_session
+            assert_success "$mode delivers one prompt" sweep_send_prompt "$session_name" 'One retained planning turn' "$deadline"
+            case "$mode" in
+                rate_limit_bad_clearance) expected=INVALID_RESPONSE ;;
+                rate_limit_replace_clearance) expected=SESSION_NOT_FOUND ;;
+                rate_limit_deadline) deadline=1002; expected=TIMEOUT ;;
+                rate_limit_cancel) expected=CANCELED ;;
+            esac
+            output=$(sweep_wait_completion "$session_name" 120 "$deadline") || rc=$?
+            assert_true "[[ $rc -ne 0 ]]" "$mode remains a failed phase"
+            assert_equals "$expected" "$(printf '%s' "$output" | jq -r .error_code)" "$mode reports its actual failure kind"
+            assert_equals 1 "$(grep -c '^--robot-send=' "$fixture_dir/ntm.calls")" "$mode never retries the prompt"
+            assert_equals 1 "$(grep -c -- '--condition=idle' "$fixture_dir/ntm.calls")" "$mode never accepts a later idle reply"
+            case "$mode" in
+                agent_error_native|rate_limit_wrong_pane)
+                    assert_file_not_exists "$AGENT_SWEEP_STATE_DIR/backoff.state" "$mode cannot publish an unconfirmed global cooldown"
+                    assert_equals 1000 "$(cat "$clock_file")" "$mode adds no synthetic retry wait"
+                    ;;
+                rate_limit_deadline)
+                    assert_equals 1002 "$(cat "$clock_file")" "Cooldown ends at the original phase deadline"
+                    assert_not_contains "$(cat "$fixture_dir/ntm.calls")" '--condition=rate_limit_lifted' "An expired phase cannot start another provider wait"
+                    ;;
+                rate_limit_cancel)
+                    assert_equals 1001 "$(cat "$clock_file")" "Cancellation interrupts cooldown after one polling interval"
+                    assert_not_contains "$(cat "$fixture_dir/ntm.calls")" '--condition=rate_limit_lifted' "Cancellation cannot start another provider wait"
+                    ;;
+            esac
+            assert_file_not_exists "$fixture_dir/forbidden" "$mode never uses an unowned endpoint"
+            exit "$(get_exit_code)"
+        )
+        assert_equals 0 "$?" "$mode recovery boundary is enforced"
+    done
+}
+
+test_sweep_cooldown_before_prompt_failures() {
+    local mode fixture_dir
+    for mode in deadline cancel invalid artifact; do
+        fixture_dir=$(create_native_sweep_ntm_fixture) || return 1
+        (
+            reset_subshell_counters
+            local PATH="$fixture_dir:$PATH" SWEEP_NATIVE_ROOT="$fixture_dir" SWEEP_NATIVE_SCENARIO=ok
+            local RUN_ID=native-cooldown RUN_ARTIFACTS_DIR="$fixture_dir/artifacts" SWEEP_SESSION_DIR="$fixture_dir/sessions"
+            local AGENT_SWEEP_STATE_DIR="$fixture_dir/state" SWEEP_CANCEL_FILE="$fixture_dir/cancelled"
+            local SWEEP_JOURNAL_FAILED=false rp="$PROJECT_DIR" rn=cooldown repo_key=native_cooldown artifact_dir session_name='' SWEEP_LAST_SESSION_NAME=''
+            local RESULTS_FILE="$fixture_dir/results" RESULTS_LOCK_DIR='' clock_file="$fixture_dir/clock" expected rc=0
+            export PATH SWEEP_NATIVE_ROOT SWEEP_NATIVE_SCENARIO
+            mkdir -p "$RUN_ARTIFACTS_DIR" "$SWEEP_SESSION_DIR" "$AGENT_SWEEP_STATE_DIR/locks"
+            printf '1000\n' > "$clock_file"
+            date() { if [[ "$*" == +%s ]]; then cat "$clock_file"; else command date "$@"; fi; }
+            sleep() { printf '%s\n' "$(($(cat "$clock_file") + 1))" > "$clock_file"; }
+            log_activity_snapshot() { :; }
+            artifact_dir=$(setup_repo_artifact_dir "$rp") || exit 1
+            assert_success "$mode begins with an owned session" start_sweep_workflow_session
+            printf '%s\n' '{"pause_until":1020}' > "$AGENT_SWEEP_STATE_DIR/backoff.state"
+            case "$mode" in
+                deadline) expected=TIMEOUT ;;
+                cancel) expected=CANCELED; : > "$SWEEP_CANCEL_FILE" ;;
+                invalid) expected=COOLDOWN_ERROR; printf 'incomplete\n' > "$AGENT_SWEEP_STATE_DIR/backoff.state" ;;
+                artifact) expected=ARTIFACT_ERROR; mkdir "$artifact_dir/phase2_send.log" ;;
+            esac
+            sweep_run_phase_step phase2 send 1000 sweep_send_prompt "$session_name" 'Must remain undelivered' 1002 || rc=$?
+            assert_equals 1 "$rc" "$mode remains a failed phase before prompt delivery"
+            assert_success "$mode persists the actual phase failure" jq -es --arg expected "$expected" \
+                'any(.[]; .action == "phase2" and .message == $expected)' "$RESULTS_FILE"
+            assert_file_not_exists "$fixture_dir/delivered" "$mode never submits a prompt"
+            assert_not_contains "$(cat "$fixture_dir/ntm.calls")" '--robot-wait=' "$mode starts no completion wait"
+            if [[ "$mode" == deadline ]]; then
+                assert_success "The timeout records time spent waiting for the peer cooldown" jq -es \
+                    'any(.[]; .action == "phase2" and .status == "timeout" and .duration == 2)' "$RESULTS_FILE"
+            fi
+            exit "$(get_exit_code)"
+        )
+        assert_equals 0 "$?" "$mode pre-delivery cooldown boundary is enforced"
+    done
 }
 
 test_sweep_replacement_cannot_receive_work_or_cleanup() {
@@ -2825,6 +3004,9 @@ run_test test_sweep_ntm_preserves_success_and_process_errors
 run_test test_sweep_ntm_prompt_delivery_is_atomic
 run_test test_sweep_refused_spawn_never_adopts_existing_session
 run_test test_sweep_partial_spawn_cleanup_uses_confirmed_identity
+run_test test_sweep_native_rate_limit_recovery
+run_test test_sweep_native_rate_limit_failure_boundaries
+run_test test_sweep_cooldown_before_prompt_failures
 run_test test_sweep_replacement_cannot_receive_work_or_cleanup
 run_test test_sweep_worker_registry_survives_parallel_shell_scope
 run_test test_ntm_review_driver_atomic_start_and_reply

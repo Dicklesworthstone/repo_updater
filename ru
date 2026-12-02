@@ -9619,91 +9619,130 @@ cleanup_agent_sweep_state() {
 # Uses exponential backoff with jitter to avoid thundering herd.
 #------------------------------------------------------------------------------
 
-# Trigger global rate limit backoff.
-# All workers will pause until pause_until timestamp.
-# Args:
-#   $1: reason - description of why backoff triggered
-#   $2: current_delay - initial delay in seconds (default: 30)
-# Behavior:
-#   - Uses exponential backoff (doubles on repeated triggers)
-#   - Adds ±25% jitter to prevent thundering herd
-#   - Caps at 10 minutes max delay
+# Read one complete shared cooldown document. Invalid state must not let a
+# worker bypass a pause or let a concurrent trigger silently replace it.
+agent_sweep_backoff_read() {
+    local state_file="${AGENT_SWEEP_STATE_DIR:-}/backoff.state"
+    if [[ ! -e "$state_file" ]]; then
+        printf '%s\n' '{"pause_until":0,"delay":0,"run_id":""}'
+        return 0
+    fi
+    jq -ces '
+        select(length == 1) | .[0] |
+        select(type == "object" and
+               (.pause_until | type == "number" and . >= 0 and . <= 253402300799 and . == floor) and
+               ((.delay // 0) | type == "number" and . >= 0 and . <= 600 and . == floor) and
+               ((.run_id // "") | type == "string")) |
+        {pause_until,delay:(.delay // 0),run_id:(.run_id // "")}
+    ' "$state_file" 2>/dev/null || {
+        log_error "Cannot read the shared agent-sweep cooldown: $state_file"
+        return 1
+    }
+}
+
+# Publish a shared cooldown without shortening an active peer pause.
+# Args: reason, initial delay in seconds (default: 30), optional phase deadline.
+# Repeated triggers double the stored nominal delay, with ±25% jitter and a
+# final 600 second cap. Every write is serialized and published atomically.
 agent_sweep_backoff_trigger() {
     local reason="${1:-rate_limited}"
     local current_delay="${2:-30}"
+    local deadline="${3:-0}"
     local max_delay=600  # 10 minutes cap
 
     [[ -z "$AGENT_SWEEP_STATE_DIR" ]] && return 1
+    [[ "$current_delay" =~ ^[1-9][0-9]*$ && ${#current_delay} -le 3 && "$current_delay" -le "$max_delay" ]] || return 1
 
     local backoff_state_file="${AGENT_SWEEP_STATE_DIR}/backoff.state"
     local backoff_lock="${AGENT_SWEEP_STATE_DIR}/locks/backoff.lock"
-
-    # Try to acquire lock with 10 second timeout
-    if dir_lock_acquire "$backoff_lock" 10; then
-        local now pause_until new_delay
-
-        # Check if already in backoff and extend with exponential increase
-        if [[ -f "$backoff_state_file" ]]; then
-            local current_pause
-            current_pause=$(json_get_field "$(cat "$backoff_state_file")" "pause_until" 2>/dev/null || echo 0)
-            now=$(date +%s)
-            if [[ "$current_pause" -gt "$now" ]]; then
-                # Already paused, double the delay (exponential backoff)
-                new_delay=$((current_delay * 2))
-                [[ "$new_delay" -gt "$max_delay" ]] && new_delay=$max_delay
-            else
-                new_delay=$current_delay
-            fi
-        else
-            new_delay=$current_delay
+    local lock_deadline now
+    now=$(date +%s)
+    lock_deadline=$((now + 10))
+    if [[ "$deadline" -gt 0 && "$deadline" -lt "$lock_deadline" ]]; then
+        lock_deadline=$deadline
+    fi
+    while ! dir_lock_try_acquire "$backoff_lock"; do
+        agent_sweep_cancel_requested && return 1
+        now=$(date +%s)
+        if [[ "$now" -ge "$lock_deadline" ]]; then
+            log_warn "Could not acquire backoff lock before the deadline"
+            return 1
         fi
+        sleep 0.1 || return 1
+    done
 
-        # Add jitter (±25%) to prevent thundering herd
-        # RANDOM is 0-32767, scale to ±25% of delay
-        local max_jitter=$((new_delay / 4))
-        local jitter=0
-        if [[ $max_jitter -gt 0 ]]; then
-            jitter=$(( (RANDOM % (2 * max_jitter + 1)) - max_jitter ))
-        fi
-        new_delay=$((new_delay + jitter))
-        [[ "$new_delay" -lt 5 ]] && new_delay=5  # Minimum 5 seconds
-
-        pause_until=$(($(date +%s) + new_delay))
-
-        # Write state atomically
-        local escaped_reason
-        escaped_reason=$(json_escape "$reason")
-        echo "{\"reason\":\"$escaped_reason\",\"pause_until\":$pause_until,\"delay\":$new_delay}" > "$backoff_state_file"
-
-        log_warn "Rate limit detected ($reason), global pause for ${new_delay}s"
+    local state current_pause previous_delay previous_run pause_until new_delay wait_delay
+    if ! state=$(agent_sweep_backoff_read); then
         dir_lock_release "$backoff_lock"
-        return 0
-    else
-        log_warn "Could not acquire backoff lock"
         return 1
     fi
+    current_pause=$(run_with_input "$state" jq -r .pause_until)
+    previous_delay=$(run_with_input "$state" jq -r .delay)
+    previous_run=$(run_with_input "$state" jq -r .run_id)
+    now=$(date +%s)
+    if agent_sweep_cancel_requested || [[ "$deadline" -gt 0 && "$now" -ge "$deadline" ]]; then
+        dir_lock_release "$backoff_lock"
+        return 1
+    fi
+
+    # Retain escalation across retries in this run, including a retry just
+    # after its cooldown expired. Never shorten an active peer cooldown.
+    new_delay=$current_delay
+    if [[ "$previous_delay" -gt 0 &&
+          ( "$previous_run" == "${RUN_ID:-}" || "$current_pause" -gt "$now" ) ]]; then
+        new_delay=$((previous_delay * 2))
+        ((new_delay >= current_delay)) || new_delay=$current_delay
+    fi
+    ((new_delay <= max_delay)) || new_delay=$max_delay
+
+    local max_jitter=$((new_delay / 4)) jitter=0
+    if [[ $max_jitter -gt 0 ]]; then
+        jitter=$(( (RANDOM % (2 * max_jitter + 1)) - max_jitter ))
+    fi
+    wait_delay=$((new_delay + jitter))
+    ((wait_delay >= 5)) || wait_delay=5
+    ((wait_delay <= max_delay)) || wait_delay=$max_delay
+    pause_until=$((now + wait_delay))
+    ((pause_until >= current_pause)) || pause_until=$current_pause
+
+    # Readers do not hold the lock. Publish one complete document instead
+    # of exposing a truncated state file during a peer's extension.
+    local next_state
+    if ! next_state=$(jq -cn --arg reason "$reason" --arg run "${RUN_ID:-}" \
+        --argjson pause "$pause_until" --argjson delay "$new_delay" \
+        '{reason:$reason,pause_until:$pause,delay:$delay,run_id:$run}') ||
+       ! write_json_atomic "$backoff_state_file" "$next_state"; then
+        dir_lock_release "$backoff_lock"
+        return 1
+    fi
+
+    log_warn "Rate limit detected ($reason), global pause for $((pause_until - now))s"
+    dir_lock_release "$backoff_lock"
+    return 0
 }
 
 # Wait if global backoff is active.
 # Should be called before starting work on a repo.
 # Returns: 0 after wait completes or no wait needed, 1 on error
 agent_sweep_backoff_wait_if_needed() {
+    local deadline="${1:-0}"
     [[ -z "$AGENT_SWEEP_STATE_DIR" ]] && return 0
-
-    local backoff_state_file="${AGENT_SWEEP_STATE_DIR}/backoff.state"
-
-    [[ ! -f "$backoff_state_file" ]] && return 0
-
-    local pause_until now
-    pause_until=$(json_get_field "$(cat "$backoff_state_file")" "pause_until" 2>/dev/null || echo 0)
-    now=$(date +%s)
-
-    if [[ "$pause_until" -gt "$now" ]]; then
-        local wait_secs=$((pause_until - now))
-        log_warn "Global backoff active, waiting ${wait_secs}s..."
-        sleep "$wait_secs"
-    fi
-    return 0
+    local state pause_until now announced=false
+    while true; do
+        agent_sweep_cancel_requested && return 1
+        now=$(date +%s)
+        [[ "$deadline" -eq 0 || "$now" -lt "$deadline" ]] || return 1
+        state=$(agent_sweep_backoff_read) || return 1
+        pause_until=$(run_with_input "$state" jq -r .pause_until) || return 1
+        [[ "$pause_until" -gt "$now" ]] || return 0
+        if [[ "$announced" != true ]]; then
+            log_warn "Global backoff active, waiting for the shared cooldown..."
+            announced=true
+        fi
+        # Re-read extensions and cancellation instead of sleeping through a
+        # whole provider cooldown or the caller's original phase deadline.
+        sleep 1 || return 1
+    done
 }
 
 # Clear backoff state (call on successful completion).
@@ -9723,8 +9762,9 @@ agent_sweep_backoff_active() {
     local backoff_state_file="${AGENT_SWEEP_STATE_DIR}/backoff.state"
     [[ ! -f "$backoff_state_file" ]] && return 1
 
-    local pause_until now
-    pause_until=$(json_get_field "$(cat "$backoff_state_file")" "pause_until" 2>/dev/null || echo 0)
+    local state pause_until now
+    state=$(agent_sweep_backoff_read) || return 2
+    pause_until=$(run_with_input "$state" jq -r .pause_until) || return 2
     now=$(date +%s)
 
     [[ "$pause_until" -gt "$now" ]]
@@ -20464,17 +20504,20 @@ ntm_send_prompt() {
 ntm_wait_completion() {
     local session="${1:-}"
     local timeout="${2:-300}"
+    local pane_uid="${3:-}" require_transition="${4:-true}"
     local output exit_code
 
     [[ -z "$session" ]] && { echo '{"success":false,"error":"session name required"}'; return 1; }
 
-    # Use --transition to ensure we wait for a full processing cycle:
-    # agent must leave WAITING (start processing) and return to WAITING (finish)
-    output=$(ntm --robot-wait="$session" \
-        --condition=idle \
-        --wait-timeout="${timeout}s" \
-        --exit-on-error \
-        --transition)
+    local -a wait_args=(--robot-wait="$session" --condition=idle --wait-timeout="${timeout}s" --exit-on-error)
+    if [[ -n "$pane_uid" ]]; then
+        [[ "$pane_uid" =~ ^%[0-9]+$ ]] || return 1
+        wait_args+=(--panes="$pane_uid" --type=claude)
+    fi
+    # A fresh request must leave WAITING before returning. Once recovery has
+    # observed its ERROR transition, completion can occur during the cooldown.
+    [[ "$require_transition" != true ]] || wait_args+=(--transition)
+    output=$(ntm "${wait_args[@]}")
     exit_code=$?
 
     if [[ $exit_code -eq 0 ]] && ! ntm_robot_response_ok "$output" wait "$session"; then
@@ -20578,22 +20621,178 @@ sweep_register_session() {
 }
 
 sweep_send_prompt() {
-    local session="$1" prompt="$2" record pane_uid output rc=0
-    record=$(sweep_session_record "$session") && sweep_session_binding_ok "$record" || return 1
+    local session="$1" prompt="$2" deadline="${3:-0}" record pane_uid output rc=0
+    record=$(sweep_session_record "$session") && sweep_session_binding_ok "$record" || {
+        sweep_wait_failure "$session" SESSION_NOT_FOUND "Owned sweep session is unavailable before prompt delivery"
+        return 1
+    }
+    if ! agent_sweep_backoff_wait_if_needed "$deadline"; then
+        if agent_sweep_cancel_requested; then
+            sweep_wait_failure "$session" CANCELED "Agent-sweep was cancelled before prompt delivery"
+        elif [[ "$deadline" -gt 0 && "$(date +%s)" -ge "$deadline" ]]; then
+            sweep_wait_failure "$session" TIMEOUT "The original planning phase deadline expired before prompt delivery"
+        else
+            sweep_wait_failure "$session" COOLDOWN_ERROR "The shared provider cooldown could not be read before prompt delivery"
+        fi
+        return 1
+    fi
+    agent_sweep_check_cancelled || {
+        sweep_wait_failure "$session" CANCELED "Agent-sweep was cancelled before prompt delivery"
+        return 1
+    }
+    sweep_session_binding_ok "$record" || {
+        sweep_wait_failure "$session" SESSION_NOT_FOUND "Owned sweep session changed before prompt delivery"
+        return 1
+    }
     pane_uid=$(run_with_input "$record" jq -r .pane_uid) || return 1
     output=$(ntm_send_prompt "$session" "$prompt" "$pane_uid") || rc=$?
+    if [[ "$rc" -eq 0 ]] && ! sweep_session_binding_ok "$record"; then
+        sweep_wait_failure "$session" SESSION_NOT_FOUND "Owned sweep session changed during prompt delivery"
+        return 1
+    fi
     printf '%s\n' "$output"
-    [[ "$rc" -eq 0 ]] || return "$rc"
-    sweep_session_binding_ok "$record"
+    return "$rc"
+}
+
+# Native NTM wait receipts use the physical %N pane ID, including AGENT_ERROR.
+# A prompt, another pane's state, or an activity mock's rate_limited field is
+# never evidence that this owned agent is experiencing a provider limit.
+sweep_wait_receipt_matches() {
+    local output="$1" session="$2" condition="$3" pane_uid="$4" result="${5:-success}"
+    run_with_input "$output" jq -es --arg session "$session" --arg condition "$condition" \
+        --arg pane "$pane_uid" --arg result "$result" '
+        length == 1 and (.[0] |
+            type == "object" and .session == $session and .condition == $condition and
+            (.dry_run // false) == false and (.blocked // false) == false and
+            (.timed_out // false) == false and
+            (.agents | type == "array" and length == 1) and
+            .agents[0].pane == $pane and .agents[0].agent_type == "claude" and
+            (.agents[0].state | type == "string" and length > 0) and
+            if $result == "error" then
+                .success == false and .error_code == "AGENT_ERROR" and .agents[0].state == "ERROR"
+            else
+                .success == true and (.error // "") == "" and (.error_code // "") == "" and
+                ((.agents_pending // []) | type == "array" and length == 0) and
+                (if $condition == "idle" then .agents[0].state == "WAITING"
+                 elif $condition == "rate_limited" then .agents[0].state == "ERROR"
+                 else $condition == "rate_limit_lifted" end)
+            end)
+    ' >/dev/null 2>&1
+}
+
+sweep_wait_failure() {
+    local session="$1" code="$2" message="$3"
+    jq -cn --arg session "$session" --arg code "$code" --arg message "$message" \
+        '{success:false,session:$session,condition:"idle",error_code:$code,error:$message,timed_out:($code == "TIMEOUT")}'
+    return 1
 }
 
 sweep_wait_completion() {
-    local session="$1" timeout="${2:-300}" record output rc=0
-    record=$(sweep_session_record "$session") && sweep_session_binding_ok "$record" || return 1
-    output=$(ntm_wait_completion "$session" "$timeout") || rc=$?
-    printf '%s\n' "$output"
-    [[ "$rc" -eq 0 ]] || return "$rc"
-    sweep_session_binding_ok "$record"
+    local session="$1" timeout="${2:-300}" deadline="${3:-0}" record pane_uid output rc
+    local now remaining probe clear_output transition=true
+    [[ "$timeout" =~ ^[1-9][0-9]{0,8}$ ]] || {
+        sweep_wait_failure "$session" INVALID_ARGS "Expected a positive phase timeout in seconds"
+        return 1
+    }
+    record=$(sweep_session_record "$session") && sweep_session_binding_ok "$record" || {
+        sweep_wait_failure "$session" SESSION_NOT_FOUND "Owned sweep session is unavailable"
+        return 1
+    }
+    pane_uid=$(run_with_input "$record" jq -r .pane_uid) || return 1
+    now=$(date +%s)
+    [[ "$deadline" -gt 0 ]] || deadline=$((now + timeout))
+    while true; do
+        agent_sweep_check_cancelled || {
+            sweep_wait_failure "$session" CANCELED "Agent-sweep was cancelled"
+            return 1
+        }
+        sweep_session_binding_ok "$record" || {
+            sweep_wait_failure "$session" SESSION_NOT_FOUND "Owned sweep session changed during completion"
+            return 1
+        }
+        now=$(date +%s)
+        remaining=$((deadline - now))
+        if [[ "$remaining" -le 0 ]]; then
+            sweep_wait_failure "$session" TIMEOUT "The original planning phase deadline expired"
+            return 1
+        fi
+        rc=0
+        output=$(ntm_wait_completion "$session" "$remaining" "$pane_uid" "$transition") || rc=$?
+        sweep_session_binding_ok "$record" || {
+            sweep_wait_failure "$session" SESSION_NOT_FOUND "Owned sweep session changed during completion"
+            return 1
+        }
+        if [[ "$rc" -eq 0 ]]; then
+            if ! sweep_wait_receipt_matches "$output" "$session" idle "$pane_uid"; then
+                sweep_wait_failure "$session" INVALID_RESPONSE "NTM did not confirm completion of the owned pane"
+                return 2
+            fi
+            if [[ "$(date +%s)" -ge "$deadline" ]]; then
+                sweep_wait_failure "$session" TIMEOUT "Completion arrived after the original planning phase deadline"
+                return 1
+            fi
+            printf '%s\n' "$output"
+            return 0
+        fi
+        # Generic errors and timeouts retain their original response and exit.
+        # NTM reports provider limits as AGENT_ERROR, so confirm the specific
+        # native predicate before publishing any shared cooldown.
+        if ! sweep_wait_receipt_matches "$output" "$session" idle "$pane_uid" error ||
+           [[ "$(date +%s)" -ge "$deadline" ]]; then
+            printf '%s\n' "$output"
+            return "$rc"
+        fi
+        probe=$(ntm --robot-wait="$session" --condition=rate_limited \
+            --wait-timeout=1s --panes="$pane_uid" --type=claude) || probe=""
+        if ! sweep_session_binding_ok "$record" ||
+           ! sweep_wait_receipt_matches "$probe" "$session" rate_limited "$pane_uid"; then
+            printf '%s\n' "$output"
+            return "$rc"
+        fi
+        log_warn "Provider rate limit confirmed for $session; retaining its current planning turn"
+        if ! agent_sweep_backoff_trigger rate_limited 30 "$deadline" ||
+           ! agent_sweep_backoff_wait_if_needed "$deadline"; then
+            if agent_sweep_cancel_requested; then
+                sweep_wait_failure "$session" CANCELED "Agent-sweep was cancelled during provider cooldown"
+            elif [[ "$(date +%s)" -ge "$deadline" ]]; then
+                sweep_wait_failure "$session" TIMEOUT "The original planning phase deadline expired during provider cooldown"
+            else
+                sweep_wait_failure "$session" COOLDOWN_ERROR "The shared provider cooldown could not be maintained"
+            fi
+            return 1
+        fi
+        agent_sweep_check_cancelled || {
+            sweep_wait_failure "$session" CANCELED "Agent-sweep was cancelled after provider cooldown"
+            return 1
+        }
+        sweep_session_binding_ok "$record" || {
+            sweep_wait_failure "$session" SESSION_NOT_FOUND "Owned sweep session is unavailable after cooldown"
+            return 1
+        }
+        remaining=$((deadline - $(date +%s)))
+        if [[ "$remaining" -le 0 ]]; then
+            sweep_wait_failure "$session" TIMEOUT "The original planning phase deadline expired during provider cooldown"
+            return 1
+        fi
+        rc=0
+        clear_output=$(ntm --robot-wait="$session" --condition=rate_limit_lifted \
+            --wait-timeout="${remaining}s" --panes="$pane_uid" --type=claude) || rc=$?
+        if ! sweep_session_binding_ok "$record"; then
+            sweep_wait_failure "$session" SESSION_NOT_FOUND "Owned sweep session changed during provider recovery"
+            return 1
+        fi
+        if [[ "$rc" -ne 0 ]]; then
+            printf '%s\n' "$clear_output"
+            return "$rc"
+        fi
+        if ! sweep_wait_receipt_matches "$clear_output" "$session" rate_limit_lifted "$pane_uid"; then
+            sweep_wait_failure "$session" INVALID_RESPONSE "NTM did not confirm provider recovery for the owned pane"
+            return 2
+        fi
+        # The already-observed ERROR proves this turn left idle. Do not send
+        # the prompt again or require a second transition after recovery.
+        transition=false
+    done
 }
 
 sweep_capture_pane_output() {
@@ -20707,6 +20906,13 @@ stop_agent_sweep_workers() {
     SWEEP_SPAWNING_WORKERS=false
     # A worker might have been in spawn when the first cleanup ran.
     cleanup_agent_sweep_sessions true
+    # Serial cancellation may interrupt publication while this shell owns
+    # the cooldown lock. Workers have drained; the ownership-aware release
+    # also reclaims a dead holder without disturbing a live foreign owner.
+    if [[ -n "${AGENT_SWEEP_STATE_DIR:-}" && -d "$AGENT_SWEEP_STATE_DIR/locks/backoff.lock" ]]; then
+        dir_lock_release "$AGENT_SWEEP_STATE_DIR/locks/backoff.lock" ||
+            log_warn "Could not release the interrupted provider cooldown lock"
+    fi
 }
 
 # Handle interrupt (Ctrl+C or TERM signal) during agent-sweep.
@@ -31881,6 +32087,14 @@ cmd_agent_sweep() {
         *) log_error "Invalid secret-scan mode: $secret_scan_mode"; return 4 ;;
     esac
 
+    local phase_timeout_name
+    for phase_timeout_name in phase1_timeout phase2_timeout phase3_timeout; do
+        if [[ ! "${!phase_timeout_name}" =~ ^[1-9][0-9]{0,8}$ ]]; then
+            log_error "Invalid ${phase_timeout_name//_/-}: ${!phase_timeout_name} (expected positive seconds)"
+            return 4
+        fi
+    done
+
     # Validate max file size override
     if [[ -n "$max_file_mb_override" ]]; then
         if ! agent_sweep_is_positive_int "$max_file_mb_override"; then
@@ -32185,6 +32399,10 @@ run_sequential_agent_sweep() {
             any_failed=true
             break
         fi
+        if ! agent_sweep_backoff_wait_if_needed; then
+            any_failed=true
+            break
+        fi
         rn=$(get_repo_name "$repo_spec")
 
         # Start repo in progress display
@@ -32269,7 +32487,10 @@ run_parallel_agent_sweep() {
                     break
                 fi
                 # Check global backoff before claiming work
-                agent_sweep_backoff_wait_if_needed || true
+                if ! agent_sweep_backoff_wait_if_needed; then
+                    worker_failed=true
+                    break
+                fi
                 if agent_sweep_cancel_requested; then
                     worker_failed=true
                     break
@@ -32569,9 +32790,46 @@ start_sweep_workflow_session() {
     return 0
 }
 
+# Run directly so the serial parent can handle signals during cooldown sleep.
+# Capturing the entire step in $(...) would defer its cancellation trap until
+# recovery finished. Keep each command's response in the existing artifacts.
+sweep_run_phase_step() {
+    local phase="$1" step="$2" started="$3"
+    shift 3
+    local output code status=failed duration invoked=false
+    local response_file="$artifact_dir/${phase}_${step}.log"
+    if { invoked=true; "$@"; } > "$response_file"; then
+        return 0
+    fi
+    if [[ "$invoked" != true ]]; then
+        # A failed redirection must not read a previous attempt's receipt.
+        code=ARTIFACT_ERROR
+    else
+        output=$(cat "$response_file") || output=""
+        code=$(run_with_input "$output" jq -ers '
+            select(length == 1) | .[0] |
+            select(type == "object" and .success == false) |
+            .error_code | select(type == "string" and length > 0)
+        ' 2>/dev/null) || {
+            code=INVALID_RESPONSE
+            [[ "$step" != send ]] || code=SEND_FAILED
+        }
+    fi
+    [[ "$code" != TIMEOUT ]] || status=timeout
+    duration=$(( $(date +%s) - started ))
+    if [[ "$status" == timeout ]]; then
+        log_error "${phase/phase/Phase } timed out for $rn ($code)"
+    else
+        log_error "${phase/phase/Phase } failed for $rn ($code)"
+    fi
+    write_result "$rn" "$phase" "$status" "$duration" "$code" "$rp"
+    log_activity_snapshot "$rp" "$phase" "$status"
+    return 1
+}
+
 run_sweep_workflow_phases() {
     local pane_output=""
-    local phase_start phase_duration
+    local phase_start phase_duration phase_deadline
 
     # Phase 1: Understanding
     agent_sweep_check_cancelled "$rp" "$session_name" || return 1
@@ -32585,19 +32843,14 @@ run_sweep_workflow_phases() {
         fi
 
         phase_start=$(date +%s)
+        phase_deadline=$((phase_start + ${AGENT_SWEEP_PHASE1_TIMEOUT:-300}))
         log_activity_snapshot "$rp" "phase1" "start"
-        if ! sweep_send_prompt "$session_name" "$phase1_prompt" >/dev/null 2>&1; then
-            log_error "Failed to send Phase 1 prompt for $rn"
-            write_result "$rn" "phase1" "failed" 0 "send prompt failed" "$rp"
+        if ! sweep_run_phase_step phase1 send "$phase_start" sweep_send_prompt "$session_name" "$phase1_prompt" "$phase_deadline"; then
             return 1
         fi
 
         progress_update_phase "wait"
-        if ! sweep_wait_completion "$session_name" "${AGENT_SWEEP_PHASE1_TIMEOUT:-300}" >/dev/null 2>&1; then
-            phase_duration=$(( $(date +%s) - phase_start ))
-            log_error "Phase 1 timed out for $rn"
-            write_result "$rn" "phase1" "timeout" "$phase_duration" "" "$rp"
-            log_activity_snapshot "$rp" "phase1" "timeout"
+        if ! sweep_run_phase_step phase1 wait "$phase_start" sweep_wait_completion "$session_name" "${AGENT_SWEEP_PHASE1_TIMEOUT:-300}" "$phase_deadline"; then
             return 1
         fi
 
@@ -32633,19 +32886,14 @@ run_sweep_workflow_phases() {
         fi
 
         phase_start=$(date +%s)
+        phase_deadline=$((phase_start + ${AGENT_SWEEP_PHASE2_TIMEOUT:-600}))
         log_activity_snapshot "$rp" "phase2" "start"
-        if ! sweep_send_prompt "$session_name" "$phase2_prompt" >/dev/null 2>&1; then
-            log_error "Failed to send Phase 2 prompt for $rn"
-            write_result "$rn" "phase2" "failed" 0 "send prompt failed" "$rp"
+        if ! sweep_run_phase_step phase2 send "$phase_start" sweep_send_prompt "$session_name" "$phase2_prompt" "$phase_deadline"; then
             return 1
         fi
 
         progress_update_phase "wait"
-        if ! sweep_wait_completion "$session_name" "${AGENT_SWEEP_PHASE2_TIMEOUT:-600}" >/dev/null 2>&1; then
-            phase_duration=$(( $(date +%s) - phase_start ))
-            log_error "Phase 2 timed out for $rn"
-            write_result "$rn" "phase2" "timeout" "$phase_duration" "" "$rp"
-            log_activity_snapshot "$rp" "phase2" "timeout"
+        if ! sweep_run_phase_step phase2 wait "$phase_start" sweep_wait_completion "$session_name" "${AGENT_SWEEP_PHASE2_TIMEOUT:-600}" "$phase_deadline"; then
             return 1
         fi
 
@@ -32747,19 +32995,14 @@ RU_SWEEP_RESUME_CONTEXT_JSON_END
         fi
 
         phase_start=$(date +%s)
+        phase_deadline=$((phase_start + ${AGENT_SWEEP_PHASE3_TIMEOUT:-300}))
         log_activity_snapshot "$rp" "phase3" "start"
-        if ! sweep_send_prompt "$session_name" "$phase3_prompt" >/dev/null 2>&1; then
-            log_error "Failed to send Phase 3 prompt for $rn"
-            write_result "$rn" "phase3" "failed" 0 "send prompt failed" "$rp"
+        if ! sweep_run_phase_step phase3 send "$phase_start" sweep_send_prompt "$session_name" "$phase3_prompt" "$phase_deadline"; then
             return 1
         fi
 
         progress_update_phase "wait"
-        if ! sweep_wait_completion "$session_name" "${AGENT_SWEEP_PHASE3_TIMEOUT:-300}" >/dev/null 2>&1; then
-            phase_duration=$(( $(date +%s) - phase_start ))
-            log_error "Phase 3 timed out for $rn"
-            write_result "$rn" "phase3" "timeout" "$phase_duration" "" "$rp"
-            log_activity_snapshot "$rp" "phase3" "timeout"
+        if ! sweep_run_phase_step phase3 wait "$phase_start" sweep_wait_completion "$session_name" "${AGENT_SWEEP_PHASE3_TIMEOUT:-300}" "$phase_deadline"; then
             return 1
         fi
 

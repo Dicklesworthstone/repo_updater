@@ -181,6 +181,121 @@ MOCK
     log_test_pass "$test_name"
 }
 
+test_agent_sweep_native_rate_limit_recovery() {
+    local test_name="agent-sweep: native provider cooldown retains one planning turn and its deadline"
+    log_test_start "$test_name"
+    local mode scenario repo_dir before state_dir output rc expected
+    for mode in recover generic_error wrong_pane deadline; do
+        scenario=rate_limit_recover
+        case "$mode" in
+            generic_error) scenario=agent_error_native ;;
+            wrong_pane) scenario=rate_limit_wrong_pane ;;
+        esac
+        e2e_setup
+        e2e_create_mock_ntm "$scenario"
+        e2e_init_ru
+        repo_dir=$(create_dirty_repo testrepo)
+        before=$(git -C "$repo_dir" rev-parse HEAD)
+        e2e_add_repo example/testrepo
+        state_dir="$XDG_STATE_HOME/ru/agent-sweep"
+        export NTM_MOCK_ARGS_LOG="$E2E_TEMP_DIR/robot.calls"
+        local -a args=(agent-sweep --json)
+        [[ "$mode" != deadline ]] || args+=(--phase2-timeout=5)
+        rc=0
+        output=$("$E2E_RU_SCRIPT" "${args[@]}" 2> "$E2E_TEMP_DIR/sweep.stderr") || rc=$?
+        assert_equals 2 "$(grep -c '^--robot-send=' "$NTM_MOCK_ARGS_LOG")" "$mode submits understanding and commit planning exactly once each"
+        assert_contains "$(cat "$NTM_MOCK_ARGS_LOG")" '--condition=rate_limited' "$mode checks the native provider condition"
+        if [[ "$mode" == recover ]]; then
+            assert_equals 0 "$rc" "A native-confirmed provider cooldown completes the real Git workflow"
+            assert_equals 1 "$(git -C "$repo_dir" rev-list --count "$before..HEAD")" "Recovered planning creates exactly one intended commit"
+            assert_equals dirty "$(git -C "$repo_dir" show HEAD:modified.txt)" "Recovered planning commits the requested bytes"
+            assert_equals '' "$(git -C "$repo_dir" status --porcelain)" "Recovery leaves the intended work complete"
+            assert_equals 1 "$(printf '%s' "$output" | jq -r .data.summary.succeeded)" "The summary reports the completed workflow"
+            assert_contains "$(cat "$NTM_MOCK_ARGS_LOG")" '--condition=rate_limit_lifted' "Provider clearance is confirmed before accepting completion"
+            assert_true "[[ ! -f \"$state_dir/state.json\" ]]" "A completed workflow retires its checkpoint"
+        else
+            expected=AGENT_ERROR
+            [[ "$mode" != deadline ]] || expected=TIMEOUT
+            assert_equals 1 "$rc" "$mode remains a failed sweep"
+            assert_equals "$before" "$(git -C "$repo_dir" rev-parse HEAD)" "$mode creates no commit"
+            assert_equals dirty "$(cat "$repo_dir/modified.txt")" "$mode preserves the requested dirty bytes"
+            assert_equals interrupted "$(jq -r .status "$state_dir/state.json")" "$mode retains a resumable checkpoint"
+            assert_success "$mode reports the actual phase failure kind" jq -es --arg expected "$expected" \
+                'any(.[]; .action == "phase2" and .message == $expected)' "$state_dir/results.ndjson"
+            assert_not_contains "$(cat "$NTM_MOCK_ARGS_LOG")" '--condition=rate_limit_lifted' "$mode cannot start a recovery wait"
+            if [[ "$mode" != deadline ]]; then
+                assert_file_not_exists "$state_dir/backoff.state" "$mode never publishes an unconfirmed cooldown"
+            fi
+        fi
+        unset NTM_MOCK_ARGS_LOG
+        e2e_cleanup
+    done
+    log_test_pass "$test_name"
+}
+
+test_agent_sweep_serial_cooldown_interrupt() {
+    local test_name="agent-sweep: TERM interrupts a serial provider cooldown"
+    log_test_start "$test_name"
+    local stage
+    for stage in cooldown publishing; do
+    e2e_setup
+    e2e_create_mock_ntm rate_limit_recover
+    e2e_init_ru
+    local repo_dir before state_dir sweep_pid ready=false i rc=0 interrupted_at elapsed
+    repo_dir=$(create_dirty_repo testrepo)
+    before=$(git -C "$repo_dir" rev-parse HEAD)
+    e2e_add_repo example/testrepo
+    state_dir="$XDG_STATE_HOME/ru/agent-sweep"
+    export NTM_MOCK_ARGS_LOG="$E2E_TEMP_DIR/robot.calls"
+    if [[ "$stage" == publishing ]]; then
+        export BACKOFF_TEST_MV
+        BACKOFF_TEST_MV=$(command -v mv)
+        export BACKOFF_TEST_STATE="$state_dir/backoff.state" BACKOFF_TEST_ROOT="$E2E_TEMP_DIR"
+        cat > "$E2E_MOCK_BIN/mv" <<'BACKOFF_MV'
+#!/usr/bin/env bash
+"$BACKOFF_TEST_MV" "$@" || exit $?
+if [[ "${!#}" == "$BACKOFF_TEST_STATE" ]]; then
+    : > "$BACKOFF_TEST_ROOT/publishing"
+    limit=$((SECONDS + 10))
+    while [[ ! -f "$BACKOFF_TEST_ROOT/release-publication" && $SECONDS -lt $limit ]]; do sleep 0.05; done
+fi
+BACKOFF_MV
+        chmod +x "$E2E_MOCK_BIN/mv"
+    fi
+    # The short phase deadline also bounds the failing control: deferring
+    # TERM through the whole cooldown must fail the responsiveness assertion.
+    "$E2E_RU_SCRIPT" agent-sweep --phase2-timeout=12 > "$E2E_TEMP_DIR/sweep.stdout" 2> "$E2E_TEMP_DIR/sweep.stderr" &
+    sweep_pid=$!
+    for ((i=0; i<200; i++)); do
+        if [[ -s "$state_dir/backoff.state" &&
+              ( "$stage" != publishing || -f "$E2E_TEMP_DIR/publishing" ) ]]; then
+            ready=true
+            break
+        fi
+        kill -0 "$sweep_pid" 2>/dev/null || break
+        sleep 0.05
+    done
+    assert_equals true "$ready" "The serial workflow reaches its confirmed provider cooldown"
+    interrupted_at=$(date +%s)
+    kill -TERM "$sweep_pid" 2>/dev/null || true
+    [[ "$stage" != publishing ]] || : > "$E2E_TEMP_DIR/release-publication"
+    wait "$sweep_pid" || rc=$?
+    elapsed=$(( $(date +%s) - interrupted_at ))
+    assert_equals 5 "$rc" "TERM to the ru PID returns the interrupt status"
+    assert_true "[[ $elapsed -lt 5 ]]" "Serial cancellation does not wait through the provider cooldown"
+    assert_equals "$before" "$(git -C "$repo_dir" rev-parse HEAD)" "Cancellation creates no commit"
+    assert_equals dirty "$(cat "$repo_dir/modified.txt")" "Cancellation retains the requested work"
+    assert_equals 2 "$(grep -c '^--robot-send=' "$NTM_MOCK_ARGS_LOG")" "Cancellation sends no additional planning prompt"
+    assert_not_contains "$(cat "$NTM_MOCK_ARGS_LOG")" '--condition=rate_limit_lifted' "Cancellation starts no provider recovery wait"
+    assert_equals interrupted "$(jq -r .status "$state_dir/state.json")" "The interrupted serial run remains resumable"
+    assert_true "[[ ! -d \"$state_dir/instance.lock\" ]]" "The serial interrupt releases the instance lock after cleanup"
+    assert_true "[[ ! -d \"$state_dir/locks/backoff.lock\" ]]" "$stage cancellation releases the owned provider cooldown lock"
+    unset NTM_MOCK_ARGS_LOG BACKOFF_TEST_MV BACKOFF_TEST_STATE BACKOFF_TEST_ROOT
+    e2e_cleanup
+    done
+    log_test_pass "$test_name"
+}
+
 test_agent_sweep_failed_commit_receipt_is_never_replayed() {
     local test_name="agent-sweep: interrupted receipt writes fence clean and dirty commit retries"
     log_test_start "$test_name"
@@ -1217,6 +1332,8 @@ setup_cleanup_trap
 run_test test_agent_sweep_dry_run_lists_repo
 run_test test_agent_sweep_delivers_large_context_once_per_phase
 run_test test_agent_sweep_rejects_unconfirmed_robot_operations
+run_test test_agent_sweep_native_rate_limit_recovery
+run_test test_agent_sweep_serial_cooldown_interrupt
 run_test test_agent_sweep_failed_commit_receipt_is_never_replayed
 run_test test_agent_sweep_failed_hooks_are_never_replayed
 run_test test_agent_sweep_json_dry_run
