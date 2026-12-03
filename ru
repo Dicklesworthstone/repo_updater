@@ -338,36 +338,100 @@ _set_out_array() {
 # Bash noclobber provides the exclusive admission check independently.
 #------------------------------------------------------------------------------
 
+dir_lock_lifecycle_release() {
+    local _dlr_guard="$1" _dlr_expected="${2:-}"
+    local _dlr_caller="${BASHPID:-$$}" _dlr_record _dlr_pid _dlr_token
+    [[ -d "$_dlr_guard" && ! -L "$_dlr_guard" && ! -L "$_dlr_guard/owner" ]] || return 1
+    IFS= read -r _dlr_record 2>/dev/null < "$_dlr_guard/owner" || return 1
+    [[ "$_dlr_record" =~ ^([1-9][0-9]*)\ ([a-zA-Z0-9]{12})$ ]] || return 1
+    _dlr_pid="${BASH_REMATCH[1]}"
+    _dlr_token="${BASH_REMATCH[2]}"
+    if [[ -n "$_dlr_expected" ]]; then
+        [[ "$_dlr_record" == "$_dlr_expected" && "$_dlr_pid" == "$_dlr_caller" ]] || return 1
+    elif kill -0 "$_dlr_pid" 2>/dev/null; then
+        return 1
+    fi
+    (
+        # Relative removal stays on this inode if another stale cleaner removes
+        # the old directory and a new holder publishes the same pathname.
+        cd -- "$_dlr_guard" 2>/dev/null || exit 1
+        local _dlr_current
+        [[ -f owner && ! -L owner ]] || exit 1
+        IFS= read -r _dlr_current < owner || exit 1
+        [[ "$_dlr_current" == "$_dlr_record" ]] || exit 1
+        [[ -n "$_dlr_expected" ]] || ! kill -0 "$_dlr_pid" 2>/dev/null || exit 1
+        rm -f -- owner
+    ) || return 1
+    # Every new guard starts nonempty, so a delayed rmdir cannot remove it.
+    # Never recurse, follow a symlink, or remove an unidentifiable legacy file.
+    rmdir -- "$_dlr_guard" 2>/dev/null || true
+    rmdir -- "${_dlr_guard}.claim.${_dlr_token}" 2>/dev/null || true
+}
+
+dir_lock_lifecycle_try_acquire() {
+    local _dla_guard="$1" _dla_out="$2"
+    local _dla_parent _dla_name _dla_stage _dla_record _dla_actual
+    [[ ! -L "$_dla_guard" ]] || return 1
+    [[ ! -e "$_dla_guard" || -d "$_dla_guard" ]] || return 1
+    if [[ -d "$_dla_guard" ]]; then
+        dir_lock_lifecycle_release "$_dla_guard" || true
+    fi
+    _dla_parent="${_dla_guard%/*}"
+    [[ "$_dla_parent" != "$_dla_guard" ]] || _dla_parent=.
+    _dla_name="${_dla_guard##*/}"
+    _dla_stage=$(mktemp -d "${_dla_guard}.claim.XXXXXXXXXXXX") || return 1
+    _dla_record="${BASHPID:-$$} ${_dla_stage##*.claim.}"
+    if mkdir -- "$_dla_stage/$_dla_name" &&
+       printf '%s\n' "$_dla_record" > "$_dla_stage/$_dla_name/owner" &&
+       mv -f -- "$_dla_stage/$_dla_name" "$_dla_parent/" 2>/dev/null &&
+       [[ -d "$_dla_guard" && ! -L "$_dla_guard" && -f "$_dla_guard/owner" && ! -L "$_dla_guard/owner" ]] &&
+       IFS= read -r _dla_actual < "$_dla_guard/owner" &&
+       [[ "$_dla_actual" == "$_dla_record" ]]; then
+        # The complete nonempty directory is renamed within one filesystem.
+        # A live nonempty guard cannot be replaced. The empty staging directory
+        # reserves this token until release, including after a forced kill.
+        printf -v "$_dla_out" '%s' "$_dla_record"
+        return 0
+    fi
+    rm -f -- "$_dla_stage/$_dla_name/owner" 2>/dev/null
+    rmdir -- "$_dla_stage/$_dla_name" "$_dla_stage" 2>/dev/null || true
+    return 1
+}
+
 dir_lock_try_acquire() {
     local lock_dir="$1"
     local owner_pid="${BASHPID:-$$}"
     local lifecycle_guard="${lock_dir}.lifecycle"
+    [[ ! -L "$lock_dir" && ! -L "$lock_dir/owner" ]] || return 1
     (
+        local lifecycle_owner=""
         set -o noclobber
-        : > "$lifecycle_guard" 2>/dev/null || exit 1
+        dir_lock_lifecycle_try_acquire "$lifecycle_guard" lifecycle_owner || exit 1
         # Also removed explicitly; see dir_lock_release.
-        trap 'rm -f -- "$lifecycle_guard"' EXIT
+        trap 'dir_lock_lifecycle_release "$lifecycle_guard" "$lifecycle_owner"' EXIT
         local acquire_rc=0
-        if mkdir "$lock_dir" 2>/dev/null; then
+        if [[ ! -e "$lock_dir" && ! -L "$lock_dir" ]] && mkdir "$lock_dir" 2>/dev/null; then
             printf '%s\n' "$owner_pid" > "$lock_dir/owner" 2>/dev/null || acquire_rc=$?
         else
             acquire_rc=1
         fi
-        rm -f -- "$lifecycle_guard"
+        dir_lock_lifecycle_release "$lifecycle_guard" "$lifecycle_owner" || true
         exit "$acquire_rc"
     ) 2>/dev/null
 }
 
 dir_lock_release() {
     local lock_dir="$1"
+    [[ "$lock_dir" == /* ]] || lock_dir="$PWD/$lock_dir"
     local caller_pid="${BASHPID:-$$}" lifecycle_guard="${lock_dir}.lifecycle"
+    [[ ! -L "$lock_dir" && ! -L "$lock_dir/owner" ]] || return 1
     # Serialize stale-owner reclamation with every acquisition. Otherwise a
     # delayed stale release could unlink a newer live holder's owner file.
     (
-        local attempt owner_pid acquired=false
+        local attempt lifecycle_owner="" acquired=false
         set -o noclobber
         for ((attempt=0; attempt<300; attempt++)); do
-            if { : > "$lifecycle_guard"; } 2>/dev/null; then
+            if dir_lock_lifecycle_try_acquire "$lifecycle_guard" lifecycle_owner; then
                 acquired=true
                 break
             fi
@@ -378,19 +442,26 @@ dir_lock_release() {
         # started inside the caller's EXIT trap (a sweep releasing its lock on
         # exit) never runs its own EXIT trap, and the leftover guard made every
         # later acquisition report another running instance.
-        trap 'rm -f -- "$lifecycle_guard"' EXIT
-        local release_rc=0
-        if [[ -e "$lock_dir/owner" ]]; then
-            if ! IFS= read -r owner_pid < "$lock_dir/owner" || [[ ! "$owner_pid" =~ ^[1-9][0-9]*$ ]]; then
+        trap 'dir_lock_lifecycle_release "$lifecycle_guard" "$lifecycle_owner"' EXIT
+        local release_rc=0 owner_pid
+        if [[ -e "$lock_dir/owner" || -L "$lock_dir/owner" ]]; then
+            # Bind the inode in the guard-owning process itself. If it dies,
+            # a surviving rm child already has this cwd and cannot later bind
+            # a replacement lock acquired by the same caller PID.
+            if [[ -L "$lock_dir" ]] || ! cd -- "$lock_dir" 2>/dev/null; then
+                release_rc=1
+            elif [[ ! -f owner || -L owner ]] ||
+                 ! IFS= read -r owner_pid < owner || [[ ! "$owner_pid" =~ ^[1-9][0-9]*$ ]]; then
                 release_rc=1
             elif [[ "$owner_pid" != "$caller_pid" ]] && kill -0 "$owner_pid" 2>/dev/null; then
                 release_rc=1
-            elif ! rm -f "$lock_dir/owner" 2>/dev/null; then
+            elif ! rm -f -- owner; then
                 release_rc=1
             fi
+            cd / || exit 1
         fi
         [[ $release_rc -ne 0 ]] || rmdir "$lock_dir" 2>/dev/null || true
-        rm -f -- "$lifecycle_guard"
+        dir_lock_lifecycle_release "$lifecycle_guard" "$lifecycle_owner" || true
         exit "$release_rc"
     )
 }
@@ -4929,7 +5000,7 @@ run_dep_update_transactions() {
     (
     local repo="$1" plan="$2" test_command="$3" timeout_seconds="$4" agent="$5" no_push="$6" max_attempts="$7"
     local inherited_deadline="${8:-}"
-    local started=$SECONDS deadline count requests evidence head ref initial_head common lock target=null npm_lock=""
+    local started=$SECONDS deadline count requests evidence head ref initial_head common lock lock_owner lock_cleanup target=null npm_lock=""
     local status=success result_exit=0 publication=not_requested error="" error_code=repository_preflight_failed records='[]' updated_count=0
     local request ordinal=0 attempt candidate_repo prompt single_plan session session_exit remaining candidate record dep_status operation_exit
     local dep_update_python_context="" dep_update_yarn_context=""
@@ -4983,11 +5054,20 @@ run_dep_update_transactions() {
     else
         [[ "$common" == /* ]] || common="$repo/$common"
         lock="$common/ru-dep-update.lock"
-        if ! mkdir "$lock"; then
+        # Transactions and publication retries share the same owned lock.
+        # Anonymous legacy directories are not evidence of a dead owner.
+        if [[ -f "$lock/owner" ]] && IFS= read -r lock_owner < "$lock/owner" &&
+           [[ "$lock_owner" =~ ^[1-9][0-9]*$ ]] && ! kill -0 "$lock_owner" 2>/dev/null; then
+            dir_lock_release "$lock" || true
+        fi
+        if ! dir_lock_try_acquire "$lock"; then
             error='Another dependency update owns this repository, or its ownership lock needs inspection'
         else
             # Remove only the empty lock acquired by this process; never steal.
-            trap 'rmdir "$lock" 2>/dev/null || true' EXIT
+            printf -v lock_cleanup 'dir_lock_release %q' "$lock"
+            # Freeze this invocation's path before the EXIT trap runs.
+            # shellcheck disable=SC2064
+            trap "$lock_cleanup" EXIT
         fi
     fi
     # The isolated clone omits ignored files. Check the original checkout's

@@ -36,16 +36,10 @@ cleanup() {
 extract_functions() {
     local ru_path="$SCRIPT_DIR/../ru"
 
-    # Copy test stubs (provides logging, json_escape, dedupe_repos, etc.)
-    cp "$SCRIPT_DIR/test_stubs.sh" "$TEST_TEMP/test_env.sh"
-
-    # Extract functions using awk
-    awk '/^parse_repo_spec\(\)/,/^}$/' "$ru_path" >> "$TEST_TEMP/test_env.sh"
-    awk '/^parse_repo_url\(\)/,/^}$/' "$ru_path" >> "$TEST_TEMP/test_env.sh"
-    awk '/^resolve_repo_spec\(\)/,/^}$/' "$ru_path" >> "$TEST_TEMP/test_env.sh"
-    awk '/^load_repo_list\(\)/,/^}$/' "$ru_path" >> "$TEST_TEMP/test_env.sh"
-    awk '/^get_all_repos\(\)/,/^}$/' "$ru_path" >> "$TEST_TEMP/test_env.sh"
-    awk '/^get_dirty_repos\(\)/,/^}$/' "$ru_path" >> "$TEST_TEMP/test_env.sh"
+    # Exercise the shipped runtime and its complete helper graph. The former
+    # extraction omitted run_with_input and returned an infrastructure error
+    # before any real repository could be inspected.
+    cp "$ru_path" "$TEST_TEMP/test_env.sh"
 }
 
 #------------------------------------------------------------------------------

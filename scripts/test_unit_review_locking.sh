@@ -400,11 +400,12 @@ test_lock_release_from_exit_trap_leaves_no_guard() {
     # leaves the lifecycle guard behind. This discriminates only when the
     # suite's bash is older than 5.
     rc=0
-    bash -c "$(declare -f dir_lock_try_acquire dir_lock_release)
+    bash -c "$(declare -f dir_lock_lifecycle_release dir_lock_lifecycle_try_acquire dir_lock_try_acquire dir_lock_release)
         dir_lock_try_acquire '$lock' || exit 9
         trap \"dir_lock_release '$lock'\" EXIT" || rc=$?
     assert_equals 0 "$rc" "The child shell acquires the lock"
     assert_file_not_exists "$lock.lifecycle" "No lifecycle guard is left behind"
+    assert_dir_not_exists "$lock.lifecycle" "No lifecycle guard directory is left behind"
     assert_dir_not_exists "$lock" "The lock directory is released"
     if dir_lock_try_acquire "$lock"; then
         pass "The lock can be acquired again"
@@ -413,6 +414,278 @@ test_lock_release_from_exit_trap_leaves_no_guard() {
         fail "The lock can be acquired again"
     fi
     log_test_pass "$test_name"
+}
+
+wait_for_lock_test_file() {
+    local path="$1" deadline=$((SECONDS + 5))
+    while [[ ! -f "$path" ]] && (( SECONDS < deadline )); do sleep 0.02; done
+    [[ -f "$path" ]]
+}
+
+test_lock_acquisition_recovers_after_guard_owner_is_killed() {
+    local test_env lock worker holder
+    test_env=$(create_test_env)
+    lock="$test_env/killed-acquire.lock"
+    (
+        mkdir() {
+            if [[ "$*" == "$lock" ]]; then
+                printf '%s\n' "$BASHPID" > "$test_env/acquire.entered"
+                local deadline=$((SECONDS + 10))
+                while (( SECONDS < deadline )); do sleep 0.02; done
+                return 1
+            fi
+            command mkdir "$@"
+        }
+        dir_lock_try_acquire "$lock"
+    ) &
+    worker=$!
+    if ! wait_for_lock_test_file "$test_env/acquire.entered"; then
+        wait "$worker" 2>/dev/null || true
+        fail "An interrupted acquisition reaches the real guarded critical section"
+        return 1
+    fi
+    pass "An interrupted acquisition reaches the real guarded critical section"
+    IFS= read -r holder < "$test_env/acquire.entered"
+    kill -KILL "$holder"
+    wait "$worker" 2>/dev/null || true
+    assert_success "SIGKILL cannot permanently orphan the acquisition guard" dir_lock_try_acquire "$lock"
+    if [[ -f "$lock/owner" ]]; then dir_lock_release "$lock" || return 1; fi
+}
+
+test_lock_delayed_release_preserves_same_pid_reacquisition() {
+    local test_env lock actor paused_pid guard_record guard_pid original_owner rc=0
+    test_env=$(create_test_env)
+    lock="$test_env/reacquired.lock"
+    (
+        local delayed_child=false
+        dir_lock_try_acquire "$lock" || exit 1
+        cd() {
+            if [[ "$*" == "-- $lock" && ! -f "$test_env/cd.entered" ]]; then
+                delayed_child=true
+                printf '%s\n' "$BASHPID" > "$test_env/cd.entered"
+                local deadline=$((SECONDS + 10))
+                while [[ ! -f "$test_env/cd.resume" ]] && (( SECONDS < deadline )); do sleep 0.02; done
+            fi
+            builtin cd "$@" || return 1
+        }
+        rm() {
+            command rm "$@"
+            local result=$?
+            if [[ "$delayed_child" == true && "$PWD" == "$lock" && "$*" == "-f -- owner" ]]; then
+                : > "$test_env/delayed.finished"
+            fi
+            return "$result"
+        }
+        dir_lock_release "$lock" || true
+        # After its interrupted cleanup, the same live caller releases and
+        # reacquires. A delayed child must not mistake its PID for old authority.
+        dir_lock_release "$lock" || exit 1
+        dir_lock_try_acquire "$lock" || exit 1
+        printf '%s\n' "$BASHPID" > "$test_env/reacquired"
+        local deadline=$((SECONDS + 10))
+        while [[ ! -f "$test_env/actor.finish" ]] && (( SECONDS < deadline )); do sleep 0.02; done
+        dir_lock_release "$lock"
+    ) &
+    actor=$!
+    if ! wait_for_lock_test_file "$test_env/cd.entered"; then
+        : > "$test_env/cd.resume"
+        : > "$test_env/actor.finish"
+        wait "$actor" 2>/dev/null || true
+        fail "Main owner cleanup reaches the directory-binding barrier"
+        return 1
+    fi
+    pass "Main owner cleanup reaches the directory-binding barrier"
+    IFS= read -r paused_pid < "$test_env/cd.entered"
+    IFS= read -r guard_record < "$lock.lifecycle/owner"
+    guard_pid="${guard_record%% *}"
+    original_owner=$(cat "$lock/owner")
+    kill -KILL "$guard_pid"
+    assert_success "The original live caller can recover and reacquire" wait_for_lock_test_file "$test_env/reacquired"
+    assert_equals "$original_owner" "$(cat "$test_env/reacquired")" "Reacquisition exercises the same main owner PID"
+    : > "$test_env/cd.resume"
+    if [[ "$paused_pid" != "$guard_pid" ]]; then
+        assert_success "A surviving delayed child drains before checking ownership" wait_for_lock_test_file "$test_env/delayed.finished"
+    fi
+    assert_equals "$original_owner" "$(cat "$lock/owner" 2>/dev/null)" "A delayed release cannot erase the same caller's new lock"
+    : > "$test_env/actor.finish"
+    wait "$actor" 2>/dev/null || rc=$?
+    assert_equals 0 "$rc" "The original caller can release its replacement lock"
+}
+
+test_lock_lifecycle_forced_kill_preserves_live_holder() {
+    local test_env lock guard worker guard_record guard_pid survivor_record survivor_token=""
+    test_env=$(create_test_env)
+    lock="$test_env/live.lock"
+    guard="$lock.lifecycle"
+    dir_lock_try_acquire "$lock" || return 1
+    local original_owner
+    original_owner=$(cat "$lock/owner")
+    (
+        # Pause the real release after its guard is published, inside cleanup.
+        # Killing only the guard owner also leaves this rm child to drain later.
+        rm() {
+            if [[ "$PWD" == "$guard" && "$*" == "-f -- owner" ]]; then
+                printf '%s\n' "$BASHPID" > "$test_env/cleanup.entered"
+                local deadline=$((SECONDS + 10))
+                while [[ ! -f "$test_env/cleanup.resume" ]] && (( SECONDS < deadline )); do sleep 0.02; done
+                command rm "$@"
+                : > "$test_env/cleanup.finished"
+            else
+                command rm "$@"
+            fi
+        }
+        dir_lock_release "$lock"
+    ) &
+    worker=$!
+    if ! wait_for_lock_test_file "$test_env/cleanup.entered"; then
+        : > "$test_env/cleanup.resume"
+        wait "$worker" 2>/dev/null || true
+        fail "The real lifecycle cleanup reaches the forced-kill barrier"
+        return 1
+    fi
+    pass "The real lifecycle cleanup reaches the forced-kill barrier"
+    IFS= read -r guard_record < "$guard/owner"
+    guard_pid="${guard_record%% *}"
+    assert_not_equals "$original_owner" "$guard_pid" "The guard identifies its actual critical-section process"
+    kill -KILL "$guard_pid"
+    wait "$worker" 2>/dev/null || true
+    if dir_lock_try_acquire "$lock"; then
+        fail "Crash recovery must not admit a second live main-lock owner"
+    else
+        pass "Crash recovery preserves the admitted live main-lock owner"
+    fi
+    assert_equals "$original_owner" "$(cat "$lock/owner")" "Forced cleanup interruption cannot erase the live owner"
+    dir_lock_lifecycle_try_acquire "$guard" survivor_token || return 1
+    survivor_record=$(cat "$guard/owner")
+    : > "$test_env/cleanup.resume"
+    assert_success "The orphaned cleanup child drains" wait_for_lock_test_file "$test_env/cleanup.finished"
+    assert_equals "$survivor_record" "$(cat "$guard/owner")" "The orphaned rm cannot remove a replacement lifecycle owner"
+    dir_lock_lifecycle_release "$guard" "$survivor_token" || return 1
+    dir_lock_release "$lock" || return 1
+    assert_success "A legitimate acquisition succeeds after forced interruption" dir_lock_try_acquire "$lock"
+    dir_lock_release "$lock" || return 1
+    assert_equals "" "$(compgen -G "$guard.claim.*")" "Normal cleanup reclaims every owned staging reservation"
+}
+
+test_lock_lifecycle_stale_cleaner_cannot_release_new_guard() {
+    local test_env guard worker initial token="" replacement
+    test_env=$(create_test_env)
+    guard="$test_env/reclaimed.lock.lifecycle"
+    # A real exited owner leaves complete, attributable stale guard evidence.
+    ( local held=""; dir_lock_lifecycle_try_acquire "$guard" held ) &
+    worker=$!
+    wait "$worker" || return 1
+    initial=$(cat "$guard/owner")
+    (
+        rm() {
+            if [[ "$PWD" == "$guard" && "$*" == "-f -- owner" ]]; then
+                : > "$test_env/stale.entered"
+                local deadline=$((SECONDS + 10))
+                while [[ ! -f "$test_env/stale.resume" ]] && (( SECONDS < deadline )); do sleep 0.02; done
+            fi
+            command rm "$@"
+        }
+        dir_lock_lifecycle_release "$guard"
+    ) &
+    worker=$!
+    if ! wait_for_lock_test_file "$test_env/stale.entered"; then
+        : > "$test_env/stale.resume"
+        wait "$worker" 2>/dev/null || true
+        fail "The delayed stale cleaner binds the original guard inode"
+        return 1
+    fi
+    pass "The delayed stale cleaner binds the original guard inode"
+    assert_success "Another cleaner can reclaim a dead owner and acquire" dir_lock_lifecycle_try_acquire "$guard" token
+    replacement=$(cat "$guard/owner")
+    assert_not_equals "$initial" "$replacement" "The replacement guard has a different complete identity"
+    : > "$test_env/stale.resume"
+    wait "$worker" || return 1
+    assert_equals "$replacement" "$(cat "$guard/owner")" "Delayed unlink and rmdir preserve the newer live guard"
+    local contender=""
+    if dir_lock_lifecycle_try_acquire "$guard" contender; then
+        fail "A live nonempty lifecycle guard cannot be replaced"
+    else
+        pass "A live nonempty lifecycle guard excludes a second claimant"
+    fi
+    assert_equals "$replacement" "$(cat "$guard/owner")" "Refused contention preserves the exact owner token"
+    dir_lock_lifecycle_release "$guard" "$token" || return 1
+    assert_dir_not_exists "$guard" "The replacement owner can release normally"
+    assert_equals "" "$(compgen -G "$guard.claim.*")" "Stale and unsuccessful staging reservations are reclaimed"
+}
+
+test_lock_lifecycle_refuses_unowned_and_false_success() {
+    local test_env guard token="" rc=0
+    test_env=$(create_test_env)
+    guard="$test_env/legacy.lock.lifecycle"
+    : > "$guard"
+    if dir_lock_lifecycle_try_acquire "$guard" token; then
+        fail "An anonymous legacy guard cannot be reclaimed without ownership evidence"
+    else
+        pass "An anonymous legacy guard is preserved"
+    fi
+    assert_file_exists "$guard" "A legacy guard file is never unlinked"
+    rm -f -- "$guard"
+    mkdir "$test_env/external"
+    printf 'external owner\n' > "$test_env/external/owner"
+    ln -s "$test_env/external" "$guard"
+    if dir_lock_lifecycle_try_acquire "$guard" token; then
+        fail "A lifecycle symlink cannot redirect admission"
+    else
+        pass "A lifecycle symlink is refused"
+    fi
+    assert_equals "external owner" "$(cat "$test_env/external/owner")" "Symlink refusal preserves unrelated content"
+    rm -f -- "$guard"
+    (
+        # Return status alone must never grant admission without publication.
+        mv() { return 0; }
+        dir_lock_lifecycle_try_acquire "$guard" token
+    ) || rc=$?
+    assert_not_equals 0 "$rc" "False-success mv cannot grant a lifecycle lock"
+    assert_dir_not_exists "$guard" "Refused publication leaves no claimed guard"
+    assert_equals "" "$(compgen -G "$guard.claim.*")" "Failed publication cleans up its own candidate"
+
+    local main_lock="$test_env/main.lock" original_owner
+    printf '%s\n' "$BASHPID" > "$test_env/external/owner"
+    original_owner=$(cat "$test_env/external/owner")
+    ln -s "$test_env/external" "$main_lock"
+    if dir_lock_release "$main_lock"; then
+        fail "A main-lock symlink cannot redirect owner cleanup"
+    else
+        pass "A main-lock symlink is refused during release"
+    fi
+    if dir_lock_try_acquire "$main_lock"; then
+        fail "A main-lock symlink cannot redirect admission"
+    else
+        pass "A main-lock symlink is refused during acquisition"
+    fi
+    assert_equals "$original_owner" "$(cat "$test_env/external/owner")" "Main-lock symlink refusal preserves external owner bytes"
+    rm -f -- "$main_lock"
+    mkdir "$main_lock"
+    ln -s "$test_env/external/owner" "$main_lock/owner"
+    if dir_lock_release "$main_lock"; then
+        fail "An owner-file symlink cannot redirect cleanup"
+    else
+        pass "An owner-file symlink is refused during release"
+    fi
+    if dir_lock_try_acquire "$main_lock"; then
+        fail "An owner-file symlink cannot redirect admission"
+    else
+        pass "An owner-file symlink is refused during acquisition"
+    fi
+    assert_equals "$original_owner" "$(cat "$test_env/external/owner")" "Owner symlink refusal preserves external bytes"
+    local empty_lock="$test_env/anonymous.lock"
+    mkdir "$empty_lock"
+    rc=0
+    (
+        mkdir() {
+            [[ "$*" != "$empty_lock" ]] || return 0
+            command mkdir "$@"
+        }
+        dir_lock_try_acquire "$empty_lock"
+    ) || rc=$?
+    assert_not_equals 0 "$rc" "False mkdir success cannot reuse an anonymous existing lock inode"
+    assert_dir_exists "$empty_lock" "An anonymous existing lock directory is preserved"
+    assert_file_not_exists "$empty_lock/owner" "Refused admission cannot claim an anonymous live holder"
 }
 
 test_lock_acquire_release_cycle() {
@@ -554,6 +827,11 @@ run_test test_check_stale_lock_valid_lock
 # Concurrent access tests
 run_test test_acquire_review_lock_fails_when_held
 run_test test_lock_release_from_exit_trap_leaves_no_guard
+run_test test_lock_acquisition_recovers_after_guard_owner_is_killed
+run_test test_lock_delayed_release_preserves_same_pid_reacquisition
+run_test test_lock_lifecycle_forced_kill_preserves_live_holder
+run_test test_lock_lifecycle_stale_cleaner_cannot_release_new_guard
+run_test test_lock_lifecycle_refuses_unowned_and_false_success
 run_test test_lock_acquire_release_cycle
 
 # Lock info content tests
