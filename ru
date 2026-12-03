@@ -18919,10 +18919,15 @@ detect_external_prompt() {
         'npm login'
         'Enter OTP'
         'Two-factor authentication'
+        'Enter.*token'
+        'API key'
+        'verification code'
+        'recovery code'
+        'PIN:'
     )
 
     for pattern in "${patterns[@]}"; do
-        if echo "$output" | grep -qE "$pattern"; then
+        if echo "$output" | grep -qiE "$pattern"; then
             echo "$pattern"
             return 0
         fi
@@ -19633,6 +19638,14 @@ handle_waiting_session() {
     if [[ "$reason" == "ask_user_question" || "$reason" == "agent_question_text" ]]; then
         if declare -f queue_question &>/dev/null; then
             queue_question "$session_id" "$wait_info" "$repo_id" || return $?
+        fi
+    elif [[ "$reason" == "external_prompt" ]]; then
+        # A historical terminal message cannot authorize a reply to the
+        # current foreground program. Bind the queue item to a fresh live
+        # prompt and the owned NTM pane; other drivers keep their own protocol.
+        local external_info
+        if external_info=$(ntm_review_external_wait_info "$session_id"); then
+            queue_question "$session_id" "$external_info" "$repo_id" || return $?
         fi
     fi
 
@@ -22189,6 +22202,100 @@ ntm_driver_send_to_session() {
     )
 }
 
+# Inspect a live external prompt without retaining terminal history or secrets.
+# Only explicit yes/no confirmations can be answered through ru. Credential,
+# editor and conflict prompts require direct input in the owned terminal.
+ntm_review_external_wait_info() {
+    local session_id="$1" wt_path state_file owned current observation output prompt_line
+    [[ "${REVIEW_INTERRUPTED:-false}" != true ]] || return 5
+    wt_path=$(get_worktree_for_session "$session_id" 2>/dev/null) || return 1
+    state_file="$wt_path/.ru/session.state"
+    [[ -n "$wt_path" && -f "$state_file" && ! -L "$wt_path/.ru" && ! -L "$state_file" ]] || return 1
+    owned=$(jq -ce --arg sid "$session_id" --arg wt "$wt_path" '
+        select(.driver == "ntm" and .session_id == $sid and .worktree == $wt and
+               .request_delivered == true and (.completion_token | type == "string" and length > 0)) |
+        {session_id,worktree,pane_id,pane_uid,tmux_session_id,completion_token}
+    ' "$state_file") || return 1
+    observation=$(ntm_driver_get_session_state "$session_id") || return 1
+    printf '%s' "$observation" | jq -e '.state == "waiting"' >/dev/null || return 1
+    output=$(get_session_recent_output "$session_id") || return 1
+    prompt_line=$(printf '%s\n' "$output" | awk 'NF {line=$0} END {print line}')
+    [[ -n "$prompt_line" ]] && detect_external_prompt "$prompt_line" >/dev/null || return 1
+
+    local reply_mode=terminal prompt options='[]' binding digest source_id attach_command
+    local confirmation_pattern='\(yes/no(/\[fingerprint\])?\)[?:]?[[:space:]]*$'
+    if ! printf '%s' "$prompt_line" | LC_ALL=C grep -q '[[:cntrl:]]' &&
+       ! printf '%s' "$prompt_line" | grep -qiE 'password|passphrase|token|credential|auth|otp|two.factor|verification code|recovery code|api key|pin:' &&
+       printf '%s' "$prompt_line" | grep -qiE "$confirmation_pattern"; then
+        reply_mode=literal
+        prompt="$prompt_line"
+        options='["yes","no"]'
+    else
+        printf -v attach_command 'tmux attach-session -t %q' "=$session_id"
+        prompt="External prompt requires direct terminal input. Attach with $attach_command; select pane $(printf '%s' "$owned" | jq -r '.pane_id + " (" + .pane_uid + ")"'). Enter sensitive responses there, then use Skip to dismiss this reminder."
+    fi
+    digest=$(printf '%s' "$output" | git hash-object --stdin) || return 1
+    binding=$(printf '%s' "$owned" | jq -cS --arg digest "$digest" '. + {output_digest:$digest}') || return 1
+    source_id=$(printf '%s' "$binding" | git hash-object --stdin) || return 1
+    current=$(jq -c '{session_id,worktree,pane_id,pane_uid,tmux_session_id,completion_token}' "$state_file") || return 1
+    [[ "$current" == "$owned" && "${REVIEW_INTERRUPTED:-false}" != true ]] || return 1
+    jq -cn --arg id "external-$source_id" --arg prompt "$prompt" --arg mode "$reply_mode" \
+        --argjson binding "$binding" --argjson options "$options" \
+        '{id:$id,reason:"external_prompt",context:$prompt,options:$options,
+          reply_mode:$mode,external_binding:$binding}'
+}
+
+# Deliver a terminal confirmation as literal input, without starting another
+# agent turn or changing its completion token. Share the ordinary reply lock.
+ntm_driver_send_external_reply() {
+    (
+        local session_id="$1" answer="$2" question_json="$3"
+        local wt_path reply_lock current pane_id pane_uid question_id source_id pending
+        [[ "${REVIEW_INTERRUPTED:-false}" != true ]] || return 5
+        case "$answer" in yes|no) ;; *) log_error "External confirmations accept only yes or no; use the terminal for other input"; return 1 ;; esac
+        wt_path=$(get_worktree_for_session "$session_id" 2>/dev/null) || return 1
+        [[ -n "$wt_path" && -d "$wt_path/.ru" && ! -L "$wt_path/.ru" ]] || return 1
+        reply_lock="$wt_path/.ru/session.reply.lock"
+        [[ ! -L "$reply_lock" && ! -L "$reply_lock/owner" ]] || return 1
+        dir_lock_try_acquire "$reply_lock" || return 1
+        trap 'dir_lock_release "$reply_lock" >/dev/null 2>&1' EXIT
+
+        current=$(ntm_review_external_wait_info "$session_id") || return $?
+        if ! printf '%s\n%s\n' "$question_json" "$current" | jq -es --arg sid "$session_id" '
+            length == 2 and .[0].session_id == $sid and
+            .[0].reason == "external_prompt" and .[0].reply_mode == "literal" and .[1].reply_mode == "literal" and
+            .[0].source_id == .[1].id and .[0].external_binding == .[1].external_binding
+        ' >/dev/null; then
+            log_error "External prompt or session changed; answer was not sent"
+            return 1
+        fi
+        question_id=$(printf '%s' "$question_json" | jq -er '.id') || return 1
+        source_id=$(printf '%s' "$current" | jq -er '.id') || return 1
+        pending=$(load_questions_queue) || return 1
+        printf '%s' "$pending" | jq -e --arg id "$question_id" --arg sid "$session_id" --arg source "$source_id" '
+            any(.[]; .id == $id and .session_id == $sid and .source_id == $source and
+                (.status == "pending" or .status == "snoozed"))
+        ' >/dev/null || return 1
+        pane_id=$(printf '%s' "$current" | jq -er '.external_binding.pane_id') || return 1
+        pane_uid=$(printf '%s' "$current" | jq -er '.external_binding.pane_uid') || return 1
+        [[ "${REVIEW_INTERRUPTED:-false}" != true ]] || return 5
+        ntm_review_resolve_activity_pane "$session_id" "$pane_id" >/dev/null || return 1
+        ntm_send_prompt "$session_id" "$answer" "$pane_uid" >/dev/null || return $?
+        # Recheck ownership after transport confirmation as with ordinary
+        # replies; a reused session name must never earn answer credit.
+        ntm_review_resolve_activity_pane "$session_id" "$pane_id" >/dev/null || return 1
+        local state_file="$wt_path/.ru/session.state"
+        printf '%s' "$current" | jq -e --slurpfile state "$state_file" '
+            .external_binding as $bound | $state[0] |
+            .request_delivered == true and .completion_token == $bound.completion_token and
+            .session_id == $bound.session_id and .pane_uid == $bound.pane_uid and .tmux_session_id == $bound.tmux_session_id
+        ' >/dev/null || return 1
+        # Keep acknowledgment inside the reply lock so concurrent UI clients
+        # cannot resubmit the same still-visible terminal confirmation.
+        mark_question_answered "$question_id" "$answer"
+    )
+}
+
 # Map ntm activity state to unified state
 ntm_map_state() {
     local ntm_state="$1"
@@ -22923,7 +23030,54 @@ load_questions_queue() {
 
     local content
     content=$(cat "$questions_file" 2>/dev/null || echo "")
-    normalize_questions_json "$content"
+    local questions
+    questions=$(normalize_questions_json "$content") || return 1
+    if printf '%s' "$questions" | jq -e 'any(.[]; .reason == "external_prompt" and
+        (.status == "pending" or .status == "snoozed"))' >/dev/null 2>&1; then
+        refresh_external_questions "$questions"
+    else
+        printf '%s\n' "$questions"
+    fi
+}
+
+# Called under the shared state lock. Only retire still-pending external
+# entries, retaining concurrent answers and unrelated newly queued questions.
+retire_external_questions_locked() {
+    local stale_ids="$1" questions_file payload
+    questions_file=$(get_questions_file)
+    payload=$(jq --argjson stale "$stale_ids" '
+        def retire:
+            map(if .reason == "external_prompt" and (.status == "pending" or .status == "snoozed") and
+                (.id as $id | $stale | index($id)) != null
+                then . + {status:"stale",retired_at:(now | todateiso8601)} else . end);
+        if type == "array" then retire else .questions |= retire end
+    ' "$questions_file") || return 1
+    write_json_atomic "$questions_file" "$payload"
+}
+
+# Manual terminal input, completion and disappearing/replaced sessions can
+# resolve a prompt without a ru answer. Refresh only external entries; agent
+# questions retain their existing provider-specific lifecycle.
+refresh_external_questions() {
+    local questions="$1" sessions session_id current stale='[]' ids
+    sessions=$(printf '%s' "$questions" | jq -r '[.[] | select(.reason == "external_prompt" and
+        (.status == "pending" or .status == "snoozed")) | .session_id] | unique[]') || return 1
+    while IFS= read -r session_id; do
+        [[ -n "$session_id" ]] || continue
+        current=$(ntm_review_external_wait_info "$session_id" 2>/dev/null) || current='{}'
+        ids=$(printf '%s' "$questions" | jq -c --arg sid "$session_id" --argjson current "$current" '
+            [.[] | select(.reason == "external_prompt" and .session_id == $sid and
+                (.status == "pending" or .status == "snoozed") and
+                (.source_id != $current.id or .external_binding != $current.external_binding)) | .id]
+        ') || return 1
+        stale=$(printf '%s' "$stale" | jq -c --argjson ids "$ids" '. + $ids') || return 1
+    done < <(printf '%s\n' "$sessions")
+    if [[ "$stale" != '[]' ]]; then
+        with_state_lock retire_external_questions_locked "$stale" || return 1
+        normalize_questions_json "$(cat "$(get_questions_file)")"
+    else
+        printf '%s\n' "$questions"
+    fi
 }
 
 write_questions_queue() {
@@ -22973,7 +23127,7 @@ queue_question() {
     # AskUserQuestion object. Normalize both before any field access.
     new_entry=$(printf '%s' "$info_json" | jq -c \
         --arg sid "$session_id" --arg repo "$repo_id" --arg now "$now" '
-        (.context // .) as $raw_context
+        . as $info | (.context // .) as $raw_context
         | (if ($raw_context | type) == "object" then $raw_context else {} end) as $ctx
         | (.questions | if type == "array" then map(select(type == "object")) else [] end) as $own_questions
         | ($ctx.questions | if type == "array" then map(select(type == "object")) else [] end) as $context_questions
@@ -22998,6 +23152,9 @@ queue_question() {
                         else [{prompt:$prompt_text, options:$options}] end),
             created_at: $now
         }
+        + (if $info.reason == "external_prompt" then
+            {reason:$info.reason,reply_mode:$info.reply_mode,external_binding:$info.external_binding}
+           else {} end)
     ') || return 1
 
     # Provider IDs are local to a session. Scope them before storing them in
@@ -23014,7 +23171,8 @@ queue_question() {
     updated=$(printf '%s' "$existing" | jq -c --argjson entry "$new_entry" '
         (if type == "array" then . else .questions // [] end) as $arr
         | if any($arr[]; .session_id == $entry.session_id and .id == $entry.id) then
-            $arr
+            $arr | map(if .session_id == $entry.session_id and .id == $entry.id and
+                .status == "stale" and $entry.reason == "external_prompt" then $entry else . end)
           else
             $arr + [$entry]
           end
@@ -23111,6 +23269,21 @@ send_question_answer() {
         return 1
     fi
     case "$outcome" in answered|skipped) ;; *) return 1 ;; esac
+
+    if printf '%s' "$question_json" | jq -e '.reason == "external_prompt"' >/dev/null; then
+        # Skip dismisses a reminder; it is never terminal input. Secret and
+        # free-text external replies are excluded from both delivery/history.
+        if [[ "$outcome" == skipped ]]; then
+            mark_question_skipped "$question_id"
+            return $?
+        fi
+        if ! printf '%s' "$question_json" | jq -e '.reply_mode == "literal"' >/dev/null; then
+            log_warn "Use the owned terminal for this prompt; ru does not collect its answer"
+            return 1
+        fi
+        ntm_driver_send_external_reply "$session_id" "$answer" "$question_json" || return $?
+        return 0
+    fi
 
     source_id=$(printf '%s' "$question_json" | jq -r '.source_id // .context.tool_use_id // empty') || return 1
     driver_send_to_session "$session_id" "$answer" "$source_id" || send_rc=$?
@@ -23358,6 +23531,10 @@ dashboard_answer_question() {
     local question_json
     question_json=$(get_question_at_index "$questions_json" "$index")
     [[ -z "$question_json" ]] && return 1
+    if printf '%s' "$question_json" | jq -e '.reason == "external_prompt" and .reply_mode != "literal"' >/dev/null; then
+        log_warn "Use the owned terminal for this prompt; ru does not collect its answer"
+        return 1
+    fi
 
     local prompt recommended
     prompt=$(question_get_prompt "$question_json")
@@ -23438,6 +23615,10 @@ dashboard_apply_template() {
     local question_json
     question_json=$(get_question_at_index "$questions_json" "$index")
     [[ -n "$question_json" ]] || return 1
+    if printf '%s' "$question_json" | jq -e '.reason == "external_prompt"' >/dev/null; then
+        log_warn "External prompts require an explicit confirmation or direct terminal input; agent templates cannot answer them"
+        return 1
+    fi
 
     local template_text
     template_text=$(pick_review_template || true)
@@ -24719,6 +24900,10 @@ show_question_basic_mode() {
 
 basic_mode_choose_answer() {
     local question_json="$1"
+    if printf '%s' "$question_json" | jq -e '.reason == "external_prompt" and .reply_mode != "literal"' >/dev/null; then
+        log_warn "Use the owned terminal for this prompt; ru does not collect its answer"
+        return 1
+    fi
     local -a options=()
     mapfile -t options < <(question_get_options_lines "$question_json")
 

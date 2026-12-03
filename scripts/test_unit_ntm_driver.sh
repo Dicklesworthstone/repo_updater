@@ -1360,6 +1360,168 @@ test_ntm_review_questions_use_owned_live_pane() {
     assert_equals lost "$output" "A vanished interactive session is lost even if a draft plan and old result log exist"
 }
 
+test_ntm_review_external_confirmation_literal_roundtrip() {
+    local fixture_dir worktree question before
+    fixture_dir=$(create_native_review_ntm_fixture) || return 1
+    local PATH="$fixture_dir:$PATH" NTM_NATIVE_ROOT="$fixture_dir" RU_STATE_DIR="$fixture_dir/state"
+    local REVIEW_RUN_ID=native-review NTM_NATIVE_ACTIVITY_JSON_FILE="$fixture_dir/activity.json"
+    local REVIEW_NON_INTERACTIVE=false LOADED_DRIVER=ntm
+    export PATH NTM_NATIVE_ROOT NTM_NATIVE_ACTIVITY_JSON_FILE
+    worktree="$fixture_dir/worktree"
+    prepare_native_review_completion_fixture "$fixture_dir" || return 1
+    printf '%s\n' 'Verify the host fingerprint in this terminal.' 'Are you sure you want to continue connecting (yes/no/[fingerprint])?' > "$fixture_dir/pane-output"
+    before=$(cat "$worktree/.ru/session.state")
+    handle_waiting_session review-owned owner/repo || return 1
+    question=$(load_questions_queue | jq -c '.[0]')
+    assert_equals external_prompt "$(printf '%s' "$question" | jq -r .reason)" "Live external confirmation enters the normal question queue"
+    assert_equals literal "$(printf '%s' "$question" | jq -r .reply_mode)" "Only explicit confirmations offer literal replies"
+    assert_equals $'yes\nno' "$(question_get_options_lines "$question")" "Both choices require a human decision"
+    assert_contains "$(question_get_prompt "$question")" '(yes/no/[fingerprint])?' "The actual terminal prompt is shown"
+    assert_equals %101 "$(printf '%s' "$question" | jq -r .external_binding.pane_uid)" "Queue item binds the stable owned pane"
+    assert_equals 1 "$(grep -c -- '--robot-send=' "$fixture_dir/ntm.calls")" "Polling never auto-answers a trust prompt"
+    handle_waiting_session review-owned owner/repo || return 1
+    assert_equals 1 "$(load_questions_queue | jq length)" "Unchanged prompt is deduplicated across polls"
+    send_question_answer "$question" yes || return 1
+    assert_equals yes "$(cat "$fixture_dir/delivered")" "Transport receives exactly the literal answer"
+    assert_equals "$before" "$(cat "$worktree/.ru/session.state")" "Literal reply preserves completion token and every session-state field"
+    assert_equals answered "$(load_questions_queue | jq -r '.[0].status')" "Only confirmed delivery earns answer credit"
+    assert_not_contains "$(cat "$fixture_dir/delivered")" 'INTERACTIVE REVIEW COMPLETION' "Terminal answer has no appended agent instructions"
+    assert_fails "An already-answered prompt cannot be submitted again" send_question_answer "$question" yes
+    assert_equals 2 "$(grep -c -- '--robot-send=' "$fixture_dir/ntm.calls")" "Replay does not invoke transport"
+    assert_file_not_exists "$fixture_dir/fallback" "Reply uses the existing owned NTM transport"
+}
+
+test_ntm_review_external_confirmation_rejects_unsafe_and_stale_answers() {
+    local fixture_dir worktree question answer before rc
+    fixture_dir=$(create_native_review_ntm_fixture) || return 1
+    local PATH="$fixture_dir:$PATH" NTM_NATIVE_ROOT="$fixture_dir" RU_STATE_DIR="$fixture_dir/state"
+    local REVIEW_RUN_ID=native-review NTM_NATIVE_ACTIVITY_JSON_FILE="$fixture_dir/activity.json"
+    local REVIEW_NON_INTERACTIVE=false LOADED_DRIVER=ntm
+    export PATH NTM_NATIVE_ROOT NTM_NATIVE_ACTIVITY_JSON_FILE
+    worktree="$fixture_dir/worktree"
+    prepare_native_review_completion_fixture "$fixture_dir" || return 1
+    printf 'Continue connecting (yes/no)?\n' > "$fixture_dir/pane-output"
+    handle_waiting_session review-owned owner/repo || return 1
+    question=$(load_questions_queue | jq -c '.[0]')
+    before=$(cat "$fixture_dir/delivered")
+    for answer in $'yes\nno' $'yes\r' $'yes\t' $'yes\033' skip 'Use the minimal fix' 'credential-secret'; do
+        assert_fails "Control, multiline, secret, and agent text cannot be terminal replies" send_question_answer "$question" "$answer"
+    done
+    rc=0
+    (
+        pick_review_template() { printf 'yes\n'; }
+        dashboard_apply_template "[$question]" 0
+    ) >/dev/null 2>&1 || rc=$?
+    assert_not_equals 0 "$rc" "Even a yes template cannot bypass explicit terminal confirmation"
+    assert_equals "$before" "$(cat "$fixture_dir/delivered")" "Rejected text reaches no terminal"
+    assert_equals null "$(load_questions_queue | jq -r '.[0].answer')" "Rejected input is not persisted as an answer"
+
+    printf 'user@host:~$ \n' > "$fixture_dir/pane-output"
+    assert_fails "A resolved prompt cannot receive input at the subsequent shell" send_question_answer "$question" yes
+    assert_equals stale "$(load_questions_queue | jq -r '.[0].status')" "Resolved terminal prompts are retired from the queue"
+    assert_fails "Retired prompts do not block the question UI" has_pending_questions
+    printf 'Continue connecting (yes/no)?\n' > "$fixture_dir/pane-output"
+    handle_waiting_session review-owned owner/repo || return 1
+    assert_equals pending "$(load_questions_queue | jq -r '.[0].status')" "A freshly confirmed prompt can reopen after unavailable evidence"
+    send_question_answer "$question" skip skipped || return 1
+    assert_equals skipped "$(load_questions_queue | jq -r '.[0].status')" "Skip dismisses the reminder without answering the program"
+    assert_equals "$before" "$(cat "$fixture_dir/delivered")" "Skip never sends the word skip to a terminal"
+}
+
+test_ntm_review_external_confirmation_ownership_and_transport_failures() {
+    local fixture_dir worktree question before mode rc
+    fixture_dir=$(create_native_review_ntm_fixture) || return 1
+    local PATH="$fixture_dir:$PATH" NTM_NATIVE_ROOT="$fixture_dir" RU_STATE_DIR="$fixture_dir/state"
+    local REVIEW_RUN_ID=native-review NTM_NATIVE_ACTIVITY_JSON_FILE="$fixture_dir/activity.json"
+    local REVIEW_NON_INTERACTIVE=false LOADED_DRIVER=ntm NTM_NATIVE_SEND_REFUSE=false
+    export PATH NTM_NATIVE_ROOT NTM_NATIVE_ACTIVITY_JSON_FILE NTM_NATIVE_SEND_REFUSE
+    worktree="$fixture_dir/worktree"
+    prepare_native_review_completion_fixture "$fixture_dir" || return 1
+    printf 'Continue connecting (yes/no)?\n' > "$fixture_dir/pane-output"
+    handle_waiting_session review-owned owner/repo || return 1
+    question=$(load_questions_queue | jq -c '.[0]')
+    before=$(cat "$fixture_dir/delivered")
+    cp "$worktree/.ru/session.state" "$fixture_dir/original-state"
+    for mode in pane session turn missing stopped; do
+        case "$mode" in
+            pane) jq '.pane_uid="%999"' "$fixture_dir/original-state" > "$worktree/.ru/session.state" ;;
+            session) printf 'replaced\n' > "$fixture_dir/replaced" ;;
+            turn) jq '.completion_token="different-turn"' "$fixture_dir/original-state" > "$worktree/.ru/session.state" ;;
+            missing) mv "$worktree/.ru/session.state" "$fixture_dir/missing-state" ;;
+            stopped) printf 'stopped\n' > "$fixture_dir/stopped" ;;
+        esac
+        assert_fails "A changed $mode cannot receive an external reply" send_question_answer "$question" yes
+        assert_equals "$before" "$(cat "$fixture_dir/delivered")" "$mode refusal occurs before terminal delivery"
+        assert_equals stale "$(load_questions_queue | jq -r '.[0].status')" "$mode change retires the stale prompt"
+        [[ ! -f "$fixture_dir/replaced" ]] || mv "$fixture_dir/replaced" "$fixture_dir/retained-replacement"
+        [[ ! -f "$fixture_dir/stopped" ]] || mv "$fixture_dir/stopped" "$fixture_dir/retained-stopped"
+        cp "$fixture_dir/original-state" "$worktree/.ru/session.state"
+        handle_waiting_session review-owned owner/repo || return 1
+    done
+    rc=0
+    REVIEW_INTERRUPTED=true send_question_answer "$question" yes >/dev/null 2>&1 || rc=$?
+    assert_equals 5 "$rc" "An interrupted review cannot send a terminal answer"
+    assert_equals "$before" "$(cat "$fixture_dir/delivered")" "Interruption reaches no transport"
+    NTM_NATIVE_SEND_REFUSE=true
+    assert_fails "Unconfirmed NTM delivery remains a failure" send_question_answer "$question" yes
+    assert_equals pending "$(load_questions_queue | jq -r '.[0].status')" "A transport refusal leaves the question pending"
+    assert_equals "$(cat "$fixture_dir/original-state")" "$(cat "$worktree/.ru/session.state")" "Even failed transport cannot rotate or invalidate the agent completion token"
+    NTM_NATIVE_SEND_REFUSE=false
+    send_question_answer "$question" no || return 1
+    assert_equals no "$(cat "$fixture_dir/delivered")" "A confirmed retry sends the chosen literal response"
+
+    write_questions_queue "[$question]" || return 1
+    local NTM_NATIVE_REPLACE_ON_SEND=true
+    export NTM_NATIVE_REPLACE_ON_SEND
+    assert_fails "Replacement during transport cannot earn delivery credit" send_question_answer "$question" yes
+    assert_equals stale "$(load_questions_queue | jq -r '.[0].status')" "A replaced session's pending confirmation is retired"
+    assert_equals null "$(load_questions_queue | jq -r '.[0].answer')" "A reused session name cannot inherit answer history"
+}
+
+test_ntm_review_external_manual_input_privacy_and_retirement() {
+    local fixture_dir worktree question prompt queue rc before
+    fixture_dir=$(create_native_review_ntm_fixture) || return 1
+    local PATH="$fixture_dir:$PATH" NTM_NATIVE_ROOT="$fixture_dir" RU_STATE_DIR="$fixture_dir/state"
+    local REVIEW_RUN_ID=native-review NTM_NATIVE_ACTIVITY_JSON_FILE="$fixture_dir/activity.json"
+    local REVIEW_NON_INTERACTIVE=false LOADED_DRIVER=ntm
+    export PATH NTM_NATIVE_ROOT NTM_NATIVE_ACTIVITY_JSON_FILE
+    worktree="$fixture_dir/worktree"
+    prepare_native_review_completion_fixture "$fixture_dir" || return 1
+    before=$(cat "$fixture_dir/delivered")
+    for prompt in 'Password:' 'Enter OTP:' 'API key:' 'Enter access token (yes/no)?' 'CONFLICT Merge conflict'; do
+        printf 'credential-secret-in-history\n%s\n' "$prompt" > "$fixture_dir/pane-output"
+        handle_waiting_session review-owned owner/repo || return 1
+        queue=$(load_questions_queue)
+        question=$(printf '%s' "$queue" | jq -c '.[] | select(.status=="pending")')
+        assert_equals terminal "$(printf '%s' "$question" | jq -r .reply_mode)" "$prompt requires direct terminal input"
+        assert_contains "$(question_get_prompt "$question")" 'tmux attach-session' "Manual prompt identifies the terminal handoff"
+        assert_not_contains "$queue" credential-secret-in-history "Terminal history is not copied into the question store"
+        assert_fails "Secret answers are refused before storage" send_question_answer "$question" user-secret-response 2> "$fixture_dir/refused.stderr"
+        rc=0
+        (
+            dashboard_prompt_line() { printf 'entered\n' > "$fixture_dir/secret-entry"; printf 'user-secret-response\n'; }
+            dashboard_answer_question "[$question]" 0
+        ) >/dev/null 2>> "$fixture_dir/refused.stderr" || rc=$?
+        assert_not_equals 0 "$rc" "Dashboard refuses to collect a secret"
+        rc=0
+        basic_mode_choose_answer "$question" > "$fixture_dir/basic-answer" 2>> "$fixture_dir/refused.stderr" || rc=$?
+        assert_not_equals 0 "$rc" "Basic mode refuses to collect a secret"
+        assert_empty "$(cat "$fixture_dir/basic-answer")" "Basic mode emits no secret answer"
+        assert_file_not_exists "$fixture_dir/secret-entry" "Secret input UI is never opened"
+        assert_not_contains "$(cat "$(get_questions_file)")" user-secret-response "Refused secret is not persisted"
+        assert_not_contains "$(cat "$fixture_dir/refused.stderr")" user-secret-response "Refused secret is not logged"
+        assert_equals "$before" "$(cat "$fixture_dir/delivered")" "No credential or conflict prompt is automatically answered"
+    done
+    jq '.agents[0].state="GENERATING"' "$NTM_NATIVE_ACTIVITY_JSON_FILE" > "$fixture_dir/resumed-activity"
+    cp "$fixture_dir/resumed-activity" "$NTM_NATIVE_ACTIVITY_JSON_FILE"
+    assert_equals 0 "$(load_questions_queue | jq '[.[] | select(.status=="pending")] | length')" "Manual resolution and resumed work retire the reminder"
+    printf '%s\n' '{"success":true,"session":"review-owned","agents":[{"pane":"1","agent_type":"claude","state":"WAITING","velocity":0,"confidence":1}]}' > "$NTM_NATIVE_ACTIVITY_JSON_FILE"
+    printf 'Password:\n' > "$fixture_dir/pane-output"
+    handle_waiting_session review-owned owner/repo || return 1
+    write_native_review_completion "$worktree" || return 1
+    assert_equals 0 "$(load_questions_queue | jq '[.[] | select(.status=="pending")] | length')" "A completed review cannot leave an actionable external prompt"
+}
+
 test_ntm_review_native_pane_identity_and_topology() {
     local fixture_dir worktree result mode token expected
     fixture_dir=$(create_native_review_ntm_fixture) || return 1
@@ -3015,6 +3177,10 @@ run_test test_ntm_review_driver_reads_native_activity_and_sessions
 run_test test_ntm_review_driver_streams_native_state_events
 run_test test_ntm_review_completion_requires_current_exact_artifacts
 run_test test_ntm_review_questions_use_owned_live_pane
+run_test test_ntm_review_external_confirmation_literal_roundtrip
+run_test test_ntm_review_external_confirmation_rejects_unsafe_and_stale_answers
+run_test test_ntm_review_external_confirmation_ownership_and_transport_failures
+run_test test_ntm_review_external_manual_input_privacy_and_retirement
 run_test test_ntm_review_native_pane_identity_and_topology
 run_test test_ntm_review_replacement_before_capture_is_not_adopted
 run_test test_ntm_review_failed_start_preserves_replacement_session

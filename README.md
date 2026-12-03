@@ -1674,7 +1674,7 @@ unconfirmed send does not trigger a second submission through tmux.
 NTM's native message limit still applies: prompts larger than 10 MiB are refused.
 
 Interactive reviews use a fresh attempt marker in the final plan and a
-`.ru/review-complete.json` receipt for each prompt or reply. The receipt binds
+`.ru/review-complete.json` receipt for each agent prompt or reply. The receipt binds
 the current request to the exact final plan bytes and candidate Git commit.
 The agent writes it only after the review and all questions are finished.
 An idle pane, an old receipt, or an old event log cannot finish a review.
@@ -1687,6 +1687,20 @@ and application quality gates still apply. Questions appear in ordinary
 interactive review as well as the dashboard. Answers, templates, and skips are
 recorded only after delivery is confirmed; a refused send leaves the question
 pending so it can be retried.
+
+External terminal prompts have a separate recovery path. A live yes/no
+confirmation appears in the question queue with explicit `yes` and `no`
+choices. Before answering, inspect the host identity or other details in the
+owned terminal. ru rechecks the session, pane, review turn and exact captured
+prompt before sending only the chosen response; it leaves the agent's
+completion token unchanged. Templates cannot answer these prompts, and Skip
+dismisses the reminder without sending input to the terminal.
+
+Password, token, OTP, editor and conflict prompts instead show instructions
+for attaching to the owned terminal. The dashboard and basic UI do not collect
+their answers or save terminal history in the queue. Reminders retire when
+the prompt changes, work resumes, the review finishes, or its session is lost.
+External prompts are never automatically answered in non-interactive mode.
 
 **Fallback Behavior:**
 
