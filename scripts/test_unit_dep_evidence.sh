@@ -261,7 +261,11 @@ test_dep_evidence_native_cargo() {
     request='{"manager":"cargo","name":"alpha","crate_name":"fixture","kind":"Normal","platform":null,"current":"1.0.0","latest":"1.1.0"}'
     rc=0; before=$(dep_update_snapshot "$repo" "$request") || rc=$?
     assert_equals 0 "$rc" 'Native Cargo reads the old locked registry edge'
-    evidence_json_assert "$before" '.actual_version == "1.0.0" and .files == ["Cargo.lock"]' 'Cargo baseline is old and only permits a lockfile change'
+    if python3 -I -c 'import tomllib' 2>/dev/null; then
+        evidence_json_assert "$before" '.actual_version == "1.0.0" and .files == ["Cargo.toml","Cargo.lock"]' 'Cargo baseline binds the selected manifest and lockfile'
+    else
+        evidence_json_assert "$before" '.actual_version == "1.0.0" and .files == ["Cargo.lock"]' 'Cargo without a full TOML reader remains lock-only'
+    fi
     rc=0; (cd "$repo" && cargo update -p alpha --precise 1.1.0 --offline) > "$root/update.stdout" 2> "$root/update.stderr" || rc=$?
     assert_equals 0 "$rc" 'Real Cargo updates the vendored dependency'
     rc=0; after=$(dep_update_snapshot "$repo" "$request") || rc=$?
@@ -278,6 +282,275 @@ test_dep_evidence_native_cargo() {
     assert_equals Cargo.lock "$(git -C "$repo" diff --name-only)" 'Only Cargo.lock changed through native update, installation and tests'
     printf '%s\n' "$before" > "$root/before.json"
     printf '%s\n' "$after" > "$root/after.json"
+}
+
+evidence_cargo_requirement_manifest() {
+    local repo="$1" scope="$2" version="$3" variation="${4:-}" manifest="$1/Cargo.toml"
+    if [[ "$scope" == member ]]; then
+        printf '%s\n' '[workspace]' 'members = ["member", "secondary"]' > "$repo/Cargo.toml"
+        manifest="$repo/member/Cargo.toml"
+    fi
+    {
+        printf '%s\n' '[package]' 'name = "fixture"' 'version = "0.1.0"' 'edition = "2021"'
+        if [[ "$scope" != member ]]; then
+            printf '%s\n' '[workspace]' 'members = ["secondary"]'
+        fi
+        if [[ "$scope" == inherited ]]; then
+            printf '[workspace.dependencies]\nalpha = "=%s"\n' "$version"
+        fi
+        case "$scope" in
+            development) printf '%s\n' '[dev-dependencies]' ;;
+            build) printf '%s\n' '[build-dependencies]' ;;
+            target)
+                if [[ "$variation" == cfg_spacing ]]; then
+                    printf '%s\n' '[target."cfg( unix )".dependencies]'
+                else
+                    printf '%s\n' '[target."cfg(unix)".dependencies]'
+                fi
+                ;;
+            *) printf '%s\n' '[dependencies]' ;;
+        esac
+        if [[ "$scope" == inherited ]]; then
+            printf '%s\n' 'alpha.workspace = true'
+        elif [[ "$scope" == renamed ]]; then
+            printf 'selected = { package = "alpha", version = "=%s", default-features = false }\n' "$version"
+        elif [[ "$variation" == cfg_spacing ]]; then
+            printf '%s\n' 'alpha = ">=1.0.0, <3.0.0"'
+        elif [[ "$variation" == features ]]; then
+            printf 'alpha = { version = "=%s", features = ["extra"] }\n' "$version"
+        elif [[ "$variation" == source ]]; then
+            printf 'alpha = { version = "=%s", path = "vendor/alpha-%s" }\n' "$version" "$version"
+        else
+            printf 'alpha = "=%s"\n' "$version"
+        fi
+        if [[ "$variation" == aliases_pinned ]]; then
+            printf '%s\n' 'beta_old = { package = "beta", version = "=1.0.0" }' 'beta_new = { package = "beta", version = "=2.0.0" }'
+        elif [[ "$variation" == aliases ]]; then
+            printf '%s\n' 'beta_old = { package = "beta", version = "^1.0" }' 'beta_new = { package = "beta", version = "^2.0" }'
+        fi
+        printf '%s\n' '[package.metadata.ru]' 'retained = "metadata"'
+        [[ "$variation" != metadata ]] || printf '%s\n' 'unexpected = true'
+    } > "$manifest"
+}
+
+evidence_cargo_requirement_fixture() {
+    local repo="$1" scope="$2" version code_path="$1/src/lib.rs"
+    mkdir -p "$repo/src" "$repo/secondary/src" "$repo/.cargo" "$repo/member/src" || return 1
+    printf '%s\n' '[package]' 'name = "secondary"' 'version = "0.1.0"' 'edition = "2021"' > "$repo/secondary/Cargo.toml"
+    printf '%s\n' '#[test] fn other_member() { assert_eq!(2 + 2, 4); }' > "$repo/secondary/src/lib.rs"
+    printf '%s\n' '[source.crates-io]' 'replace-with = "vendored-sources"' '[source.vendored-sources]' 'directory = "vendor"' > "$repo/.cargo/config.toml"
+    printf '%s\n' '/target/' > "$repo/.gitignore"
+    for version in 1.0.0 2.0.0; do
+        mkdir -p "$repo/vendor/alpha-$version/src" || return 1
+        printf '[package]\nname = "alpha"\nversion = "%s"\nedition = "2021"\n[features]\nextra = []\n' "$version" > "$repo/vendor/alpha-$version/Cargo.toml"
+        printf 'pub fn version() -> &\x27static str { "%s" }\n' "$version" > "$repo/vendor/alpha-$version/src/lib.rs"
+        printf '%s\n' '{"files":{},"package":null}' > "$repo/vendor/alpha-$version/.cargo-checksum.json"
+    done
+    [[ "$scope" != member ]] || code_path="$repo/member/src/lib.rs"
+    if [[ "$scope" == build ]]; then
+        printf '%s\n' 'fn main() { assert_eq!(alpha::version(), "2.0.0"); }' > "$repo/build.rs"
+        printf '%s\n' '#[test] fn build_was_validated() { assert_eq!(2 + 2, 4); }' > "$code_path"
+    elif [[ "$scope" == renamed ]]; then
+        printf '%s\n' '#[test] fn new_major() { assert_eq!(selected::version(), "2.0.0"); }' > "$code_path"
+    else
+        printf '%s\n' '#[test] fn new_major() { assert_eq!(alpha::version(), "2.0.0"); }' > "$code_path"
+    fi
+    evidence_cargo_requirement_manifest "$repo" "$scope" 1.0.0
+    (cd "$repo" && cargo generate-lockfile --offline) || return 1
+    evidence_git_init "$repo"
+}
+
+test_dep_evidence_cargo_requirement_updates() {
+    if ! command -v cargo >/dev/null || ! command -v rustc >/dev/null || ! python3 -I -c 'import tomllib' 2>/dev/null; then
+        skip_test 'Native Cargo and Python 3.11+ are required for manifest requirement updates'
+        return 0
+    fi
+    local root repo scope kind platform manifest request before after result rc before_head work candidate tests
+    root=$(mktemp -d /tmp/ru-cargo-requirements.XXXXXX) || return 1
+    printf 'Retained native Cargo requirement fixtures: %s\n' "$root" >&2
+    for scope in normal member renamed development build target; do
+        repo="$root/$scope"
+        evidence_cargo_requirement_fixture "$repo" "$scope" || return 1
+        kind=Normal; platform=null; manifest=Cargo.toml
+        case "$scope" in
+            member) manifest=member/Cargo.toml ;;
+            development) kind=Development ;;
+            build) kind=Build ;;
+            target) platform='"cfg(unix)"' ;;
+        esac
+        request=$(jq -cn --arg kind "$kind" --argjson platform "$platform" \
+            '{manager:"cargo",name:"alpha",crate_name:"fixture",kind:$kind,platform:$platform,current:"1.0.0",latest:"2.0.0"}') || return 1
+        before=$(dep_update_snapshot "$repo" "$request") || return 1
+        assert_equals "$manifest" "$(run_with_input "$before" jq -r '.manifest_path')" "$scope request selects the actual member manifest"
+        before_head=$(git -C "$repo" rev-parse HEAD) || return 1
+        evidence_cargo_requirement_manifest "$repo" "$scope" 2.0.0
+        (cd "$repo" && cargo update -p alpha --precise 2.0.0 --offline) || return 1
+        after=$(dep_update_snapshot "$repo" "$request") || return 1
+        rc=0; result=$(dep_update_verify "$before" "$after" "$request") || rc=$?
+        assert_equals 0 "$rc" "$scope native manifest and locked major update is accepted"
+        evidence_json_assert "$result" '.actual_version=="2.0.0" and .manifest_changed and .lockfile_changed and .requirements_before.cargo=="=1.0.0" and .requirements_after.cargo=="=2.0.0"' "$scope receipt records the verified requirement and resolved version changes"
+        git -C "$repo" add "$manifest" Cargo.lock && git -C "$repo" commit -qm 'candidate requirement update' || return 1
+        work=$(jq -cn --arg before "$before_head" --arg after "$(git -C "$repo" rev-parse HEAD)" --arg tree "$(git -C "$repo" rev-parse 'HEAD^{tree}')" \
+            '{before_head:$before,after_head:$after,after_tree:$tree,before_ref:"refs/heads/main",after_ref:"refs/heads/main",requested_content:[],requested_content_policy:"edit",requested_tree:null}') || return 1
+        mkdir -p "$root/$scope-verification" "$root/$scope-tests" || return 1
+        rc=0; candidate=$(prepare_dep_update_candidate "$repo" "$request" "$before" "$work" "$root/$scope-verification") || rc=$?
+        assert_equals 0 "$rc" "$scope host accepts only the verified manifest and lockfile candidate"
+        assert_equals "$before_head" "$(git -C "$repo" rev-parse HEAD^)" "$scope host-created commit has the original baseline as its parent"
+        assert_equals "$(git -C "$repo" rev-parse HEAD)" "$(run_with_input "$candidate" jq -r '.verified_head')" "$scope receipt identifies the retained commit"
+        (cd "$repo" && cargo fetch --locked --offline) || return 1
+        result=$(dep_update_verify_installed "$repo" "$request" "$after") || return 1
+        evidence_json_assert "$result" '.installed and .actual_version=="2.0.0"' "$scope installed graph matches the requested package"
+        work=$(run_with_input "$work" jq -c --arg head "$(git -C "$repo" rev-parse HEAD)" '.after_head=$head') || return 1
+        rc=0; tests=$(verify_ai_session_tests "$repo" 'cargo test --workspace --locked --offline' 60 "$root/$scope-tests" "$work") || rc=$?
+        assert_equals 0 "$rc" "$scope real compiled workspace tests pass for the retained candidate"
+        evidence_json_assert "$tests" '.status=="success" and .ran and .ok and .work_unchanged and .verified_head!=null' "$scope test receipt is bound to the exact unchanged commit"
+        printf '%s\n' "$before" > "$root/$scope-before.json"
+        printf '%s\n' "$candidate" > "$root/$scope-candidate.json"
+    done
+}
+
+test_dep_evidence_cargo_requirement_boundaries() {
+    if ! command -v cargo >/dev/null || ! command -v rustc >/dev/null || ! python3 -I -c 'import tomllib' 2>/dev/null; then
+        skip_test 'Native Cargo and Python 3.11+ are required for manifest refusal evidence'
+        return 0
+    fi
+    local root repo request before after result rc variation
+    root=$(mktemp -d /tmp/ru-cargo-boundaries.XXXXXX) || return 1
+    repo="$root/project"
+    evidence_cargo_requirement_fixture "$repo" normal || return 1
+    request='{"manager":"cargo","name":"alpha","crate_name":"fixture","kind":"Normal","platform":null,"current":"1.0.0","latest":"2.0.0"}'
+    before=$(dep_update_snapshot "$repo" "$request") || return 1
+    for variation in metadata features; do
+        evidence_cargo_requirement_manifest "$repo" normal 2.0.0 "$variation"
+        (cd "$repo" && cargo update -p alpha --precise 2.0.0 --offline) || return 1
+        after=$(dep_update_snapshot "$repo" "$request") || return 1
+        rc=0; result=$(dep_update_verify "$before" "$after" "$request") || rc=$?
+        assert_not_equals 0 "$rc" "A version update cannot change unrelated $variation"
+        evidence_json_assert "$result" '.error_code=="unexpected_dependency_change"' "The $variation change has an explicit refusal"
+    done
+    evidence_cargo_requirement_manifest "$repo" normal 2.0.0
+    (cd "$repo" && cargo update -p alpha --precise 2.0.0 --offline) || return 1
+    printf '\n# Preserve peer manifest bytes\n' >> "$repo/secondary/Cargo.toml"
+    after=$(dep_update_snapshot "$repo" "$request") || return 1
+    rc=0; result=$(dep_update_verify "$before" "$after" "$request") || rc=$?
+    assert_not_equals 0 "$rc" 'Unrelated workspace manifest bytes remain protected'
+    evidence_cargo_requirement_manifest "$repo" normal 2.0.0 source
+    (cd "$repo" && cargo generate-lockfile --offline) || return 1
+    rc=0; result=$(dep_update_snapshot "$repo" "$request") || rc=$?
+    assert_not_equals 0 "$rc" 'Replacing the selected registry dependency with a local path is refused'
+    evidence_json_assert "$result" '.status=="unverified"' 'A changed source cannot become verified resolution evidence'
+
+    repo="$root/inherited"
+    evidence_cargo_requirement_fixture "$repo" inherited || return 1
+    before=$(dep_update_snapshot "$repo" "$request") || return 1
+    evidence_json_assert "$before" '.files==["Cargo.lock"]' 'Inherited requirements retain the existing lock-only boundary'
+    evidence_cargo_requirement_manifest "$repo" inherited 2.0.0
+    (cd "$repo" && cargo update -p alpha --precise 2.0.0 --offline) || return 1
+    after=$(dep_update_snapshot "$repo" "$request") || return 1
+    rc=0; result=$(dep_update_verify "$before" "$after" "$request") || rc=$?
+    assert_not_equals 0 "$rc" 'A shared workspace requirement cannot be rewritten by a single-edge update'
+    evidence_json_assert "$result" '.error_code=="unexpected_dependency_change"' 'Shared requirement edits remain an explicit refusal'
+}
+
+test_dep_evidence_cargo_alias_edges() {
+    if ! command -v cargo >/dev/null || ! command -v rustc >/dev/null || ! python3 -I -c 'import tomllib' 2>/dev/null; then
+        skip_test 'Native Cargo and Python 3.11+ are required for aliased dependency evidence'
+        return 0
+    fi
+    local root repo version request before after result rc alias
+    root=$(mktemp -d /tmp/ru-cargo-alias-edges.XXXXXX) || return 1
+    repo="$root/project"
+    printf 'Retained native Cargo alias fixture: %s\n' "$root" >&2
+    evidence_cargo_requirement_fixture "$repo" normal || return 1
+    for version in 1.0.0 1.1.0 2.0.0 2.1.0; do
+        mkdir -p "$repo/vendor/beta-$version/src" || return 1
+        printf '[package]\nname = "beta"\nversion = "%s"\nedition = "2021"\n' "$version" > "$repo/vendor/beta-$version/Cargo.toml"
+        printf 'pub fn version() -> &\x27static str { "%s" }\n' "$version" > "$repo/vendor/beta-$version/src/lib.rs"
+        printf '%s\n' '{"files":{},"package":null}' > "$repo/vendor/beta-$version/.cargo-checksum.json"
+    done
+    evidence_cargo_requirement_manifest "$repo" normal 1.0.0 aliases_pinned
+    (cd "$repo" && cargo generate-lockfile --offline) || return 1
+    evidence_cargo_requirement_manifest "$repo" normal 1.0.0 aliases
+    git -C "$repo" add . && git -C "$repo" commit -qm 'independent aliases baseline' || return 1
+    request='{"manager":"cargo","name":"alpha","crate_name":"fixture","kind":"Normal","platform":null,"current":"1.0.0","latest":"2.0.0"}'
+    before=$(dep_update_snapshot "$repo" "$request") || return 1
+    evidence_json_assert "$before" '([.direct_versions[] | select(.requirement.name=="beta")] | length)==2' 'Both aliases of one unrelated Cargo package have independent evidence'
+    evidence_json_assert "$before" '([.direct_versions[] | select(.requirement.name=="beta") | {key:.requirement.rename,value:.resolved[0].version}] | from_entries)=={"beta_old":"1.0.0","beta_new":"2.0.0"}' 'Alias identities bind their distinct native locked versions'
+    evidence_cargo_requirement_manifest "$repo" normal 2.0.0 aliases
+    (cd "$repo" && cargo update -p alpha --precise 2.0.0 --offline) || return 1
+    after=$(dep_update_snapshot "$repo" "$request") || return 1
+    rc=0; result=$(dep_update_verify "$before" "$after" "$request") || rc=$?
+    assert_equals 0 "$rc" 'A target update preserves both unrelated alias resolutions'
+    cp "$repo/Cargo.lock" "$root/target-only.Cargo.lock" || return 1
+    for alias in old new; do
+        cp "$root/target-only.Cargo.lock" "$repo/Cargo.lock" || return 1
+        if [[ "$alias" == old ]]; then
+            (cd "$repo" && cargo update -p beta@1.0.0 --precise 1.1.0 --offline) || return 1
+        else
+            (cd "$repo" && cargo update -p beta@2.0.0 --precise 2.1.0 --offline) || return 1
+        fi
+        after=$(dep_update_snapshot "$repo" "$request") || return 1
+        rc=0; result=$(dep_update_verify "$before" "$after" "$request") || rc=$?
+        assert_not_equals 0 "$rc" "A target update cannot also change the beta_$alias alias resolution"
+        evidence_json_assert "$result" '.error_code=="unexpected_dependency_change"' "The beta_$alias resolution drift has an explicit refusal"
+    done
+    printf '%s\n' "$before" > "$root/before.json"
+}
+
+test_dep_evidence_cargo_normalized_cfg() {
+    if ! command -v cargo >/dev/null || ! command -v rustc >/dev/null || ! python3 -I -c 'import tomllib' 2>/dev/null; then
+        skip_test 'Native Cargo and Python 3.11+ are required for normalized target evidence'
+        return 0
+    fi
+    local root repo request native before after result rc
+    root=$(mktemp -d /tmp/ru-cargo-normalized-cfg.XXXXXX) || return 1
+    repo="$root/project"
+    printf 'Retained native Cargo target spelling fixture: %s\n' "$root" >&2
+    evidence_cargo_requirement_fixture "$repo" target || return 1
+    evidence_cargo_requirement_manifest "$repo" target 1.0.0 cfg_spacing
+    git -C "$repo" add Cargo.toml Cargo.lock && git -C "$repo" commit -qm 'noncanonical cfg baseline' || return 1
+    request='{"manager":"cargo","name":"alpha","crate_name":"fixture","kind":"Normal","platform":"cfg(unix)","current":"1.0.0","latest":"2.0.0"}'
+    native=$(cd "$repo" && cargo metadata --format-version=1 --locked --offline) || return 1
+    evidence_json_assert "$native" '[.packages[] | select(.name=="fixture") | .dependencies[] | select(.name=="alpha") | .target]==["cfg(unix)"]' 'Native Cargo normalizes the manifest target expression spelling'
+    before=$(dep_update_snapshot "$repo" "$request") || return 1
+    evidence_json_assert "$before" '.actual_version=="1.0.0" and .files==["Cargo.lock"] and (.stable_manifest["Cargo.toml"] | type)=="string"' 'An unbound target spelling retains lock-only evidence and complete manifest hashes'
+    (cd "$repo" && cargo update -p alpha --precise 2.0.0 --offline) || return 1
+    after=$(dep_update_snapshot "$repo" "$request") || return 1
+    rc=0; result=$(dep_update_verify "$before" "$after" "$request") || rc=$?
+    assert_equals 0 "$rc" 'Existing lock-only updates still work for normalized target declarations'
+    evidence_json_assert "$result" '.status=="success" and .actual_version=="2.0.0" and .manifest_changed==false and .lockfile_changed==true' 'Fallback receipt records a real locked update without a manifest change'
+    assert_equals Cargo.lock "$(git -C "$repo" diff --name-only)" 'The normalized target update changes only Cargo.lock'
+    printf '\n# A fallback must preserve these bytes too\n' >> "$repo/Cargo.toml"
+    after=$(dep_update_snapshot "$repo" "$request") || return 1
+    rc=0; result=$(dep_update_verify "$before" "$after" "$request") || rc=$?
+    assert_not_equals 0 "$rc" 'Lock-only fallback cannot authorize any manifest rewrite'
+    evidence_json_assert "$result" '.error_code=="unexpected_dependency_change"' 'Fallback manifest drift has an explicit refusal'
+    printf '%s\n' "$before" > "$root/before.json"
+}
+
+test_dep_evidence_cargo_patched_registry() {
+    if ! command -v cargo >/dev/null || ! command -v rustc >/dev/null; then
+        skip_test 'Native Cargo is required for patched registry evidence'
+        return 0
+    fi
+    local root repo patched request native result rc
+    root=$(mktemp -d /tmp/ru-cargo-patched-registry.XXXXXX) || return 1
+    repo="$root/project"; patched="$root/patched-alpha"
+    printf 'Retained native Cargo patched-source fixture: %s\n' "$root" >&2
+    evidence_cargo_requirement_fixture "$repo" normal || return 1
+    mkdir -p "$patched/src" || return 1
+    printf '%s\n' '[package]' 'name = "alpha"' 'version = "1.0.0"' 'edition = "2021"' > "$patched/Cargo.toml"
+    printf 'pub fn version() -> &\x27static str { "1.0.0" }\n' > "$patched/src/lib.rs"
+    printf '\n[patch.crates-io]\nalpha = { path = "../patched-alpha" }\n' >> "$repo/Cargo.toml"
+    (cd "$repo" && cargo generate-lockfile --offline) || return 1
+    git -C "$repo" add Cargo.toml Cargo.lock && git -C "$repo" commit -qm 'external patch baseline' || return 1
+    native=$(cd "$repo" && cargo metadata --format-version=1 --locked --offline) || return 1
+    evidence_json_assert "$native" 'any(.packages[] | select(.name=="fixture") | .dependencies[]; .name=="alpha" and (.source | startswith("registry+"))) and any(.packages[]; .name=="alpha" and .source==null)' 'Native metadata distinguishes a registry declaration from its external path resolution'
+    request='{"manager":"cargo","name":"alpha","crate_name":"fixture","kind":"Normal","platform":null,"current":"1.0.0","latest":"2.0.0"}'
+    rc=0; result=$(dep_update_snapshot "$repo" "$request") || rc=$?
+    assert_not_equals 0 "$rc" 'An external path patch cannot become verified registry dependency evidence'
+    evidence_json_assert "$result" '.status=="unverified" and .error_code=="unsupported_update"' 'Patched registry resolution has an explicit unsupported refusal'
+    assert_equals '' "$(git -C "$repo" status --porcelain)" 'Refused native source inspection leaves the tracked project unchanged'
 }
 
 test_dep_evidence_controlled_composer_go() {
@@ -399,6 +672,11 @@ main() {
     run_test test_dep_evidence_pnpm
     run_test test_dep_evidence_reader_mutation
     run_test test_dep_evidence_native_cargo
+    run_test test_dep_evidence_cargo_requirement_updates
+    run_test test_dep_evidence_cargo_requirement_boundaries
+    run_test test_dep_evidence_cargo_alias_edges
+    run_test test_dep_evidence_cargo_normalized_cfg
+    run_test test_dep_evidence_cargo_patched_registry
     run_test test_dep_evidence_controlled_composer_go
     run_test test_dep_evidence_python_pins
     print_results

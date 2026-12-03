@@ -1783,10 +1783,87 @@ except (OSError, ValueError, KeyError, TypeError, AttributeError) as error:
             files:["package.json","yarn.lock"],file_hashes:$inputs.file_hashes,lock_metadata:$inputs.context}'
 }
 
+# Compare the complete selected Cargo manifest while allowing only its exact
+# dependency version requirement to change. Other tracked manifests retain byte
+# identity. Native Cargo metadata still owns dependency resolution and scope.
+dep_update_cargo_manifest_state() {
+    local repo="$1" state="$2" manifests="$3"
+    printf '%s\n' "$state" "$manifests" | python3 -I -c '
+import datetime
+import json
+from pathlib import Path
+import sys
+import tomllib
+
+def canonical(value):
+    # Preserve TOML types, including arbitrary package metadata and dates.
+    if isinstance(value, dict):
+        return ["table", [[k, canonical(v)] for k, v in sorted(value.items())]]
+    if isinstance(value, list):
+        return ["array", [canonical(v) for v in value]]
+    if isinstance(value, bool):
+        return ["bool", value]
+    if isinstance(value, int):
+        return ["integer", str(value)]
+    if isinstance(value, float):
+        return ["float", value.hex()]
+    if isinstance(value, (datetime.datetime, datetime.date, datetime.time)):
+        return [type(value).__name__, value.isoformat()]
+    if isinstance(value, str):
+        return ["string", value]
+    raise ValueError("Unsupported TOML value")
+
+try:
+    state, hashes = [json.loads(line) for line in sys.stdin if line.strip()]
+    target = state["target_declaration"]
+    root = Path(sys.argv[1])
+    manifest = Path(target["manifest_path"])
+    relative = manifest.relative_to(root).as_posix()
+    if relative not in hashes or manifest.resolve() != manifest:
+        raise ValueError("Cargo declaration must belong to a tracked local manifest")
+    with manifest.open("rb") as source:
+        document = tomllib.load(source)
+    tables = {None: ["dependencies"], "dev": ["dev-dependencies", "dev_dependencies"],
+              "build": ["build-dependencies", "build_dependencies"]}[target["kind"]]
+    scope = document
+    if target["platform"] is not None:
+        scope = document["target"][target["platform"]]
+    key = target["key"]
+    candidates = [table for table in tables if key in scope.get(table, {})]
+    if len(candidates) != 1:
+        raise ValueError("Cargo metadata does not identify exactly one TOML declaration")
+    table = candidates[0]
+    declaration = scope[table][key]
+    if isinstance(declaration, str):
+        declaration = {"version": declaration}
+    if not isinstance(declaration, dict):
+        raise ValueError("Unsupported Cargo dependency declaration")
+    if declaration.get("workspace") is True or "version" not in declaration:
+        # Shared workspace requirements can govern multiple direct edges. Keep
+        # existing lock-only support without permitting a shared manifest edit.
+        stable = hashes
+        files = ["Cargo.lock"]
+    else:
+        if not isinstance(declaration["version"], str) or not declaration["version"].strip():
+            raise ValueError("Cargo version requirement must be a nonempty string")
+        if declaration.get("package", key) != state["name"]:
+            raise ValueError("Cargo manifest package identity differs from native metadata")
+        scope[table][key] = {k: v for k, v in declaration.items() if k != "version"}
+        stable = {"manifests": {k: v for k, v in hashes.items() if k != relative},
+                  "selected_manifest": canonical(document)}
+        files = [relative, "Cargo.lock"]
+    print(json.dumps({"stable_manifest": stable, "manifest_path": relative, "files": files},
+                     allow_nan=False, separators=(",", ":")))
+except (KeyError, TypeError, ValueError, OSError) as error:
+    print("Cannot bind Cargo manifest requirement: " + str(error), file=sys.stderr)
+    sys.exit(3)
+' "$repo"
+}
+
 # Native readers inherit the session deadline. They must not rewrite files.
 dep_update_snapshot() {
     local repo="$1" request="$2" manager name manifest_path lock_path state native manifest lock rc=0
-    local files hashes='{}' initial_hashes='{}' relative hash manifests='{}' member_path physical_repo python
+    local files hashes='{}' initial_hashes='{}' relative hash manifests='{}' member_path physical_repo python cargo_manifest_state
     if ! manager=$(printf '%s\n' "$request" | jq -ers '
         if length == 1 and (.[0] | type == "object" and
             (.manager | type == "string") and (.name | type == "string" and length > 0 and (test("[[:cntrl:]]") | not)) and
@@ -1942,15 +2019,18 @@ dep_update_snapshot() {
                         select(.name == (($dep.rename // $dep.name) | gsub("-";"_"))) |
                         select(any(.dep_kinds[]; .kind == $dep.kind and .target == $dep.target)) | .pkg] as $ids |
                     [$n.packages[] | select(.id as $id | $ids | index($id) != null)] as $resolved |
-                    {key:([$member.name,$dep.name,($dep.kind // "normal"),($dep.target // "")] | tojson),
-                     member:$member.name,dependency:$dep,resolved:$resolved}] as $edges |
+                    {key:([$member.name,$dep.name,($dep.rename // $dep.name),($dep.kind // "normal"),($dep.target // "")] | tojson),
+                     member:$member.name,manifest_path:$member.manifest_path,dependency:$dep,resolved:$resolved}] as $edges |
                 [$edges[] | select(.member == $request.crate_name and .dependency.name == $request.name and
                     .dependency.kind == kind($request.kind) and .dependency.target == $request.platform)] as $target |
                 if ($target | length) != 1 or ($target[0].resolved | length) != 1 or
                     ($target[0].dependency.source | type) != "string" or ($target[0].dependency.source | startswith("registry+") | not) or
+                    $target[0].resolved[0].source != $target[0].dependency.source or
                     $target[0].resolved[0].name != $request.name or ($target[0].resolved[0].version | type) != "string"
                 then error("Target must identify one direct registry edge") else . end |
-                {actual_version:$target[0].resolved[0].version,dependency_key:$target[0].key,
+                {name:$request.name,actual_version:$target[0].resolved[0].version,dependency_key:$target[0].key,
+                 target_declaration:{manifest_path:$target[0].manifest_path,key:($target[0].dependency.rename // $request.name),
+                                     kind:$target[0].dependency.kind,platform:$target[0].dependency.target},
                  target_requirements:{cargo:$target[0].dependency.req},
                  direct_versions:(reduce $edges[] as $edge ({}; .[$edge.key] = {requirement:$edge.dependency,resolved:[$edge.resolved[] | {name,version,source}]})),
                  lock_metadata:{workspace_members:[$members[].name]},target_source:$target[0].dependency.source,
@@ -1968,9 +2048,31 @@ dep_update_snapshot() {
                     return 3
                 fi
             done < <(printf '%s\n' "$native" | jq -r '. as $n | .packages[] | select(.id as $id | $n.workspace_members | index($id) != null) | .manifest_path')
-            state=$(printf '%s\n' "$state" "$manifests" | jq -cn 'input as $state | input as $manifests | $state + {stable_manifest:$manifests}') || return 3
-            # Native metadata is not a lossless TOML rewrite validator.
-            files='["Cargo.lock"]'
+            # Native metadata omits arbitrary TOML fields. Use a full parser to
+            # compare the selected manifest, never a text substitution or only
+            # the dependency graph. If the parser cannot bind the declaration
+            # (for example a normalized cfg expression), retain lock-only
+            # behavior with every manifest still protected by its full hash.
+            if command -v python3 >/dev/null 2>&1 && python3 -I -c 'import tomllib' 2>/dev/null &&
+               cargo_manifest_state=$(dep_update_cargo_manifest_state "$repo" "$state" "$manifests"); then
+                manifest_path=$(run_with_input "$cargo_manifest_state" jq -er '.manifest_path') || return 3
+                files=$(run_with_input "$cargo_manifest_state" jq -ce '.files') || return 3
+                state=$(printf '%s\n' "$state" "$cargo_manifest_state" | jq -cn 'input as $state | $state + input') || return 3
+                initial_hashes=$(printf '%s\n' "$initial_hashes" "$manifests" | jq -cn 'input as $initial | $initial + input') || return 3
+            else
+                state=$(printf '%s\n' "$state" "$manifests" | jq -cn 'input as $state | input as $manifests | $state + {stable_manifest:$manifests}') || return 3
+                files='["Cargo.lock"]'
+            fi
+            # Validate every tracked manifest again after both readers.
+            while IFS= read -r relative; do
+                _dep_update_evidence_file "$repo" "$relative" || return 3
+                hash=$(git -C "$repo" hash-object -- "$relative") || return 3
+                if ! run_with_input "$manifests" jq -e --arg path "$relative" --arg hash "$hash" '.[$path] == $hash' >/dev/null; then
+                    _dep_update_evidence_error cargo "$name" validation_mutated_files "Cargo inspection changed a tracked manifest"
+                    return 3
+                fi
+            done < <(run_with_input "$manifests" jq -r 'keys[]')
+            state=$(run_with_input "$state" jq -c 'del(.target_declaration)') || return 3
             ;;
         go)
             local modules sums
