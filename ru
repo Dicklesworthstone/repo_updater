@@ -13580,11 +13580,15 @@ process_single_repo_worker() {
             return 0
         fi
 
-        # Git walks up to the enclosing worktree from an ordinary subdirectory.
-        # Only an actual checkout at the resolved destination may be updated.
-        if [[ ! -e "$local_path/.git" ]] || ! is_git_repo "$local_path"; then
-            log_warn "Not a git checkout: $local_path" >&2
-            write_result "$repo_label" "skip" "not_git" "0" "" "$local_path"
+        # A .git entry can still route through core.worktree to a different
+        # checkout. Verify the physical root before inspecting or fetching its
+        # repository, including when .git is a linked-worktree or gitdir file.
+        local checkout_root
+        if [[ ! -e "$local_path/.git" ]] ||
+           ! checkout_root=$(git -C "$local_path" rev-parse --show-toplevel 2>/dev/null) ||
+           [[ ! "$local_path" -ef "$checkout_root" ]]; then
+            log_warn "Not the root of a git checkout: $local_path" >&2
+            write_result "$repo_label" "skip" "not_git" "0" "configured path is not the root of a Git checkout" "$local_path"
             echo "CONFLICT:not_git:$repo_label"
             return 0
         fi
@@ -13613,18 +13617,33 @@ process_single_repo_worker() {
             fi
         done
 
-        local status_info dirty status
+        local status_info dirty status status_rc
         # Even a preliminary fetch updates refs and FETCH_HEAD.
         [[ "$DRY_RUN" == true ]] && fetch_remotes=false
-        status_info=$(get_repo_status "$local_path" "$fetch_remotes" "$branch" false)
+        if status_info=$(get_repo_status "$local_path" "$fetch_remotes" "$branch" false); then
+            status_rc=0
+        else
+            status_rc=$?
+        fi
         status=${status_info#STATUS=}
         status=${status%% *}
         dirty=${status_info#* DIRTY=}
         dirty=${dirty%% *}
 
-        if [[ "$status" == fetch_failed ]]; then
-            log_error "Requested fetch failed: $repo_label" >&2
-            write_result "$repo_label" "pull" "failed" "0" "requested fetch failed" "$local_path"
+        if [[ "$status_rc" -ne 0 || "$status" == fetch_failed ]]; then
+            local status_error="could not inspect configured checkout (exit $status_rc)"
+            [[ "$status" != fetch_failed ]] || status_error="requested fetch failed"
+            log_error "$status_error: $repo_label" >&2
+            write_result "$repo_label" "pull" "failed" "0" "$status_error" "$local_path"
+            echo "FAIL:failed:$repo_label"
+            return 0
+        fi
+        # An incomplete or unexpected status is not permission to pull. In
+        # particular, a checkout may have changed after the first root check.
+        if [[ ! "$status" =~ ^(current|behind|ahead|diverged|no_upstream)$ ||
+              ! "$dirty" =~ ^(true|false)$ ]]; then
+            log_error "Could not verify checkout status: $repo_label" >&2
+            write_result "$repo_label" "pull" "failed" "0" "unrecognized checkout status" "$local_path"
             echo "FAIL:failed:$repo_label"
             return 0
         fi

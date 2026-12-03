@@ -1437,6 +1437,157 @@ test_sync_refuses_inherited_git_routing() {
     e2e_cleanup
 }
 
+test_sync_rejects_redirected_worktree_roots() {
+    local parallel git_entry clone external metadata good state expected
+    for parallel in 1 2; do
+        for git_entry in directory file; do
+            sync_test_setup
+            create_test_remote roots redirected 1
+            create_test_remote roots independent 1
+            configure_ru_repos roots/redirected roots/independent
+            sync_test_finalize_mock
+            run_ru_sync --json
+            assert_equals 0 "$RU_EXIT_CODE" "$git_entry fixture clones both real repositories"
+            clone="$RU_PROJECTS_DIR/redirected"
+            good="$RU_PROJECTS_DIR/independent"
+            external="$E2E_TEMP_DIR/external-checkout"
+            git clone -q "${REMOTE_REGISTRY[roots/redirected]}" "$external" || return 1
+            git -C "$clone" config core.worktree "$external" || return 1
+            metadata="$clone/.git"
+            if [[ "$git_entry" == file ]]; then
+                metadata="$E2E_TEMP_DIR/redirected.git"
+                mv "$clone/.git" "$metadata" || return 1
+                printf 'gitdir: %s\n' "$metadata" > "$clone/.git"
+            fi
+            assert_equals "$external" "$(git -C "$clone" rev-parse --show-toplevel)" \
+                "$git_entry fixture really redirects Git outside the selected destination"
+            add_commit_to_remote roots/redirected 'must not reach the external checkout'
+            add_commit_to_remote roots/independent 'independent update'
+            expected=$(git -C "${REMOTE_REGISTRY[roots/redirected]}" rev-parse HEAD) || return 1
+            cp -a "$clone" "$E2E_TEMP_DIR/selected-before"
+            cp -a "$external" "$E2E_TEMP_DIR/external-before"
+            cp -a "$metadata" "$E2E_TEMP_DIR/metadata-before"
+
+            run_ru_sync "-j$parallel" --json
+            assert_equals 2 "$RU_EXIT_CODE" "$git_entry routing is refused by -j$parallel sync"
+            assert_equals not_git "$(jq -r '.data.repos[] | select(.name == "roots/redirected") | .status' <<< "$RU_STDOUT")" \
+                "The configured destination receives a checkout-identity conflict"
+            assert_equals 1 "$(jq -r '.data.summary.updated' <<< "$RU_STDOUT")" \
+                "The independent repository still completes"
+            assert_equals "$(git -C "${REMOTE_REGISTRY[roots/independent]}" rev-parse HEAD)" \
+                "$(git -C "$good" rev-parse HEAD)" "Independent sync integrates the real upstream commit"
+            assert_success "Refusal preserves all selected destination bytes" diff -r "$E2E_TEMP_DIR/selected-before" "$clone"
+            assert_success "Refusal preserves external checkout bytes, refs and index" diff -r "$E2E_TEMP_DIR/external-before" "$external"
+            assert_success "Refusal performs no fetch or write to redirected Git metadata" diff -r "$E2E_TEMP_DIR/metadata-before" "$metadata"
+            state="$XDG_STATE_HOME/ru/sync_state.json"
+            assert_equals "$clone" "$(jq -r '.pending | join(",")' "$state")" \
+                "The unverified destination remains pending"
+            assert_equals "$good" "$(jq -r '.completed | join(",")' "$state")" \
+                "Only the verified independent destination is complete"
+
+            run_ru_sync --resume "-j$parallel" --json
+            assert_equals 2 "$RU_EXIT_CODE" "Resume cannot convert redirected checkout ownership into success"
+            assert_equals roots/redirected "$(jq -r '.data.repos | map(.name) | join(",")' <<< "$RU_STDOUT")" \
+                "Resume retries only the refused destination"
+            assert_success "Resume still preserves the external checkout" diff -r "$E2E_TEMP_DIR/external-before" "$external"
+            assert_success "Resume still preserves the selected metadata" diff -r "$E2E_TEMP_DIR/metadata-before" "$metadata"
+
+            git -C "$clone" config --unset core.worktree || return 1
+            run_ru_sync --resume "-j$parallel" --json
+            assert_equals 0 "$RU_EXIT_CODE" "Correcting the worktree binding allows the pending update"
+            assert_equals "$expected" "$(git -C "$clone" rev-parse HEAD)" "Recovery updates the actual configured checkout"
+            assert_success "Recovery never updates the formerly redirected checkout" diff -r "$E2E_TEMP_DIR/external-before" "$external"
+            assert_true "test ! -e '$state'" "Verified recovery retires the pending checkpoint"
+            e2e_preserve_on_failure
+            e2e_cleanup
+        done
+    done
+}
+
+test_sync_preserves_checkout_after_status_inspection_failure() {
+    local parallel clone good state
+    for parallel in 1 2; do
+        sync_test_setup
+        create_test_remote status failed 1
+        create_test_remote status independent 1
+        configure_ru_repos status/failed status/independent
+        sync_test_finalize_mock
+        run_ru_sync --json
+        assert_equals 0 "$RU_EXIT_CODE" "Status failure fixture creates real checkouts"
+        clone="$RU_PROJECTS_DIR/failed"
+        good="$RU_PROJECTS_DIR/independent"
+        add_commit_to_remote status/failed 'pending update'
+        add_commit_to_remote status/independent 'independent update'
+        cp -a "$clone" "$E2E_TEMP_DIR/selected-before"
+
+        # Fail only the status inspection after the worker's initial root
+        # validation has succeeded. All other Git commands remain native.
+        cat > "$E2E_TEMP_DIR/fail-status-inspection.bash" <<'BASH'
+git() {
+    if [[ "${FUNCNAME[1]:-}" == get_repo_status && "${2:-}" == "$RU_TEST_INSPECTION_REPO" &&
+          "${3:-}" == rev-parse && "${4:-}" == --show-toplevel ]]; then
+        printf 'injected status inspection failure\n' >> "$RU_TEST_INSPECTION_LOG"
+        return 73
+    fi
+    command git "$@"
+}
+BASH
+        RU_TEST_INSPECTION_REPO="$clone" RU_TEST_INSPECTION_LOG="$E2E_TEMP_DIR/inspection.log" \
+            BASH_ENV="$E2E_TEMP_DIR/fail-status-inspection.bash" run_ru_sync "-j$parallel" --json
+        assert_file_contains "$E2E_TEMP_DIR/inspection.log" 'injected status inspection failure' \
+            "The -j$parallel run reaches the actual failing status inspection"
+        assert_equals 1 "$RU_EXIT_CODE" "Failed status inspection cannot authorize a pull"
+        assert_equals failed "$(jq -r '.data.repos[] | select(.name == "status/failed") | .status' <<< "$RU_STDOUT")" \
+            "The unverified checkout has a failure receipt"
+        assert_equals 1 "$(jq -r '.data.summary.updated' <<< "$RU_STDOUT")" "Independent work still completes after inspection failure"
+        assert_success "Inspection failure leaves checkout bytes, refs and index intact" diff -r "$E2E_TEMP_DIR/selected-before" "$clone"
+        state="$XDG_STATE_HOME/ru/sync_state.json"
+        assert_equals "$clone" "$(jq -r '.pending | join(",")' "$state")" "Uninspected work remains resumable"
+        assert_equals "$good" "$(jq -r '.completed | join(",")' "$state")" "Inspection failure never creates a completion receipt"
+
+        run_ru_sync --resume "-j$parallel" --json
+        assert_equals 0 "$RU_EXIT_CODE" "Resume succeeds after status inspection becomes available"
+        assert_equals "$(git -C "${REMOTE_REGISTRY[status/failed]}" rev-parse HEAD)" \
+            "$(git -C "$clone" rev-parse HEAD)" "Resume integrates the previously unverified update"
+        e2e_preserve_on_failure
+        e2e_cleanup
+    done
+}
+
+test_sync_accepts_linked_worktree_roots() {
+    local parallel primary linked primary_head branch
+    for parallel in 1 2; do
+        sync_test_setup
+        create_test_remote roots shared 1
+        create_test_remote roots ordinary 1
+        configure_ru_repos 'roots/shared as primary' roots/ordinary
+        sync_test_finalize_mock
+        run_ru_sync --json
+        assert_equals 0 "$RU_EXIT_CODE" "Linked-worktree fixture creates real checkouts"
+        primary="$RU_PROJECTS_DIR/primary"
+        linked="$RU_PROJECTS_DIR/linked"
+        primary_head=$(git -C "$primary" rev-parse HEAD) || return 1
+        branch=$(git -C "$primary" symbolic-ref --short HEAD) || return 1
+        git -C "$primary" worktree add -q -b linked "$linked" "$branch" || return 1
+        git -C "$linked" branch --set-upstream-to="origin/$branch" >/dev/null || return 1
+        assert_true "test -f '$linked/.git'" "The selected linked worktree uses a Git metadata file"
+        printf '%s\n' 'roots/shared as linked' roots/ordinary > "$RU_CONFIG_DIR/repos.d/public.txt"
+        add_commit_to_remote roots/shared 'linked worktree update'
+        add_commit_to_remote roots/ordinary 'ordinary checkout update'
+
+        run_ru_sync "-j$parallel" --json
+        assert_equals 0 "$RU_EXIT_CODE" "Exact linked-worktree roots remain supported with -j$parallel"
+        assert_equals 2 "$(jq -r '.data.summary.updated' <<< "$RU_STDOUT")" "Both selected worktrees integrate their remote updates"
+        assert_equals "$(git -C "${REMOTE_REGISTRY[roots/shared]}" rev-parse HEAD)" \
+            "$(git -C "$linked" rev-parse HEAD)" "The linked worktree reaches the real remote commit"
+        assert_equals "$primary_head" "$(git -C "$primary" rev-parse HEAD)" "The unselected primary worktree keeps its original HEAD"
+        assert_true "test ! -e '$primary/changes.txt'" "Updating the linked worktree does not write into the primary worktree"
+        assert_file_contains "$linked/changes.txt" 'linked worktree update' "The selected worktree receives the actual incoming bytes"
+        e2e_preserve_on_failure
+        e2e_cleanup
+    done
+}
+
 test_sync_previews_preserve_pending_run() {
     sync_test_setup
     create_test_remote preview completed 1
@@ -1733,6 +1884,9 @@ test_resume_rechecks_changed_pin_and_clone_mode() {
 log_suite_start "E2E Tests: Sync Workflow Scenarios (bd-h0m0)"
 
 run_test test_sync_refuses_inherited_git_routing
+run_test test_sync_rejects_redirected_worktree_roots
+run_test test_sync_preserves_checkout_after_status_inspection_failure
+run_test test_sync_accepts_linked_worktree_roots
 run_test test_sync_previews_preserve_pending_run
 run_test test_serial_sync_requires_worker_receipts
 run_test test_failed_sync_resumes_only_pending_repos

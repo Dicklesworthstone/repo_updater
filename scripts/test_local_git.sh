@@ -500,7 +500,7 @@ test_pin_worker_routes_and_propagates_pull_failure() {
         get_repo_status() { printf 'STATUS=no_upstream DIRTY=%s\n' "$ru_probe_dirty"; }
         repo_matches_requested_ref() { [[ "$ru_probe_matches" == true ]]; }
         git() {
-            if [[ "${3:-}" == rev-parse && "${4:-}" == --absolute-git-dir ]]; then
+            if [[ "${3:-}" == rev-parse && ( "${4:-}" == --absolute-git-dir || "${4:-}" == --show-toplevel ) ]]; then
                 command git "$@"
             else
                 return "$ru_probe_symbolic_rc"
