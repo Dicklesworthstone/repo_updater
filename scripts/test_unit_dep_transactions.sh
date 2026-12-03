@@ -56,6 +56,11 @@ set -uo pipefail
 while read -r old new ref; do
     printf '%s %s %s\n' "$old" "$new" "$ref" >> "$TX_ROOT/received-updates"
     [[ "$TX_MODE" != push-rejected ]] || exit 17
+    if [[ -n "${TX_RETRY_BARRIER:-}" ]]; then
+        printf '%s\n' "$$" > "$TX_RETRY_BARRIER.entered"
+        trap 'printf "stopped\n" > "$TX_RETRY_BARRIER.stopped"; exit 143' TERM INT
+        while [[ ! -f "$TX_RETRY_BARRIER.release" ]]; do sleep 0.05; done
+    fi
     for commit in $(git rev-list "$old..$new"); do
         tree=$(git show -s --format=%T "$commit") || exit 2
         awk -v head="$commit" -v tree="$tree" '$1==head && $2==tree {found=1} END {exit !found}' "$TX_ROOT/tested" || exit 18
@@ -129,7 +134,7 @@ repo=$(cat "$TX_ROOT/ntm.repo") || exit 2
 name=$(cat "$TX_ROOT/target") || exit 2
 before=$(git -C "$repo" rev-parse HEAD) || exit 2
 printf '%s\n' "$before" > "$TX_ROOT/agent.before"
-if [[ "$TX_MODE" == agent-timeout ]]; then
+if [[ "$TX_MODE" == agent-timeout || ( "$TX_MODE" == second-agent-timeout && "$name" == beta ) ]]; then
     sleep 20 & child=$!
     printf '%s\n' "$child" > "$TX_ROOT/timeout.child"
     wait "$child"
@@ -307,6 +312,11 @@ tx_assert_scenario() {
     evidence=$(jq -er '.evidence_dir' <<< "$result") || return 1
     assert_file_exists "$evidence/requests.json" "$mode/$publication retains its requested inventory"
     assert_file_exists "$evidence/result.json" "$mode/$publication retains its final receipt"
+    if [[ "$publication" == push && "$count" -gt 0 ]]; then
+        assert_file_exists "$evidence/publication-recovery.json" "$mode/$publication retains authorized publication intent"
+    else
+        assert_file_not_exists "$evidence/publication-recovery.json" "$mode/$publication cannot authorize unverified or no-push work"
+    fi
     [[ "$TF_ASSERTIONS_FAILED" -eq "$failures_before" ]]
 }
 
@@ -334,6 +344,177 @@ test_dep_transaction_deadlines_and_rejected_publication() {
         tx_assert_scenario "$mode" push || ((failures+=1))
     done
     [[ "$failures" -eq 0 ]]
+}
+
+tx_retry_cli() {
+    env PATH="$TX_ROOT/retry-bin:$TX_ORIGINAL_PATH" CI=true RU_CHECK_UPDATES=false \
+        RU_CONFIG_DIR="$TX_ROOT/config/ru" RU_STATE_DIR="$TX_ROOT/state/ru" RU_PROJECTS_DIR="$TX_ROOT/projects" \
+        bash "$TX_PROJECT_DIR/ru" dep-update --timeout=20 --json "$@" > "$TX_ROOT/retry.stdout" 2> "$TX_ROOT/retry.stderr"
+}
+
+test_dep_transaction_publication_recovery() {
+    local failures_before=$TF_ASSERTIONS_FAILED root repo before after plan command result evidence rc=0
+    local agent_hash native_hash tests_hash receiver_hash receipt_hash option mode barrier pid started elapsed hook_pid hook_state
+    local TX_ROOT TX_MODE=push-rejected TX_NATIVE_NPM=false NPM_CONFIG_CACHE PATH="$TX_ORIGINAL_PATH"
+    root=$(tx_create_fixture push-rejected '["alpha","beta"]') || return 1
+    TX_ROOT="$root"; repo="$root/project"; PATH="$root/bin:$TX_ORIGINAL_PATH"; NPM_CONFIG_CACHE="$root/npm-cache"
+    export TX_ROOT TX_MODE TX_NATIVE_NPM TX_REAL_NPM NPM_CONFIG_CACHE PATH
+    export CI=true RU_CHECK_UPDATES=false AGENT_SWEEP_SECRET_SCAN=block
+    printf 'Retained publication recovery fixture: %s\n' "$root" >&2
+    plan=$(tx_plan '["alpha","beta"]') || return 1
+    printf '%s\n' "$plan" > "$root/plan.json"
+    before=$(git -C "$repo" rev-parse HEAD) || return 1
+    printf -v command 'bash %q' "$root/project-test.sh"
+    result=$(run_dep_update_transactions "$repo" "$plan" "$command" 45 codex false 1) 2> "$root/transaction.stderr" || rc=$?
+    printf '%s\n' "$result" > "$root/result.json"
+    assert_equals 1 "$rc" 'Rejected dependency push returns partial failure'
+    tx_json_assert "$result" '.status=="partial" and .deps_updated==2 and .publication.status=="failed"' 'Failed transport retains two independently verified local updates'
+    evidence=$(jq -er '.evidence_dir' <<< "$result") || return 1
+    after=$(git -C "$repo" rev-parse HEAD) || return 1
+    assert_equals "$before" "$(git -C "$root/receiver.git" rev-parse refs/heads/main)" 'Rejected receiver did not move'
+    assert_file_exists "$evidence/publication-recovery.json" 'Publication intent survives a rejected push'
+    [[ -f "$evidence/publication-recovery.json" ]] || return 1
+    cp "$evidence/publication-recovery.json" "$root/original-receipt.json" || return 1
+    agent_hash=$(sha256sum "$root/ntm.args"); native_hash=$(sha256sum "$root/npm.calls")
+    tests_hash=$(sha256sum "$root/tests.trace"); receiver_hash=$(sha256sum "$root/received-updates")
+    receipt_hash=$(sha256sum "$evidence/publication-recovery.json")
+    mkdir -p "$root/retry-bin" "$root/config/ru" "$root/state/ru" "$root/projects" || return 1
+    for option in ntm tmux claude codex npm pnpm yarn cargo go composer pip; do
+        printf '#!/usr/bin/env bash\nprintf "%%s %%s\\n" "$0" "$*" >> "$TX_ROOT/unexpected-retry-tool"\nexit 99\n' > "$root/retry-bin/$option"
+        chmod +x "$root/retry-bin/$option" || return 1
+    done
+    TX_MODE=success
+    rc=0; tx_retry_cli "--retry-push=$evidence" --dry-run || rc=$?
+    cp "$root/retry.stdout" "$root/dry-run.stdout" || return 1
+    cp "$root/retry.stderr" "$root/dry-run.stderr" || return 1
+    assert_equals 0 "$rc" 'CLI can preview saved publication without package tools or agents'
+    tx_json_assert "$(cat "$root/retry.stdout")" '.data.mode=="retry-push" and .data.updated==0 and .data.results[0].status=="pending" and .data.results[0].deps_updated==0 and .data.results[0].deps_published==0 and (.data.results[0].retained_updates|length)==2' 'Retry preview distinguishes prior verified work from new updates'
+    assert_equals "$receiver_hash" "$(sha256sum "$root/received-updates")" 'Retry preview does not contact the push receiver'
+
+    mkdir "$repo/.git/ru-dep-update.lock" || return 1
+    rc=0; tx_retry_cli "--retry-push=$evidence" || rc=$?
+    assert_equals 1 "$rc" 'Publication retry respects the normal dependency transaction lock'
+    assert_dir_exists "$repo/.git/ru-dep-update.lock" 'Retry preserves an existing ownership lock'
+    mv "$repo/.git/ru-dep-update.lock" "$root/held-lock" || return 1
+    cp "$repo/base.txt" "$root/base.saved" || return 1
+    git -C "$repo" update-index --skip-worktree base.txt || return 1
+    printf 'later hidden user work\n' >> "$repo/base.txt"
+    rc=0; tx_retry_cli "--retry-push=$evidence" || rc=$?
+    assert_equals 1 "$rc" 'Hidden tracked changes cannot bypass publication recovery checks'
+    assert_file_contains "$repo/base.txt" 'later hidden user work' 'Refusal preserves hidden user work'
+    git -C "$repo" update-index --no-skip-worktree base.txt || return 1
+    rc=0; tx_retry_cli "--retry-push=$evidence" || rc=$?
+    assert_equals 1 "$rc" 'A dirty checkout cannot replay a saved publication'
+    assert_file_contains "$repo/base.txt" 'later hidden user work' 'Refusal preserves visible user work'
+    cp "$root/base.saved" "$repo/base.txt" || return 1
+    git -C "$repo" remote set-url origin "$root/other.git" || return 1
+    rc=0; tx_retry_cli "--retry-push=$evidence" || rc=$?
+    assert_equals 1 "$rc" 'A changed destination cannot receive the recorded commits'
+    assert_equals "$before" "$(git -C "$root/other.git" rev-parse refs/heads/main)" 'Changed destination stays unchanged'
+    git -C "$repo" remote set-url origin "$root/receiver.git" || return 1
+    git -C "$repo" switch -qc later-work || return 1
+    git -C "$repo" commit --allow-empty -qm 'Later user commit' || return 1
+    rc=0; tx_retry_cli "--retry-push=$evidence" || rc=$?
+    assert_equals 1 "$rc" 'Changed branch and HEAD cannot replay prior authorization'
+    assert_equals refs/heads/later-work "$(git -C "$repo" symbolic-ref HEAD)" 'Refusal preserves the current branch'
+    git -C "$repo" switch -q main || return 1
+    mkdir "$root/copied-evidence" || return 1
+    cp "$root/original-receipt.json" "$root/copied-evidence/publication-recovery.json" || return 1
+    rc=0; tx_retry_cli "--retry-push=$root/copied-evidence" || rc=$?
+    assert_equals 1 "$rc" 'Receipt from another evidence directory cannot be substituted'
+    jq --arg before "$before" '.updates[0].tests.verified_head=$before' "$root/original-receipt.json" > "$evidence/publication-recovery.json" || return 1
+    rc=0; tx_retry_cli "--retry-push=$evidence" || rc=$?
+    assert_equals 1 "$rc" 'A receipt whose tests do not bind the commit is refused'
+    cp "$root/original-receipt.json" "$evidence/publication-recovery.json" || return 1
+    for option in --no-push --manager=npm --include=alpha --exclude=beta --major --test-cmd=true --max-fix-attempts=1 --agent=codex "--repo=$repo"; do
+        rc=0; tx_retry_cli "--retry-push=$evidence" "$option" || rc=$?
+        assert_equals 4 "$rc" "Publication recovery rejects conflicting $option"
+    done
+    assert_equals "$receiver_hash" "$(sha256sum "$root/received-updates")" 'All failed ownership and receipt checks precede receiver mutation'
+
+    for mode in timeout interrupt; do
+        barrier="$root/$mode-barrier"; started=$SECONDS
+        env PATH="$root/retry-bin:$TX_ORIGINAL_PATH" CI=true RU_CHECK_UPDATES=false TX_RETRY_BARRIER="$barrier" \
+            RU_CONFIG_DIR="$root/config/ru" RU_STATE_DIR="$root/state/ru" RU_PROJECTS_DIR="$root/projects" \
+            bash "$TX_PROJECT_DIR/ru" dep-update --json "--retry-push=$evidence" --timeout=5 \
+            > "$root/$mode.stdout" 2> "$root/$mode.stderr" &
+        pid=$!
+        while [[ ! -f "$barrier.entered" ]] && kill -0 "$pid" 2>/dev/null && (( SECONDS - started < 7 )); do sleep 0.05; done
+        assert_file_exists "$barrier.entered" "$mode reaches the real blocking receiver"
+        if [[ "$mode" == interrupt ]]; then kill -TERM "$pid" 2>/dev/null || true; fi
+        rc=0; wait "$pid" || rc=$?
+        elapsed=$((SECONDS - started))
+        if [[ "$mode" == timeout ]]; then
+            assert_equals 1 "$rc" 'Expired publication retry returns partial failure'
+            tx_json_assert "$(cat "$root/$mode.stdout")" '._meta.exit_code==1 and .data.results[0].status=="timeout" and .data.results[0].publication.status=="uncertain" and .data.results[0].deps_updated==0' 'Deadline reports uncertain transport without claiming new updates'
+        else
+            assert_equals 5 "$rc" 'Interrupted publication retry returns the interruption exit code'
+            tx_json_assert "$(cat "$root/$mode.stdout")" '._meta.exit_code==5 and .data.results[0].status=="interrupted" and .data.results[0].publication.status=="uncertain" and .data.results[0].deps_updated==0' 'Cancellation retains a typed uncertain publication result'
+        fi
+        assert_true "[[ $elapsed -lt 10 ]]" "$mode returns within the transport deadline and cleanup allowance"
+        if [[ -f "$barrier.entered" ]]; then
+            hook_pid=$(cat "$barrier.entered")
+            hook_state=$(ps -o stat= -p "$hook_pid" 2>/dev/null || true)
+            assert_true "[[ -z '$hook_state' || '$hook_state' == Z* ]]" "$mode stops the actual owned receive hook"
+        fi
+        printf 'release\n' > "$barrier.release"
+        sleep 0.2
+        assert_equals "$before" "$(git -C "$root/receiver.git" rev-parse refs/heads/main)" "$mode cannot publish later after returning"
+        assert_equals "$after" "$(git -C "$repo" rev-parse HEAD)" "$mode preserves the verified local commits"
+    done
+
+    rc=0; tx_retry_cli "--retry-push=$evidence" || rc=$?
+    assert_equals 0 "$rc" 'Retry publishes retained verified work after the receiver recovers'
+    tx_json_assert "$(cat "$root/retry.stdout")" '.data.updated==0 and .data.published==1 and .data.failed==0 and .data.results[0].status=="success" and .data.results[0].deps_updated==0 and .data.results[0].deps_published==2 and .data.results[0].publication.status=="success"' 'Successful recovery reports publication separately from updates'
+    assert_equals "$after" "$(git -C "$root/receiver.git" rev-parse refs/heads/main)" 'The real receiver reaches exactly the retained tested HEAD'
+    receiver_hash=$(sha256sum "$root/received-updates")
+    rc=0; tx_retry_cli "--retry-push=$evidence" || rc=$?
+    assert_equals 0 "$rc" 'Repeated recovery confirms an already published HEAD'
+    assert_equals "$receiver_hash" "$(sha256sum "$root/received-updates")" 'Idempotent recovery sends no additional receiver update'
+    assert_equals "$after" "$(git -C "$repo" rev-parse HEAD)" 'Retries create no new local commit'
+    assert_equals "$agent_hash" "$(sha256sum "$root/ntm.args")" 'Retries start no agent session'
+    assert_equals "$native_hash" "$(sha256sum "$root/npm.calls")" 'Retries do not rerun package discovery or installation'
+    assert_equals "$tests_hash" "$(sha256sum "$root/tests.trace")" 'Retries do not invent new test execution'
+    assert_equals "$receipt_hash" "$(sha256sum "$evidence/publication-recovery.json")" 'All retries preserve the original immutable publication receipt'
+    assert_file_not_exists "$root/unexpected-retry-tool" 'The real retry CLI never invokes package managers or agent tools'
+    [[ "$TF_ASSERTIONS_FAILED" -eq "$failures_before" ]]
+}
+
+test_dep_transaction_recovery_after_partial_timeout() {
+    local failures_before=$TF_ASSERTIONS_FAILED root repo before after plan command result evidence rc=0 agent_hash tests_hash
+    local TX_ROOT TX_MODE=second-agent-timeout TX_NATIVE_NPM=false NPM_CONFIG_CACHE PATH="$TX_ORIGINAL_PATH"
+    root=$(tx_create_fixture second-agent-timeout '["alpha","beta"]') || return 1
+    TX_ROOT="$root"; repo="$root/project"; PATH="$root/bin:$TX_ORIGINAL_PATH"; NPM_CONFIG_CACHE="$root/npm-cache"
+    export TX_ROOT TX_MODE TX_NATIVE_NPM TX_REAL_NPM NPM_CONFIG_CACHE PATH
+    export CI=true RU_CHECK_UPDATES=false AGENT_SWEEP_SECRET_SCAN=block
+    printf 'Retained partial deadline recovery fixture: %s\n' "$root" >&2
+    plan=$(tx_plan '["alpha","beta"]') || return 1
+    printf '%s\n' "$plan" > "$root/plan.json"
+    before=$(git -C "$repo" rev-parse HEAD) || return 1
+    printf -v command 'bash %q' "$root/project-test.sh"
+    result=$(run_dep_update_transactions "$repo" "$plan" "$command" 15 codex false 1) 2> "$root/transaction.stderr" || rc=$?
+    printf '%s\n' "$result" > "$root/result.json"
+    assert_equals 1 "$rc" 'Later dependency deadline returns partial failure'
+    tx_json_assert "$result" '.status=="timeout" and .deps_updated==1 and [.dependencies[]|select(.status=="updated")|.name]==["alpha"]' 'Deadline preserves only the earlier independently verified update'
+    evidence=$(jq -er '.evidence_dir' <<< "$result") || return 1
+    after=$(git -C "$repo" rev-parse HEAD) || return 1
+    assert_file_exists "$evidence/publication-recovery.json" 'Earlier verified work retains publication intent even when the deadline prevents the first push'
+    [[ -f "$evidence/publication-recovery.json" ]] || return 1
+    assert_file_not_exists "$root/received-updates" 'Expired update deadline performs no initial publication'
+    assert_equals "$before" "$(git -C "$root/receiver.git" rev-parse refs/heads/main)" 'Receiver remains at its original HEAD before recovery'
+    assert_equals 1 "$(git -C "$repo" rev-list --count "$before..$after")" 'Timed-out dependency creates no retained extra commit'
+    tx_json_assert "$(cat "$evidence/publication-recovery.json")" '.unresolved_dependencies==1 and (.updates|length)==1 and .updates[0].name=="alpha"' 'Recovery intent retains the unresolved request separately'
+    agent_hash=$(sha256sum "$root/ntm.args"); tests_hash=$(sha256sum "$root/tests.trace")
+    mkdir -p "$root/retry-bin" "$root/config/ru" "$root/state/ru" "$root/projects" || return 1
+    TX_MODE=success
+    rc=0; tx_retry_cli "--retry-push=$evidence" || rc=$?
+    assert_equals 0 "$rc" 'Verified earlier work can be published after a later dependency timed out'
+    tx_json_assert "$(cat "$root/retry.stdout")" '.data.updated==0 and .data.published==1 and .data.results[0].deps_updated==0 and .data.results[0].deps_published==1 and .data.results[0].unresolved_dependencies==1' 'Successful publication does not claim the timed-out dependency was updated'
+    assert_equals "$after" "$(git -C "$root/receiver.git" rev-parse refs/heads/main)" 'Recovery publishes exactly the earlier tested HEAD'
+    assert_equals 1.0.0 "$(git -C "$root/receiver.git" show refs/heads/main:package-lock.json | jq -r '.packages["node_modules/beta"].version')" 'Timed-out dependency remains unchanged at the receiver'
+    assert_equals "$agent_hash" "$(sha256sum "$root/ntm.args")" 'Recovery never restarts the timed-out agent'
+    assert_equals "$tests_hash" "$(sha256sum "$root/tests.trace")" 'Recovery preserves the original test execution evidence'
+    [[ "$TF_ASSERTIONS_FAILED" -eq "$failures_before" ]]
 }
 
 test_dep_transaction_git_environment() {
@@ -955,6 +1136,8 @@ if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
         run_test test_dep_transaction_success_and_partial
         run_test test_dep_transaction_refusals
         run_test test_dep_transaction_deadlines_and_rejected_publication
+        run_test test_dep_transaction_publication_recovery
+        run_test test_dep_transaction_recovery_after_partial_timeout
         run_test test_dep_transaction_git_environment
         run_test test_dep_transaction_native_npm
         run_test test_dep_transaction_native_yarn

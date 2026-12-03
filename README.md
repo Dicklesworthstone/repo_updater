@@ -3183,14 +3183,35 @@ ru dep-update --no-push
 ru dep-update --timeout=1800
 ```
 
+### Retrying Publication
+
+If a push fails, the verified dependency commits remain in your local repository. Use the original run's `evidence_dir` to retry publication directly:
+
+```bash
+# Verify the retained work and destination without contacting the remote
+ru dep-update --retry-push=/tmp/ru-dep-update.RUN --dry-run
+
+# Publish those exact verified commits after fixing the transport problem
+ru dep-update --retry-push=/tmp/ru-dep-update.RUN --timeout=120 --json
+```
+
+Recovery requires the original clean checkout, branch, tested commits and configured push destination. It refuses subsequent user changes or a changed destination and preserves that work for inspection. It does not start agents, rescan dependencies, reinstall packages or rerun tests; package managers and AI providers are not required for this mode. Each attempt retains its own diagnostics alongside the immutable publication receipt, and repeating a successful retry confirms the same remote HEAD.
+
+JSON results keep `updated` and `deps_updated` at zero. `published` counts the recovered repository, `deps_published` counts its retained updates, and `retained_updates` carries their original verification receipts. `unresolved_dependencies` preserves the count of earlier requests that did not succeed; publishing the retained commits does not resolve those requests.
+
+Combine `--retry-push` only with `--dry-run`, `--timeout` and output options. A `--no-push` run does not create publication authorization. If a retry times out or is interrupted during transport, its result reports publication as uncertain; retrying the same receipt verifies the actual receiver before continuing.
+
+Updates and publication retries share an owner-identified repository lock. An interrupted lock operation can recover after its recorded owner exits. Anonymous lock files or directories left by older versions are preserved because their ownership cannot be established; finish those older processes before recovering their locks, and avoid running old and new versions against the same repository concurrently.
+
 ### Exit Codes
 
 | Code | Meaning |
 |------|---------|
-| `0` | All updates successful |
-| `1` | Some dependencies failed to update |
+| `0` | All updates successful, or publication recovery completed |
+| `1` | Some dependencies failed to update, or publication recovery failed |
 | `3` | Missing dependencies (ntm, claude-code) |
 | `4` | Invalid arguments |
+| `5` | Publication retry interrupted |
 
 ---
 

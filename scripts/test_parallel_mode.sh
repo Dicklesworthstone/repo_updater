@@ -142,7 +142,8 @@ test_stale_release_cannot_remove_new_holder() {
     (
         # Delay only the real unlink operation after stale-owner inspection.
         rm() {
-            if [[ "${2:-}" == "$lock_dir/owner" ]]; then
+            if [[ "${!#}" == "$lock_dir/owner" ||
+                  ( "${!#}" == owner && . -ef "$lock_dir" ) ]]; then
                 : > "$temp_dir/cleanup-ready"
                 for ((attempt=0; attempt<500; attempt++)); do
                     [[ -f "$temp_dir/resume-cleanup" ]] && break

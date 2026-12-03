@@ -4993,6 +4993,201 @@ dep_update_promote_candidate() {
     dep_update_repo_matches "$repo" "$candidate" "$ref" "$npm_lock" "$inspection_deadline" "$inspection_dir"
 }
 
+# A recovery receipt authorizes only the ordered commits already installed,
+# tested and promoted by this run. Bind it to its original evidence directory.
+dep_update_publication_receipt() {
+    local evidence="$1"
+    jq -cse --arg evidence "$evidence" '
+        def oid: type == "string" and test("^[0-9a-f]{40}([0-9a-f]{24})?$");
+        def text: type == "string" and length > 0;
+        select(length == 1) | .[0] |
+        select(.schema == 1 and .workflow == "dep-update" and .evidence_dir == $evidence and
+            (.repo | text and startswith("/")) and (.git_dir | text and startswith("/")) and
+            (.before_head | oid) and (.after_head | oid) and (.after_tree | oid) and
+            .before_head != .after_head and (.ref | text and startswith("refs/heads/")) and
+            (.target | type == "object") and (.target.remote | text) and
+            (.target.ref | text and startswith("refs/heads/")) and
+            (.target.urls | type == "array" and length > 0 and all(.[]; text)) and
+            (.updates | type == "array" and length > 0) and
+            (.unresolved_dependencies | type == "number" and . >= 0 and floor == .) and
+            all(.updates[]; . as $update |
+                .status == "updated" and (.manager | text) and (.name | text) and
+                (.requested_version | text) and (.actual_version | text) and
+                (.actual_version | ltrimstr("v")) == (.requested_version | ltrimstr("v")) and
+                (.commit | oid) and .verified_head == .commit and
+                .tests.required == true and .tests.status == "success" and
+                .tests.ran == true and .tests.ok == true and .tests.exit_code == 0 and
+                .tests.work_unchanged == true and .tests.verified_head == .commit and
+                (.tests.command | text) and
+                .install.ran == true and .install.ok == true and .install.exit_code == 0 and
+                all(.installed, .installed_after_tests;
+                    .status == "success" and .manager == $update.manager and .name == $update.name and
+                    (.actual_version | text) and
+                    (.actual_version | ltrimstr("v")) == ($update.actual_version | ltrimstr("v"))) and
+                (.evidence_dir | text and startswith($evidence + "/"))) and
+            ([.updates[].commit] | length == (unique | length)) and
+            .updates[-1].commit == .after_head)
+    '
+}
+
+# Save before the first transport write, including when a later request timed
+# out after earlier updates were verified. A no-push run never calls this.
+save_dep_update_publication() {
+    local repo="$1" evidence="$2" before="$3" head="$4" ref="$5" target="$6" records="$7"
+    local git_dir tree receipt
+    git_routing_environment_safe || return 1
+    [[ "$(agent_sweep_repo_root "$repo")" == "$repo" &&
+       "$(git -C "$repo" rev-parse HEAD)" == "$head" &&
+       "$(git -C "$repo" symbolic-ref --quiet HEAD)" == "$ref" ]] || return 1
+    git_dir=$(agent_sweep_repo_git_dir "$repo") || return 1
+    tree=$(git -C "$repo" rev-parse "$head^{tree}") || return 1
+    receipt=$(printf '%s\n' "$target" "$records" | jq -cn \
+        --arg repo "$repo" --arg git_dir "$git_dir" --arg evidence "$evidence" \
+        --arg before "$before" --arg head "$head" --arg tree "$tree" --arg ref "$ref" '
+        input as $target | input as $records |
+        {schema:1,workflow:"dep-update",repo:$repo,git_dir:$git_dir,evidence_dir:$evidence,
+         before_head:$before,after_head:$head,after_tree:$tree,ref:$ref,target:$target,
+         updates:[$records[] | select(.status == "updated")],
+         unresolved_dependencies:([$records[] | select(.status != "updated" and .status != "skipped")] | length)}
+    ' | dep_update_publication_receipt "$evidence") || return 1
+    [[ ! -e "$evidence/publication-recovery.json" && ! -L "$evidence/publication-recovery.json" ]] || return 1
+    write_json_atomic "$evidence/publication-recovery.json" "$receipt"
+}
+
+# Execute only inside the deadline worker. Reuse the normal transaction lock
+# and guarded publication transport without starting package tools or agents.
+retry_dep_update_publication_work() {
+    local receipt="$1" attempt="$2" dry_run="$3"
+    local repo head ref before tree target git_dir common lock lock_owner lock_cleanup changes
+    local expected_commits actual_commits commit previous
+    repo=$(run_with_input "$receipt" jq -r '.repo') || return 1
+    head=$(run_with_input "$receipt" jq -r '.after_head') || return 1
+    ref=$(run_with_input "$receipt" jq -r '.ref') || return 1
+    before=$(run_with_input "$receipt" jq -r '.before_head') || return 1
+    tree=$(run_with_input "$receipt" jq -r '.after_tree') || return 1
+    target=$(run_with_input "$receipt" jq -c '.target') || return 1
+    git_routing_environment_safe || return 1
+    [[ "$(agent_sweep_repo_root "$repo")" == "$repo" ]] || return 1
+    git_dir=$(agent_sweep_repo_git_dir "$repo") || return 1
+    [[ "$git_dir" == "$(run_with_input "$receipt" jq -r '.git_dir')" ]] || return 1
+    common=$(git -C "$repo" rev-parse --git-common-dir) || return 1
+    [[ "$common" == /* ]] || common="$repo/$common"
+    common=$(cd "$common" && pwd -P) || return 1
+    lock="$common/ru-dep-update.lock"
+    [[ ! -L "$lock" && ! -L "$lock/owner" ]] || return 1
+    if [[ -f "$lock/owner" ]] && IFS= read -r lock_owner < "$lock/owner" &&
+       [[ "$lock_owner" =~ ^[1-9][0-9]*$ ]] && ! kill -0 "$lock_owner" 2>/dev/null; then
+        dir_lock_release "$lock" || return 1
+    fi
+    if ! dir_lock_acquire "$lock" 0; then
+        log_error "Another dependency update or publication retry owns this repository"
+        return 1
+    fi
+    printf -v lock_cleanup 'dir_lock_release %q' "$lock"
+    # Freeze the quoted path while this function owns it; EXIT runs after return.
+    # shellcheck disable=SC2064
+    trap "$lock_cleanup" EXIT
+    dep_update_repo_matches "$repo" "$head" "$ref" || return 1
+    agent_sweep_operation_in_progress "$git_dir" && return 1
+    git -C "$repo" ls-files -v | LC_ALL=C awk '/^[a-zS] / { hidden=1 } END { exit hidden+0 }' || return 1
+    changes=$(GIT_OPTIONAL_LOCKS=0 git -c core.fsmonitor=false -C "$repo" status \
+        --porcelain=v1 --ignore-submodules=none --untracked-files=all) || return 1
+    [[ -z "$changes" && "$(git -C "$repo" rev-parse "$head^{tree}")" == "$tree" ]] || return 1
+    [[ "$(get_commit_publication_target "$repo")" == "$target" ]] || {
+        log_error "Publication destination differs from the saved dependency update run"
+        return 1
+    }
+    expected_commits=$(run_with_input "$receipt" jq -c '[.updates[].commit]') || return 1
+    actual_commits=$(git -C "$repo" rev-list --reverse "$before..$head" | jq -Rsc 'split("\n") | map(select(length > 0))') || return 1
+    [[ "$actual_commits" == "$expected_commits" ]] || return 1
+    previous="$before"
+    while IFS= read -r commit; do
+        [[ "$(git -C "$repo" rev-parse "$commit^@")" == "$previous" ]] || return 1
+        previous="$commit"
+    done < <(run_with_input "$receipt" jq -r '.updates[].commit')
+    printf '%s\n' "$head" > "$attempt/verified.head" || return 1
+    [[ "$dry_run" != true ]] || return 0
+    printf 'started\n' > "$attempt/publication.started" || return 1
+    publish_ai_session_work "$repo" "$head" "$target" > "$attempt/publication.stdout" 2> "$attempt/publication.stderr" || return 1
+    dep_update_repo_matches "$repo" "$head" "$ref" || return 1
+    printf 'confirmed\n' > "$attempt/publication.confirmed"
+}
+
+# Recover transport only. Newly updated dependencies remain zero; the original
+# verified receipts and unresolved requests are reported separately.
+retry_dep_update_publication() {
+    local evidence="$1" timeout="$2" dry_run="$3" started=$SECONDS receipt=null attempt=""
+    local status=failed code=1 operation_exit=0 error="" result publication=blocked
+    local previous_int previous_term retry_pid interrupted=false
+    if ! command -v jq >/dev/null; then
+        log_error "Dependency publication recovery requires jq"
+        return 3
+    fi
+    if ! git_routing_environment_safe; then
+        error="Inherited Git routing overrides prevent publication recovery"
+    elif [[ ! -d "$evidence" || -L "$evidence" || ! -f "$evidence/publication-recovery.json" || -L "$evidence/publication-recovery.json" ]]; then
+        error="No valid dependency publication intent exists in the supplied evidence directory"
+    elif ! evidence=$(cd "$evidence" && pwd -P) ||
+         ! receipt=$(dep_update_publication_receipt "$evidence" < "$evidence/publication-recovery.json"); then
+        error="No valid dependency publication intent exists in the supplied evidence directory"
+        receipt=null
+    elif ! attempt=$(mktemp -d "$evidence/publication-retry.XXXXXX"); then
+        error="Could not retain dependency publication retry diagnostics"
+    else
+        previous_int=$(trap -p INT)
+        previous_term=$(trap -p TERM)
+        supervise_ai_deadline "$((started + timeout))" "$attempt/operation.stdout" "$attempt/operation.stderr" \
+            retry_dep_update_publication_work "$receipt" "$attempt" "$dry_run" <&0 &
+        retry_pid=$!
+        trap 'interrupted=true; kill -TERM "$retry_pid" 2>/dev/null || true' INT TERM
+        wait "$retry_pid" || operation_exit=$?
+        if [[ "$interrupted" == true ]]; then
+            wait "$retry_pid" 2>/dev/null || true
+            operation_exit=143
+        fi
+        trap - INT TERM
+        [[ -z "$previous_int" ]] || eval "$previous_int"
+        [[ -z "$previous_term" ]] || eval "$previous_term"
+        if [[ "$operation_exit" -eq 0 ]]; then
+            status=success; code=0; publication=success
+            if [[ "$dry_run" == true ]]; then status=pending; publication=not_requested; fi
+        else
+            error="Recorded dependency commits or destination could not be verified, or publication failed; inspect retry diagnostics"
+            [[ ! -f "$attempt/publication.started" ]] || publication=failed
+            if [[ "$operation_exit" -eq 124 ]]; then
+                status=timeout; error="Dependency publication retry exceeded its timeout"
+                [[ ! -f "$attempt/publication.started" ]] || publication=uncertain
+            fi
+            if [[ "$operation_exit" -eq 143 ]]; then
+                status=interrupted; code=5; error="Dependency publication retry was interrupted"
+                [[ ! -f "$attempt/publication.started" ]] || publication=uncertain
+            fi
+        fi
+        cat "$attempt/operation.stderr" >&2
+        [[ ! -f "$attempt/publication.stderr" ]] || cat "$attempt/publication.stderr" >&2
+    fi
+    if [[ -n "$error" ]]; then
+        log_error "$error"
+    elif [[ "$dry_run" == true ]]; then
+        log_info "Saved dependency update commits are ready for publication"
+    else
+        log_success "Published the recorded dependency update commits"
+    fi
+    result=$(run_with_input "$receipt" jq -cn --arg status "$status" --arg error "$error" \
+        --arg evidence "$evidence" --arg attempt "$attempt" --arg publication "$publication" --argjson code "$code" '
+        input as $receipt |
+        {mode:"retry-push",processed:1,updated:0,published:(if $publication == "success" then 1 else 0 end),
+         failed:(if $code == 0 then 0 else 1 end),skipped:0,
+         results:[{repo:($receipt.repo // ""),status:$status,error:$error,exit_code:$code,
+            deps_updated:0,dependencies:[],deps_published:(if $publication == "success" then ($receipt.updates | length) else 0 end),
+            retained_updates:($receipt.updates // []),unresolved_dependencies:($receipt.unresolved_dependencies // 0),
+            before_head:($receipt.before_head // null),after_head:($receipt.after_head // null),
+            publication:{no_push:false,status:$publication},evidence_dir:$evidence,retry_evidence_dir:$attempt}]}') || return 3
+    [[ -z "$attempt" ]] || write_json_atomic "$attempt/result.json" "$result" || return 3
+    [[ "$JSON_OUTPUT" != true ]] || printf '%s\n' "$result"
+    return "$code"
+}
+
 # One isolated attempt and authoritative receipt per request. All expensive
 # operations consume the remaining original repository deadline. Failed attempts
 # remain available for inspection and cannot enter the original branch/history.
@@ -5035,6 +5230,7 @@ run_dep_update_transactions() {
     count=$(run_with_input "$requests" jq 'length') || return 2
     repo=$(cd "$repo" && pwd -P) || return 2
     evidence=$(mktemp -d "${TMPDIR:-/tmp}/ru-dep-update.XXXXXX") || return 2
+    evidence=$(cd "$evidence" && pwd -P) || return 2
     printf '%s\n' "$requests" > "$evidence/requests.json" || return 2
     head=""; ref=""
     if ! git_routing_environment_safe; then
@@ -5226,7 +5422,16 @@ run_dep_update_transactions() {
             printf '%s\n' "$records" > "$evidence/dependencies.json" || return 2
         done < <(run_with_input "$requests" jq -c '.[]')
     fi
-    if [[ "$updated_count" -gt 0 && "$no_push" == false && "$status" != timeout ]]; then
+    local recovery_saved=false
+    if [[ "$updated_count" -gt 0 && "$no_push" == false ]]; then
+        if save_dep_update_publication "$repo" "$evidence" "$initial_head" "$head" "$ref" "$target" "$records"; then
+            recovery_saved=true
+        else
+            result_exit=1; publication=blocked
+            error='Could not retain verified dependency publication intent; local updates are retained'
+        fi
+    fi
+    if [[ "$updated_count" -gt 0 && "$no_push" == false && "$status" != timeout && "$recovery_saved" == true ]]; then
         operation_exit=0
         if ! dep_update_repo_matches "$repo" "$head" "$ref" "$npm_lock" "$deadline" "$evidence"; then
             operation_exit=1
@@ -5282,6 +5487,7 @@ run_dep_update_transactions() {
 #   --test-cmd=CMD      Custom test command (overrides detection)
 #   --max-fix-attempts=N  Max iterations for test/fix loop (default: 5)
 #   --no-push           Commit but don't push
+#   --retry-push=DIR    Publish the verified commits retained by an earlier run
 #   --repo=PATH         Single repo mode (default: all repos)
 #   --agent=TYPE        Agent type: claude (default), codex, gemini
 cmd_dep_update() {
@@ -5297,6 +5503,7 @@ cmd_dep_update() {
     local single_repo=""
     local agent_type="claude"
     local timeout_seconds=900
+    local retry_evidence="" retry_conflict=false
 
     # Parse command arguments from ARGS array
     local arg
@@ -5309,33 +5516,49 @@ cmd_dep_update() {
             --dry-run)
                 dry_run="true"
                 ;;
+            --retry-push=*)
+                retry_evidence="${arg#*=}"
+                if [[ -z "$retry_evidence" ]]; then
+                    log_error "dep-update: --retry-push requires an evidence directory"
+                    return 4
+                fi
+                ;;
             --manager=*)
                 manager_filter="${arg#*=}"
+                retry_conflict=true
                 ;;
             --include=*)
                 include_pattern="${arg#*=}"
+                retry_conflict=true
                 ;;
             --exclude=*)
                 exclude_pattern="${arg#*=}"
+                retry_conflict=true
                 ;;
             --major)
                 include_major="true"
+                retry_conflict=true
                 ;;
             --test-cmd=*)
                 custom_test_cmd="${arg#*=}"
                 custom_test_cmd_set=true
+                retry_conflict=true
                 ;;
             --max-fix-attempts=*)
                 max_fix_attempts="${arg#*=}"
+                retry_conflict=true
                 ;;
             --no-push)
                 no_push="true"
+                retry_conflict=true
                 ;;
             --repo=*)
                 single_repo="${arg#*=}"
+                retry_conflict=true
                 ;;
             --agent=*)
                 agent_type="${arg#*=}"
+                retry_conflict=true
                 ;;
             --timeout=*)
                 timeout_seconds="${arg#*=}"
@@ -5356,6 +5579,14 @@ cmd_dep_update() {
     if [[ ! "$max_fix_attempts" =~ ^[1-9][0-9]*$ || ${#max_fix_attempts} -gt 3 || "$max_fix_attempts" -gt 100 ]]; then
         log_error "dep-update: Invalid --max-fix-attempts value: $max_fix_attempts (expected integer 1..100)"
         return 4
+    fi
+    if [[ -n "$retry_evidence" ]]; then
+        if [[ "$retry_conflict" == true ]]; then
+            log_error "dep-update: --retry-push accepts only --dry-run, --timeout and output options"
+            return 4
+        fi
+        retry_dep_update_publication "$retry_evidence" "$timeout_seconds" "$dry_run"
+        return "$?"
     fi
     local agent_provider
     case "$agent_type" in
@@ -5818,6 +6049,7 @@ Options:
   --test-cmd=CMD        Custom test command (overrides auto-detection)
   --max-fix-attempts=N  Max fix iterations per dependency (default: 5)
   --no-push             Commit changes but don'\''t push to remote
+  --retry-push=DIR      Publish verified dependency commits from their evidence_dir
   --repo=PATH           Process single repo only (default: all repos)
   --agent=TYPE          Agent type: claude (default), codex, gemini, antigravity
   --timeout=SEC         Per-repo timeout in seconds (default: 900)
@@ -5830,6 +6062,11 @@ The AI agent will:
 5. Commit each successful update with descriptive message
 6. Roll back and report any dependencies that can'\''t be updated
 
+Publication recovery:
+  --retry-push uses the saved exact branch, commits and destination. It does not
+  rediscover dependencies, start agents, reinstall packages or rerun tests.
+  Combine with --dry-run to verify readiness without contacting the remote.
+
 Examples:
   ru dep-update                          # Update all deps in all repos
   ru dep-update --dry-run                # Show what would be updated
@@ -5838,12 +6075,14 @@ Examples:
   ru dep-update --major                  # Include major version updates
   ru dep-update --include='\''react|vue'\''    # Only update matching packages
   ru dep-update --exclude='\''typescript'\''   # Skip matching packages
+  ru dep-update --retry-push=/tmp/ru-dep-update.RUN --timeout=120
 
 Exit Codes:
   0  All updates successful
   1  Some dependencies failed to update
   3  Missing dependencies (ntm, claude-code)
-  4  Invalid arguments' >&2
+  4  Invalid arguments
+  5  Publication retry interrupted' >&2
 }
 
 #------------------------------------------------------------------------------
@@ -11630,6 +11869,7 @@ AI-SYNC OPTIONS (see `ru ai-sync --help`):
     --no-untracked       Ignore untracked files when scanning dirty repos
 
 DEP-UPDATE OPTIONS (see `ru dep-update --help`):
+    --retry-push=DIR      Publish retained verified dependency commits from evidence_dir
     --dry-run            Show outdated dependencies without updating
     --manager=NAME       Filter by package manager (npm, cargo, go, composer, ...)
     --include=PATTERN    Only update deps matching regex pattern
@@ -34918,6 +35158,7 @@ _robot_docs_commands() {
       "description": "Update dependencies across managed repositories using AI agents",
       "flags": [
         {"flag": "--dry-run", "description": "Show outdated dependencies without updating"},
+        {"flag": "--retry-push=DIR", "description": "Publish previously verified dependency commits from their saved evidence directory without agents or package tools"},
         {"flag": "--manager=NAME", "description": "Filter by package manager (npm, cargo, go, composer, etc.)"},
         {"flag": "--include=PATTERN", "description": "Only update deps matching regex pattern"},
         {"flag": "--exclude=PATTERN", "description": "Skip deps matching regex pattern"},
@@ -35395,10 +35636,10 @@ _robot_docs_schemas() {
       }
     },
     "dep-update": {
-      "description":"Actual update outcomes, pending dependency previews, and skipped counts",
+      "description":"Actual dependency updates, pending previews, and publication-only recovery of retained verified commits",
       "data_schema":{
         "type":"object","required":["processed","updated","failed","skipped","results"],
-        "properties":{"processed":{"type":"integer","minimum":0},"updated":{"type":"integer","minimum":0},"failed":{"type":"integer","minimum":0},"skipped":{"type":"integer","minimum":0},"results":{"type":"array","items":{"type":"object","required":["repo","status"],"properties":{"repo":{"type":"string"},"status":{"type":"string"},"outdated":{"type":"object","required":["total_outdated","results"]},"deps_outdated_before":{"type":"integer","minimum":0,"description":"Requested dependency records after discovery and filtering"},"deps_updated":{"type":"integer","minimum":0,"description":"Updates independently verified, tested and promoted into the original repository"},"dependencies":{"type":"array","items":{"type":"object","required":["manager","name","status"],"properties":{"manager":{"type":"string"},"name":{"type":"string"},"status":{"enum":["updated","skipped","failed","reverted","unverified"]},"before_version":{"type":["string","null"]},"actual_version":{"type":["string","null"]},"requested_version":{"type":"string"},"verified_head":{"type":"string"},"tests":{"type":["object","null"]},"evidence_dir":{"type":"string"}}}},"publication":{"type":"object"},"error":{"type":"string"}}}}}
+        "properties":{"mode":{"enum":["retry-push"]},"processed":{"type":"integer","minimum":0},"updated":{"type":"integer","minimum":0},"published":{"type":"integer","minimum":0,"description":"Repositories whose saved publication was confirmed by this retry"},"failed":{"type":"integer","minimum":0},"skipped":{"type":"integer","minimum":0},"results":{"type":"array","items":{"type":"object","required":["repo","status"],"properties":{"repo":{"type":"string"},"status":{"type":"string"},"outdated":{"type":"object","required":["total_outdated","results"]},"deps_outdated_before":{"type":"integer","minimum":0,"description":"Requested dependency records after discovery and filtering"},"deps_updated":{"type":"integer","minimum":0,"description":"Updates independently verified, tested and promoted into the original repository; zero for publication retries"},"deps_published":{"type":"integer","minimum":0,"description":"Previously verified updates whose saved publication was confirmed"},"retained_updates":{"type":"array","items":{"type":"object"},"description":"Original verification receipts; these are not newly performed updates"},"unresolved_dependencies":{"type":"integer","minimum":0,"description":"Unsuccessful requests from the original run, unaffected by publication recovery"},"dependencies":{"type":"array","items":{"type":"object","required":["manager","name","status"],"properties":{"manager":{"type":"string"},"name":{"type":"string"},"status":{"enum":["updated","skipped","failed","reverted","unverified"]},"before_version":{"type":["string","null"]},"actual_version":{"type":["string","null"]},"requested_version":{"type":"string"},"verified_head":{"type":"string"},"tests":{"type":["object","null"]},"evidence_dir":{"type":"string"}}}},"publication":{"type":"object"},"error":{"type":"string"}}}}}
       }
     },
     "robot-docs": {
