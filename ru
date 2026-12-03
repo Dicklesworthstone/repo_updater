@@ -26237,6 +26237,16 @@ prepare_review_worktrees() {
         return 0
     fi
 
+    # Discovery previews must not create checkouts, worktrees, or their state.
+    if [[ "${REVIEW_DRY_RUN:-false}" == true || "${DRY_RUN:-false}" == true ]]; then
+        log_info "[dry-run] Skipping review checkout and worktree preparation"
+        return 0
+    fi
+    if ! git_routing_environment_safe; then
+        log_error "Cannot prepare review checkouts with Git routing overrides"
+        return 1
+    fi
+
     local worktrees_dir
     worktrees_dir=$(get_worktrees_dir)
     if ! ensure_dir "$worktrees_dir" || ! worktrees_dir=$(cd "$worktrees_dir" && pwd -P); then
@@ -26247,7 +26257,6 @@ prepare_review_worktrees() {
     # Track unique repos (multiple issues/PRs may be in same repo)
     local -A seen_repos=()
     local prepared=0
-    local skipped=0
     local failed=0
 
     for item in "${items[@]}"; do
@@ -26285,17 +26294,52 @@ prepare_review_worktrees() {
         [[ -n "${seen_repos[$repo_id]:-}" ]] && continue
         seen_repos["$repo_id"]=1
 
-        # Check if repo exists locally
-        if [[ ! -d "$local_path" ]]; then
-            log_warn "Repo not cloned locally, skipping: $repo_id ($local_path)"
-            ((skipped++))
-            continue
+        # An absent configured checkout is part of preparation, not a skipped
+        # review. Refuse occupied destinations and links before invoking the
+        # ordinary clone engine; never replace or adopt an unrelated folder.
+        local cloned=false
+        if [[ ! -e "$local_path" && ! -L "$local_path" ]]; then
+            local path_component="$local_path" projects_base="${PROJECTS_DIR%/}" clone_path_safe=true
+            if ! _is_path_under_base "$local_path" "$projects_base"; then
+                clone_path_safe=false
+            else
+                while [[ "$path_component" != "$projects_base" ]]; do
+                    if [[ -L "$path_component" || ( -e "$path_component" && ! -d "$path_component" ) ]]; then
+                        clone_path_safe=false
+                        break
+                    fi
+                    path_component="${path_component%/*}"
+                done
+            fi
+            if [[ "$clone_path_safe" != true ]]; then
+                log_error "Unsafe review clone destination for $repo_id: $local_path"
+                ((failed++))
+                continue
+            fi
+            log_info "Cloning missing review repository: $repo_id"
+            # Review base selection below handles branches, full tag refs, and
+            # commit pins without switching the source checkout's branch.
+            if ! do_clone "$url" "$local_path" "$repo_id" >&2; then
+                log_error "Could not prepare the configured review repository: $repo_id"
+                ((failed++))
+                continue
+            fi
+            cloned=true
         fi
 
-        # Verify it's a git repo
-        if ! is_git_repo "$local_path"; then
-            log_warn "Not a git repository, skipping: $local_path"
-            ((skipped++))
+        # Git accepts -C in a subdirectory and can follow core.worktree away
+        # from .git. Only the exact configured checkout may own this review.
+        local checkout_root
+        if [[ -L "$local_path" || ! -e "$local_path/.git" ]] ||
+           ! checkout_root=$(git -C "$local_path" rev-parse --show-toplevel 2>/dev/null) ||
+           [[ ! "$local_path" -ef "$checkout_root" ]]; then
+            log_error "Review destination is not a Git checkout root: $local_path"
+            ((failed++))
+            continue
+        fi
+        if [[ "$cloned" == true ]] && check_remote_mismatch "$local_path" "$url"; then
+            log_error "Cloned repository does not match the configured review source: $repo_id"
+            ((failed++))
             continue
         fi
 
@@ -26311,8 +26355,11 @@ prepare_review_worktrees() {
         local wt_branch="ru/review/${REVIEW_RUN_ID:-unknown}/${repo_id//\//-}"
         log_debug "Creating worktree for $repo_id at $wt_path"
 
-        # Fetch latest from remote (quiet, ignore failures)
-        git -C "$local_path" fetch --quiet 2>/dev/null || true
+        # The clone already fetched its refs. Avoid a second network request
+        # before selecting its pinned review base.
+        if [[ "$cloned" != true ]]; then
+            git -C "$local_path" fetch --quiet 2>/dev/null || true
+        fi
 
         # Determine base reference (respect branch pins)
         local base_ref="${branch:-}"
@@ -26330,7 +26377,19 @@ prepare_review_worktrees() {
         if [[ "$is_pinned" == "true" ]]; then
             # Keep the original namespace explicit. A tag must not become a
             # same-named branch during preparation or later application.
-            if [[ "$base_ref" == refs/heads/* || "$base_ref" == refs/tags/* ]]; then
+            if [[ "$base_ref" == refs/heads/* ]]; then
+                base_ref_create="$base_ref"
+                # Fresh clones only create the remote's default local branch.
+                # Keep an explicit branch pin in the heads namespace when
+                # materializing another branch from its remote-tracking ref.
+                if ! git -C "$local_path" show-ref --verify --quiet "$base_ref_create" &&
+                   ! git -C "$local_path" branch --track "${base_ref#refs/heads/}" \
+                       "refs/remotes/origin/${base_ref#refs/heads/}" >/dev/null 2>&1; then
+                    log_error "Cannot resolve requested review pin $base_ref for $repo_id"
+                    ((failed++))
+                    continue
+                fi
+            elif [[ "$base_ref" == refs/tags/* ]]; then
                 base_ref_create="$base_ref"
             elif git -C "$local_path" show-ref --verify --quiet "refs/heads/$base_ref"; then
                 base_ref_create="refs/heads/$base_ref"
@@ -26408,7 +26467,7 @@ prepare_review_worktrees() {
         ((prepared++))
     done
 
-    log_info "Worktrees: $prepared prepared, $skipped skipped, $failed failed"
+    log_info "Worktrees: $prepared prepared, $failed failed"
 
     [[ $failed -gt 0 ]] && return 1
     return 0

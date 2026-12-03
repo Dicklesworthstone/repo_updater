@@ -1538,6 +1538,7 @@ ru includes a powerful review orchestration system for managing AI-assisted code
 **Phase 1: Discovery (`--plan`)**
 - Queries GitHub for open issues and PRs across all repos
 - Scores items by priority using label analysis and age
+- Clones missing configured repositories that have work to review
 - Creates isolated git worktrees for safe review
 - Spawns Claude Code sessions in terminal multiplexer
 - Checkpoints progress for interruption recovery
@@ -1752,6 +1753,18 @@ Each session reports cost, enabling budget enforcement:
 ```
 
 ### Git Worktree Isolation
+
+When a configured repository has work to review but no local checkout, `ru review`
+clones it before creating its review worktree. It preserves the configured URL
+transport, directory layout, `in <group>`, `as <name>`, and branch, tag, or commit
+pin. An explicit `@refs/heads/feature` pin can select a remote branch that has not
+yet been checked out locally; the source checkout stays on its original branch.
+
+Preparation refuses occupied non-Git destinations and symlink clone paths. A
+failed clone or unresolved pin returns a failure instead of reporting the
+repository as prepared, and a successfully created clone is retained if its pin
+cannot be resolved. `ru review --dry-run` previews discovery without cloning or
+creating worktrees.
 
 Each review session operates in an isolated git worktree, ensuring:
 - Main working directory stays untouched
