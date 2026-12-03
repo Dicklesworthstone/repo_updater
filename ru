@@ -18863,6 +18863,39 @@ local_driver_get_session_state() {
     record=$(local_driver_session_record "$session_id" 2>/dev/null) || record=""
     if [[ -n "$record" ]]; then
         if ! local_driver_owned_pane "$record"; then
+            # The runner can publish its receipt and exit after the first
+            # receipt check but before this pane query. Reconcile only a
+            # departed session whose immutable attempt is still current.
+            # A stale success from a waiting/generating turn is not terminal.
+            if ! tmux has-session -t "=$session_id" 2>/dev/null &&
+               [[ -f "$wt_path/.ru/session.exit" && ! -L "$wt_path/.ru/session.exit" &&
+                  "$(local_driver_session_record "$session_id" 2>/dev/null)" == "$record" ]]; then
+                local recorded_rc=""
+                recorded_rc=$(cat "$wt_path/.ru/session.exit" 2>/dev/null) || recorded_rc=""
+                if [[ "$recorded_rc" =~ ^(0|[1-9][0-9]{0,2})$ ]] && (( recorded_rc <= 255 )); then
+                    attempt=$(printf '%s' "$record" | jq -r .attempt_dir)
+                    if { [[ "$recorded_rc" -ne 0 ]] || {
+                        [[ -d "$attempt" && ! -L "$attempt" &&
+                           -f "$attempt/current.json" && ! -L "$attempt/current.json" ]] &&
+                        jq -es --arg attempt_id "${attempt##*/}" '
+                            length == 1 and (.[0] | .attempt_id == $attempt_id and .state == "complete" and
+                                (.turn | type == "number" and . >= 1 and . == floor))
+                        ' "$attempt/current.json" >/dev/null 2>&1
+                    }; } && ! tmux has-session -t "=$session_id" 2>/dev/null &&
+                       [[ "$(local_driver_session_record "$session_id" 2>/dev/null)" == "$record" ]]; then
+                        if [[ "$recorded_rc" -ne 0 ]]; then
+                            printf '{"driver":"local","session_id":"%s","state":"error","exit_code":%s,"reason":"session command exited with code %s"}\n' \
+                                "$session_id" "$recorded_rc" "$recorded_rc"
+                        else
+                            printf '{"driver":"local","session_id":"%s","state":"complete","exit_code":0}\n' "$session_id"
+                        fi
+                        return 0
+                    fi
+                else
+                    printf '{"driver":"local","session_id":"%s","state":"error","reason":"invalid provider exit code"}\n' "$session_id"
+                    return 0
+                fi
+            fi
             printf '{"driver":"local","session_id":"%s","state":"error","reason":"owned session changed"}\n' "$session_id"
             return 0
         fi
