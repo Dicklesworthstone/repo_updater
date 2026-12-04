@@ -13763,6 +13763,88 @@ do_clone() {
     fi
 }
 
+# Fetch once, validate those exact targets, then integrate without fetching again.
+# Keep pull's fork-point behavior when an upstream branch has been rewritten,
+# and share one deadline across the fetch and the local Git operation.
+pull_preserving_ignored() {
+    local repo_path="$1" strategy="$2" autostash="$3" branch="${4:-}"
+    local GIT_TIMEOUT="${GIT_TIMEOUT:-30}" started=$SECONDS
+    local tracking_ref="" fork_point="" git_dir record target="" replay_base needs_integration=false
+    local -a fetch_args=(--quiet) integrate_args=() targets=()
+    if [[ -n "$branch" ]]; then
+        tracking_ref="refs/remotes/origin/$branch"
+        fetch_args+=(origin "refs/heads/$branch")
+    else
+        tracking_ref=$(git -C "$repo_path" rev-parse --symbolic-full-name '@{u}' 2>/dev/null) || tracking_ref=""
+    fi
+    if [[ "$strategy" == rebase && -n "$tracking_ref" ]]; then
+        fork_point=$(git -C "$repo_path" merge-base --fork-point "$tracking_ref" HEAD 2>/dev/null) || fork_point=""
+    fi
+    git_dir=$(git -C "$repo_path" rev-parse --absolute-git-dir) || return 1
+    run_network_command git -C "$repo_path" fetch "${fetch_args[@]}" || return $?
+    [[ -r "$git_dir/FETCH_HEAD" ]] || return 1
+    while IFS= read -r record; do
+        [[ "$record" == *$'\t\t'* ]] || continue
+        target="${record%%$'\t'*}"
+        target=$(git -C "$repo_path" rev-parse --verify "$target^{commit}") || return 1
+        targets+=("$target")
+    done < "$git_dir/FETCH_HEAD"
+    if [[ ${#targets[@]} -eq 0 || ( "$strategy" == rebase && ${#targets[@]} -ne 1 ) ]]; then
+        printf 'No unambiguous fetched upstream is available for %s.\n' "$strategy" >&2
+        return 1
+    fi
+    if [[ "$strategy" != rebase ]]; then
+        for target in "${targets[@]}"; do
+            if git -C "$repo_path" merge-base --is-ancestor "$target" HEAD; then
+                continue
+            else
+                local merge_ancestry_rc=$?
+                [[ "$merge_ancestry_rc" -eq 1 ]] || return "$merge_ancestry_rc"
+                needs_integration=true
+            fi
+            check_ignored_overwrites "$repo_path" "$target" || return 1
+        done
+        [[ "$needs_integration" == true ]] || return 0
+        case "$strategy" in
+            ff-only) integrate_args+=(--ff-only) ;;
+            merge) integrate_args+=(--no-ff) ;;
+            *) return 4 ;;
+        esac
+        integrate_args+=(--no-overwrite-ignore)
+        [[ "$autostash" != true ]] || integrate_args+=(--autostash)
+        GIT_TIMEOUT=$((GIT_TIMEOUT - (SECONDS - started)))
+        (( GIT_TIMEOUT > 0 )) || return 124
+        run_network_command git -C "$repo_path" merge "${integrate_args[@]}" "${targets[@]}"
+        return $?
+    fi
+    target="${targets[0]}"
+    replay_base="$target"
+    if [[ -n "$fork_point" ]]; then
+        if git -C "$repo_path" merge-base --is-ancestor "$fork_point" "$target"; then
+            : # Normal forward progress: let rebase detect already-applied commits.
+        else
+            local ancestry_rc=$?
+            [[ "$ancestry_rc" -eq 1 ]] || return "$ancestry_rc"
+            replay_base="$fork_point"
+        fi
+    fi
+    # An integrated upstream normally needs no replay. A rewind past the
+    # fork point still needs to remove old upstream commits, however.
+    if [[ "$replay_base" == "$target" ]]; then
+        if git -C "$repo_path" merge-base --is-ancestor "$target" HEAD; then
+            return 0
+        else
+            local target_ancestry_rc=$?
+            [[ "$target_ancestry_rc" -eq 1 ]] || return "$target_ancestry_rc"
+        fi
+    fi
+    check_ignored_overwrites "$repo_path" "$target" HEAD "$replay_base" || return 1
+    [[ "$autostash" != true ]] || integrate_args+=(--autostash)
+    GIT_TIMEOUT=$((GIT_TIMEOUT - (SECONDS - started)))
+    (( GIT_TIMEOUT > 0 )) || return 124
+    run_network_command git -C "$repo_path" rebase "${integrate_args[@]+"${integrate_args[@]}"}" --onto "$target" "$replay_base"
+}
+
 # Pull updates with strategy support
 # Strategies: ff-only (safe default), rebase, merge
 # Args: repo_path repo_name [strategy] [autostash] [branch]
@@ -13824,44 +13906,14 @@ do_pull() {
         return 0
     fi
 
-    # Build pull arguments based on strategy
-    local pull_args=()
-    case "$strategy" in
-        ff-only) pull_args+=(--ff-only) ;;
-        rebase)  pull_args+=(--rebase) ;;
-        merge)   pull_args+=(--no-rebase --no-ff) ;;
-    esac
-
-    [[ "$autostash" == "true" ]] && pull_args+=(--autostash)
-    if [[ -n "$branch" ]]; then
-        # A pin selects origin's named branch without rewriting the user's
-        # branch.remote/merge settings or following an unrelated upstream.
-        pull_args+=(origin "refs/heads/$branch")
-    fi
-
     # Get current HEAD for comparison (don't parse "Already up to date")
     local old_head
     old_head=$(git -C "$repo_path" rev-parse HEAD 2>/dev/null || echo "")
 
-    # Pull does not forward --no-overwrite-ignore to merge. Apply it to the
-    # native fast-forward, retaining the user's branch-specific merge options.
-    local -a git_options=()
-    local pull_ref merge_key merge_options
-    if [[ "$strategy" == ff-only ]] && pull_ref=$(git -C "$repo_path" symbolic-ref --quiet HEAD); then
-        merge_key="branch.${pull_ref#refs/heads/}.mergeOptions"
-        merge_options=$(git -C "$repo_path" config --get "$merge_key") || merge_options=""
-        merge_options="${merge_options:+$merge_options }--no-overwrite-ignore"
-        if [[ "$merge_key" == *=* ]]; then
-            # --config-env parses its last '=' as the separator (git -c uses the first).
-            local -x RU_PULL_MERGE_OPTIONS="$merge_options"
-            git_options+=("--config-env=$merge_key=RU_PULL_MERGE_OPTIONS")
-        else
-            git_options+=(-c "$merge_key=$merge_options")
-        fi
-    fi
-
+    # Preflight the exact fetched commits before native Git can autostash or
+    # replace ignored files. Native merge still reads branch.mergeOptions.
     local output
-    if output=$(run_network_command git -C "$repo_path" "${git_options[@]+"${git_options[@]}"}" pull "${pull_args[@]}" 2>&1); then
+    if output=$(pull_preserving_ignored "$repo_path" "$strategy" "$autostash" "$branch" 2>&1); then
         local duration=$(($(date +%s) - start_time))
         local new_head
         new_head=$(git -C "$repo_path" rev-parse HEAD 2>/dev/null || echo "")
@@ -31344,9 +31396,12 @@ fork_check_checkout() {
 # would replace. Git normally overwrites ignored files during checkout, merge
 # and reset; a clean porcelain status does not mean those bytes are disposable.
 # The optional third argument is the original tip whose commits will be replayed.
+# A fourth argument selects their replay base after an upstream rewrite; the
+# incoming target tree may differ from that base and must still be checked.
 # NUL-delimited paths preserve spaces, newlines and literal glob characters.
 check_ignored_overwrites() {
     local path="$1" target="$2" replayed_head="${3:-}"
+    local replay_base="${4:-$target}"
     local entry parent ignored replayed_commits="" ignore_case=false scan_complete=false
     local -A incoming_paths=() incoming_dirs=()
     if ignore_case=$(git -C "$path" config --bool --get core.ignorecase); then
@@ -31359,7 +31414,7 @@ check_ignored_overwrites() {
         fi
         ignore_case=false
     fi
-    if [[ -n "$replayed_head" ]] && ! replayed_commits=$(git -C "$path" rev-list "$target..$replayed_head" --); then
+    if [[ -n "$replayed_head" ]] && ! replayed_commits=$(git -C "$path" rev-list "$replay_base..$replayed_head" --); then
         printf 'cannot inspect paths in commits to be replayed\n'
         return 1
     fi
@@ -31378,7 +31433,7 @@ check_ignored_overwrites() {
     done < <(
         git -C "$path" ls-tree --full-tree -r --name-only -z "$target" -- || exit 1
         if [[ -n "$replayed_commits" ]]; then
-            run_with_input "$replayed_commits" git -C "$path" diff-tree --stdin --root -r \
+            run_with_input "$replayed_commits" git -C "$path" diff-tree --stdin --root -r -m \
                 --no-commit-id --name-only --no-renames --ignore-submodules=none -z || exit 1
         fi
         # Empty filenames cannot occur in Git's output. Only a successful

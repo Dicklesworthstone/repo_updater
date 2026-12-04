@@ -58,6 +58,8 @@ source <(sed -n '/^run_network_command()/,/^}/p' "$PROJECT_DIR/ru")
 source <(sed -n '/^repo_matches_requested_ref()/,/^}/p' "$PROJECT_DIR/ru")
 source <(sed -n '/^checkout_requested_ref()/,/^}/p' "$PROJECT_DIR/ru")
 source <(sed -n '/^is_timeout_error()/,/^}/p' "$PROJECT_DIR/ru")
+source <(sed -n '/^check_ignored_overwrites()/,/^}/p' "$PROJECT_DIR/ru")
+source <(sed -n '/^pull_preserving_ignored()/,/^}/p' "$PROJECT_DIR/ru")
 source <(sed -n '/^do_pull()/,/^}/p' "$PROJECT_DIR/ru")
 source <(sed -n '/^do_fetch()/,/^}/p' "$PROJECT_DIR/ru")
 source <(sed -n '/^_is_valid_var_name()/,/^}/p' "$PROJECT_DIR/ru")
@@ -478,6 +480,37 @@ test_ignored_file_survives_sync_updates() {
     do_pull "$repo" ignored ff-only false
     assert_equals "$target" "$(git -C "$repo" rev-parse HEAD)" "Pull succeeds after moving the colliding file"
     assert_equals 'remote version' "$(cat "$repo/settings.local")" "Retry installs the incoming tracked version"
+    cleanup_test_env
+}
+
+test_rebase_guard_refuses_incomplete_path_inspection() {
+    setup_test_env
+    local remote repo="$PROJECTS_DIR/guard" target before command_name rc
+    remote=$(create_remote_repo guard)
+    init_repo_with_commit "$remote" "$repo"
+    target=$(git -C "$repo" rev-parse HEAD)
+    printf 'local commit\n' > "$repo/local.txt"
+    git -C "$repo" add local.txt
+    git -C "$repo" commit --quiet -m 'Local work to replay'
+    before=$(git -C "$repo" rev-parse HEAD)
+    printf '.env\n' >> "$repo/.git/info/exclude"
+    printf 'local settings\n' > "$repo/.env"
+    for command_name in config ls-files ls-tree rev-list diff-tree; do
+        rc=0
+        (
+            git() {
+                local arg
+                for arg in "$@"; do
+                    [[ "$arg" != "$command_name" ]] || return 42
+                done
+                command git "$@"
+            }
+            check_ignored_overwrites "$repo" "$target" HEAD "$target"
+        ) >/dev/null 2>&1 || rc=$?
+        assert_equals 1 "$rc" "Failed $command_name inspection cannot authorize a rebase"
+        assert_equals 'local settings' "$(cat "$repo/.env")" 'Inspection failure preserves ignored data'
+        assert_equals "$before" "$(git -C "$repo" rev-parse HEAD)" 'Inspection failure preserves HEAD'
+    done
     cleanup_test_env
 }
 
@@ -1254,6 +1287,7 @@ echo ""
 
 test_requested_pin_never_restores_a_tracked_path
 test_ignored_file_survives_sync_updates
+test_rebase_guard_refuses_incomplete_path_inspection
 test_pin_worker_routes_and_propagates_pull_failure
 echo ""
 

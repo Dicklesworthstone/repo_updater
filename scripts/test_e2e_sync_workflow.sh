@@ -1368,6 +1368,176 @@ test_autostash_conflict_cannot_report_updated() {
     e2e_cleanup
 }
 
+test_sync_preserves_ignored_paths_during_merge_and_rebase() {
+    local strategy shape clone writer before before_index protected local_file expected
+    for strategy in ff-only merge rebase; do
+        for shape in file file_to_directory directory_to_file symlink; do
+            sync_test_setup
+            create_test_remote preserve ignored 1
+            configure_ru_repos preserve/ignored
+            sync_test_finalize_mock
+            run_ru_sync --json
+            clone="$RU_PROJECTS_DIR/ignored"
+            writer="$E2E_TEMP_DIR/writer"
+            git clone -q "${REMOTE_REGISTRY[preserve/ignored]}" "$writer"
+            printf 'local commit\n' > "$clone/local.txt"
+            if [[ "$strategy" != ff-only ]]; then
+                git -C "$clone" add local.txt
+                git -C "$clone" commit -qm 'Retain local commit'
+            fi
+            protected='.env'
+            [[ "$shape" == file ]] || protected='private settings'
+            printf '%s\n' "$protected" >> "$clone/.git/info/exclude"
+            local_file="$clone/$protected"
+            case "$shape" in
+                file)
+                    printf 'local-only settings\n' > "$local_file"
+                    printf 'remote settings\n' > "$writer/$protected"
+                    # Refusal must happen before autostash changes the index.
+                    printf 'dirty tracked content\n' > "$clone/file1.txt"
+                    git -C "$clone" add file1.txt
+                    ;;
+                file_to_directory)
+                    printf 'local-only settings\n' > "$local_file"
+                    mkdir -p "$writer/$protected"
+                    printf 'remote settings\n' > "$writer/$protected/new.txt"
+                    ;;
+                directory_to_file)
+                    mkdir -p "$local_file"
+                    local_file+='/saved.txt'
+                    printf 'local-only settings\n' > "$local_file"
+                    printf 'remote settings\n' > "$writer/$protected"
+                    ;;
+                symlink)
+                    printf 'local-only settings\n' > "$E2E_TEMP_DIR/outside.txt"
+                    ln -s "$E2E_TEMP_DIR/outside.txt" "$local_file"
+                    printf 'remote settings\n' > "$writer/$protected"
+                    ;;
+            esac
+            git -C "$writer" add "$protected"
+            git -C "$writer" commit -qm 'Track incoming settings'
+            git -C "$writer" push -q
+            before=$(git -C "$clone" rev-parse HEAD)
+            before_index=$(git -C "$clone" write-tree)
+            local -a sync_options=(--autostash --json)
+            [[ "$strategy" != rebase ]] || sync_options+=(--rebase)
+            RU_UPDATE_STRATEGY="$strategy" run_ru_sync "${sync_options[@]}"
+            assert_true "[[ '$RU_EXIT_CODE' != 0 ]]" "$strategy refuses ignored $shape collision"
+            assert_equals "$before" "$(git -C "$clone" rev-parse HEAD)" "$strategy refusal preserves the original commit"
+            assert_equals "$before_index" "$(git -C "$clone" write-tree)" "$strategy refusal preserves existing staging"
+            assert_equals 'local-only settings' "$(cat "$local_file")" "$strategy preserves the ignored $shape bytes"
+            if [[ "$shape" == symlink ]]; then
+                assert_equals "$E2E_TEMP_DIR/outside.txt" "$(readlink "$local_file")" 'Refusal preserves the symlink itself'
+            fi
+            assert_equals "$clone" "$(jq -r '.pending | join(",")' "$XDG_STATE_HOME/ru/sync_state.json")" 'Refused checkout remains resumable'
+            assert_true "test ! -e '$clone/.git/rebase-merge' && test ! -e '$clone/.git/MERGE_HEAD'" 'Refusal does not start a conflicting integration'
+
+            mv "$clone/$protected" "$E2E_TEMP_DIR/saved-settings"
+            RU_UPDATE_STRATEGY="$strategy" run_ru_sync --resume "${sync_options[@]}"
+            assert_equals 0 "$RU_EXIT_CODE" "$strategy retry succeeds after the colliding data is moved aside"
+            assert_equals 'local commit' "$(cat "$clone/local.txt")" 'Retry retains the local content'
+            expected="$clone/$protected"
+            [[ "$shape" != file_to_directory ]] || expected+='/new.txt'
+            assert_equals 'remote settings' "$(cat "$expected")" 'Retry installs the incoming content'
+            if [[ "$shape" == file ]]; then
+                assert_equals 'dirty tracked content' "$(cat "$clone/file1.txt")" 'Successful autostash restores tracked edits'
+            fi
+            e2e_preserve_on_failure
+            e2e_cleanup
+        done
+    done
+}
+
+test_sync_rebase_preserves_ignored_paths_from_replayed_commits() {
+    sync_test_setup
+    create_test_remote preserve replay 1
+    configure_ru_repos preserve/replay
+    sync_test_finalize_mock
+    run_ru_sync --json
+    local clone="$RU_PROJECTS_DIR/replay" before local_name=$'old\nsettings' branch
+    branch=$(git -C "$clone" symbolic-ref --short HEAD)
+    printf 'previous tracked content\n' > "$clone/$local_name"
+    git -C "$clone" add "$local_name"
+    git -C "$clone" commit -qm 'Add temporary tracked file'
+    mv "$clone/$local_name" "$E2E_TEMP_DIR/old-tracked-settings"
+    git -C "$clone" add -u
+    git -C "$clone" commit -qm 'Stop tracking temporary file'
+    printf '*\n' >> "$clone/.git/info/exclude"
+    printf 'local ignored content\n' > "$clone/$local_name"
+    before=$(git -C "$clone" rev-parse HEAD)
+    run_ru_sync --rebase --json
+    assert_equals 0 "$RU_EXIT_CODE" 'An already integrated upstream needs no replay and does not reject historical paths'
+    assert_equals "$before" "$(git -C "$clone" rev-parse HEAD)" 'No-op rebase leaves the local history unchanged'
+    assert_equals 'local ignored content' "$(cat "$clone/$local_name")" 'No-op rebase retains the ignored file'
+    add_commit_to_remote preserve/replay 'upstream change'
+    run_ru_sync --rebase --json
+    assert_true "[[ '$RU_EXIT_CODE' != 0 ]]" 'Rebase refuses a collision present only in intermediate local commits'
+    assert_equals "$before" "$(git -C "$clone" rev-parse HEAD)" 'Refusal retains all original local commits'
+    assert_equals "$branch" "$(git -C "$clone" symbolic-ref --short HEAD)" 'Refusal retains the original branch'
+    assert_equals 'local ignored content' "$(cat "$clone/$local_name")" 'Newline-containing ignored path survives refusal'
+    mv "$clone/$local_name" "$E2E_TEMP_DIR/retained-local-settings"
+    run_ru_sync --resume --rebase --json
+    assert_equals 0 "$RU_EXIT_CODE" 'Rebase completes after the replay collision is resolved'
+    assert_equals 'upstream change' "$(cat "$clone/changes.txt")" 'Retry integrates the actual upstream change'
+    assert_true "test ! -e '$clone/$local_name'" 'Both local addition and removal are replayed'
+    e2e_preserve_on_failure
+    e2e_cleanup
+}
+
+test_sync_rebase_allows_safe_ignored_neighbors_and_rewritten_upstream() {
+    sync_test_setup
+    create_test_remote preserve neighbors 1
+    configure_ru_repos preserve/neighbors
+    sync_test_finalize_mock
+    run_ru_sync --json
+    local clone="$RU_PROJECTS_DIR/neighbors" writer="$E2E_TEMP_DIR/writer"
+    git clone -q "${REMOTE_REGISTRY[preserve/neighbors]}" "$writer"
+    printf 'private/\n' >> "$clone/.git/info/exclude"
+    mkdir -p "$clone/private" "$writer/private"
+    printf 'local-only neighbor\n' > "$clone/private/local.txt"
+    printf 'incoming neighbor\n' > "$writer/private/remote.txt"
+    git -C "$writer" add private/remote.txt
+    git -C "$writer" commit -qm 'Add a noncolliding neighbor'
+    git -C "$writer" push -q
+    run_ru_sync --rebase --json
+    assert_equals 0 "$RU_EXIT_CODE" 'Noncolliding files within an ignored directory do not block rebase'
+    assert_equals 'local-only neighbor' "$(cat "$clone/private/local.txt")" 'Ignored neighbor is retained'
+    assert_equals 'incoming neighbor' "$(cat "$clone/private/remote.txt")" 'New tracked neighbor is integrated'
+
+    local old_upstream local_tip branch
+    old_upstream=$(git -C "$writer" rev-parse HEAD)
+    branch=$(git -C "$clone" symbolic-ref --short HEAD)
+    printf 'local retained change\n' > "$clone/local.txt"
+    git -C "$clone" add local.txt
+    git -C "$clone" commit -qm 'Local change after upstream'
+    local_tip=$(git -C "$clone" rev-parse HEAD)
+    # A real remote rewind leaves old upstream commits in the tracking reflog.
+    # The local-only commit must be replayed without resurrecting the removed one.
+    git -C "$writer" checkout -qb rewritten "$old_upstream^"
+    printf 'replacement upstream\n' > "$writer/new-upstream.txt"
+    git -C "$writer" add new-upstream.txt
+    git -C "$writer" commit -qm 'Rewritten upstream'
+    git -C "$writer" push -q --force-with-lease=refs/heads/"$branch":"$old_upstream" origin HEAD:refs/heads/"$branch"
+    run_ru_sync --rebase --json
+    assert_equals 0 "$RU_EXIT_CODE" 'Rebase retains fork-point behavior after an upstream rewrite'
+    assert_equals 'local retained change' "$(cat "$clone/local.txt")" 'Local-only commit survives upstream rewrite'
+    assert_equals 'replacement upstream' "$(cat "$clone/new-upstream.txt")" 'Rewritten upstream is integrated'
+    assert_true "test ! -e '$clone/private/remote.txt'" 'Removed upstream change is not replayed as local work'
+    assert_equals 'local-only neighbor' "$(cat "$clone/private/local.txt")" 'Ignored neighbor survives the rewritten upstream too'
+    assert_equals 1 "$(git -C "$clone" rev-list --count '@{u}..HEAD')" 'Only the true local commit is replayed'
+    assert_true "[[ '$(git -C "$clone" rev-parse HEAD)' != '$local_tip' ]]" 'Local commit was rebased onto the rewritten history'
+    local rewritten_tip
+    rewritten_tip=$(git -C "$writer" rev-parse HEAD)
+    git -C "$writer" push -q --force-with-lease=refs/heads/"$branch":"$rewritten_tip" origin "$rewritten_tip^:refs/heads/$branch"
+    run_ru_sync --rebase --json
+    assert_equals 0 "$RU_EXIT_CODE" 'A pure upstream rewind still replays local work from the fork point'
+    assert_equals 'local retained change' "$(cat "$clone/local.txt")" 'Local-only work survives the pure rewind'
+    assert_true "test ! -e '$clone/new-upstream.txt'" 'Discarded upstream commit is not retained by a no-op shortcut'
+    assert_equals 1 "$(git -C "$clone" rev-list --count '@{u}..HEAD')" 'Pure rewind retains exactly the local-only commit'
+    e2e_preserve_on_failure
+    e2e_cleanup
+}
+
 test_sync_refuses_inherited_git_routing() {
     local mode first twin expected state path code
     local -a options=()
@@ -1902,6 +2072,9 @@ run_test test_sync_json_output
 run_test test_adhoc_sync_respects_destination_and_flags
 run_test test_configured_sync_integrates_divergence
 run_test test_autostash_conflict_cannot_report_updated
+run_test test_sync_preserves_ignored_paths_during_merge_and_rebase
+run_test test_sync_rebase_preserves_ignored_paths_from_replayed_commits
+run_test test_sync_rebase_allows_safe_ignored_neighbors_and_rewritten_upstream
 
 # Clone Driver Tests (bd-mlgr)
 run_test test_sync_clone_with_branch

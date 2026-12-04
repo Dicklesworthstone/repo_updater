@@ -536,13 +536,20 @@ ru [command] [options]
 | `--clone-only` | Only clone missing repos, don't pull |
 | `--pull-only` | Only pull existing repos, don't clone |
 | `--autostash` | Stash changes before pull, pop after |
-| `--rebase` | Use `git pull --rebase` instead of merge |
+| `--rebase` | Replay local commits onto the fetched upstream |
 | `--dry-run` | Show what would happen without making changes |
 | `--dir PATH` | Override projects directory |
 | `--parallel N`, `-j N` | Sync N repos concurrently (default: 4) |
 | `--timeout SECONDS` | Network timeout for slow operations (default: 30) |
 | `--resume` | Resume an interrupted sync from where it left off |
 | `--restart` | Discard interrupted sync state and start fresh |
+
+Sync checks the fetched commits before merging, rebasing, or autostashing.
+If an incoming path or a replayed local commit would overwrite an ignored file,
+sync leaves the local data and staging intact and keeps that repo pending.
+Move the reported obstruction somewhere safe, then run `ru sync --resume` with
+the same strategy and `--autostash` options. Unrelated ignored files do not block
+an update.
 
 **Ad-hoc sync:** You can also pass repo URLs directly without adding them to config:
 ```bash
