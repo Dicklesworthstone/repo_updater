@@ -7301,6 +7301,7 @@ fi' > "$guard_dir/hooks/pre-push"
 execute_commit_plan() {
     local plan_json="$1"
     local repo_path="$2"
+    local checkpoint_publication="${3:-false}"
 
     if [[ -z "$plan_json" ]]; then
         log_error "Commit plan is empty"
@@ -7385,11 +7386,36 @@ execute_commit_plan() {
     fi
 
     if [[ "$push_flag" == "true" ]]; then
+        # A durable local-completion receipt permits publication-only recovery.
+        # Never infer this boundary from a clean checkout or an agent's output.
+        if [[ "$checkpoint_publication" == true ]]; then
+            sweep_checkpoint_commit_publication "$repo_path" "$COMMIT_PLAN_BASE_HEAD" \
+                "$expected_head" "$approved_tree" "$publication_target" || return 1
+        fi
+        publish_commit_plan "$plan_json" "$repo_path" "$COMMIT_PLAN_BASE_HEAD" \
+            "$expected_head" "$approved_tree" "$publication_target" || return "$?"
+    fi
+
+    # Expose the exact candidate to the caller even if a peer moves HEAD
+    # immediately after the executor returns.
+    COMMIT_PLAN_EXECUTED_HEAD="$expected_head"
+    return 0
+}
+
+# Publication is separable from local commit creation so a receiver failure
+# does not require another agent turn or a replay of already committed work.
+publish_commit_plan() {
+    local plan_json="$1" repo_path="$2" base_head="$3"
+    local expected_head="$4" approved_tree="$5" publication_target="$6"
+    if [[ "$publication_target" != null ]]; then
+        # Receipts sort object keys; compare canonical JSON while retaining
+        # the exact destination array and all of its ordering.
+        publication_target=$(run_with_input "$publication_target" jq -ceS 'select(type == "object")') || return 1
         local output exit_code remote target_ref destination remote_sha remote_tip candidate_dir
         remote=$(run_with_input "$publication_target" jq -r '.remote') || return 1
         target_ref=$(run_with_input "$publication_target" jq -r '.ref') || return 1
         candidate_dir=$(mktemp -d "${TMPDIR:-/tmp}/ru-publication-candidate.XXXXXX") || return 1
-        if [[ "$(get_commit_publication_target "$repo_path")" != "$publication_target" ]]; then
+        if [[ "$(get_commit_publication_target "$repo_path" | jq -cS .)" != "$publication_target" ]]; then
             log_error "Publication destinations changed during candidate execution"
             return 1
         fi
@@ -7418,9 +7444,9 @@ execute_commit_plan() {
             observed_tips=$(run_with_input "$observed_tips" jq -c --arg url "$destination" --arg sha "$remote_sha" '. + [{url:$url,sha:$sha}]') || return 1
         done < "$candidate_dir/destinations"
         if [[ "$(git -C "$repo_path" rev-parse HEAD)" != "$expected_head" ]] ||
-           ! prepare_commit_plan_index "$plan_json" "$repo_path" "$candidate_dir/index" "$COMMIT_PLAN_BASE_HEAD" ||
+           ! prepare_commit_plan_index "$plan_json" "$repo_path" "$candidate_dir/index" "$base_head" ||
            [[ "$(GIT_INDEX_FILE="$candidate_dir/index" git -C "$repo_path" write-tree)" != "$approved_tree" ]] ||
-           [[ "$(get_commit_publication_target "$repo_path")" != "$publication_target" ]]; then
+           [[ "$(get_commit_publication_target "$repo_path" | jq -cS .)" != "$publication_target" ]]; then
             log_error "Candidate changed before publication"
             return 1
         fi
@@ -7434,6 +7460,9 @@ execute_commit_plan() {
         done < "$candidate_dir/destinations"
         while IFS= read -r -d '' destination; do
             remote_sha=$(run_with_input "$observed_tips" jq -r --arg url "$destination" '[.[] | select(.url == $url)][0].sha') || return 1
+            # A previous attempt may have published to only some receivers.
+            # Reinspect them above, but do not rerun their push hooks.
+            [[ "$remote_sha" != "$expected_head" ]] || continue
             if output=$(run_commit_publication_transport "$repo_path" "$remote" "$destination" push "$target_ref" "$expected_head" "$remote_sha" 2>&1); then
                 exit_code=0
             else
@@ -7450,12 +7479,10 @@ execute_commit_plan() {
             fi
         done < "$candidate_dir/destinations"
         log_info "Pushed to remote"
+        return 0
     fi
-
-    # Expose the exact candidate to the caller even if a peer moves HEAD
-    # immediately after the executor returns.
-    COMMIT_PLAN_EXECUTED_HEAD="$expected_head"
-    return 0
+    log_error "No recorded publication target is available"
+    return 1
 }
 
 #------------------------------------------------------------------------------
@@ -10042,6 +10069,35 @@ sweep_receipt_require_clean() {
     local path="$1" expected="$2" ref
     ref=$(run_with_input "$workflow_state" jq -er .binding.ref) || return 1
     sweep_resume_checkout_ok "$path" "$ref" "$expected"
+}
+
+# Record completed local work before the first publication attempt. An intent
+# without this receipt remains ambiguous and must never replay commit hooks.
+sweep_checkpoint_commit_publication() {
+    local path="$1" base="$2" head="$3" tree="$4" target="$5"
+    sweep_receipt_require_binding "$path" || return 1
+    [[ "$(git -C "$path" rev-parse --verify HEAD)" == "$head" &&
+       "$(git -C "$path" rev-parse --verify "$head^{tree}")" == "$tree" ]] || return 1
+    run_with_input "$workflow_state" jq -e '.phase == "commit_applying"' >/dev/null || return 1
+    sweep_receipt_update '.phase="commit_publishing" | .commit_base=$base | .commit_head=$head |
+        .commit_tree=$tree | .publication_target=$target' \
+        --arg base "$base" --arg head "$head" --arg tree "$tree" --argjson target "$target"
+}
+
+sweep_resume_commit_publication() {
+    local path="$1" plan base head tree target
+    plan=$(run_with_input "$workflow_state" jq -er '.commit_plan') || return 1
+    base=$(run_with_input "$workflow_state" jq -er '.commit_base') || return 1
+    head=$(run_with_input "$workflow_state" jq -er '.commit_head') || return 1
+    tree=$(run_with_input "$workflow_state" jq -er '.commit_tree') || return 1
+    target=$(run_with_input "$workflow_state" jq -ce '.publication_target | select(type == "object")') || return 1
+    run_with_input "$plan" jq -e '.push == true' >/dev/null || return 1
+    sweep_receipt_require_clean "$path" "$head" || return 1
+    [[ "$(git -C "$path" rev-parse --verify "$head^{tree}")" == "$tree" ]] || return 1
+    agent_sweep_check_cancelled "$path" || return 1
+    publish_commit_plan "$plan" "$path" "$base" "$head" "$tree" "$target" || return "$?"
+    sweep_receipt_require_clean "$path" "$head" || return 1
+    sweep_receipt_update '.phase="commit_done"'
 }
 
 
@@ -34739,6 +34795,12 @@ run_single_agent_workflow() {
                     return 1
                 fi
             fi ;;
+        commit_publishing)
+            # Local commits are confirmed. Only the original receivers may
+            # be retried; neither planning nor commit hooks run again.
+            sweep_resume_commit_publication "$rp" || return 1
+            entry_phase=commit_done
+            ;;
         commit_done)
             sweep_receipt_require_clean "$rp" "$recorded_head" || return 1 ;;
         release_applying)
@@ -35007,7 +35069,7 @@ run_sweep_workflow_phases() {
             fi
             local COMMIT_PLAN_EXECUTED_HEAD=""
             sweep_receipt_update '.phase="commit_applying" | .commit_plan=$plan' --arg plan "$commit_plan" || return 1
-            if ! execute_commit_plan "$commit_plan" "$rp"; then
+            if ! execute_commit_plan "$commit_plan" "$rp" true; then
                 log_error "Commit execution failed for $rn"
                 write_result "$rn" "execution" "failed" 0 "commit execution failed" "$rp"
                 log_activity_snapshot "$rp" "phase2" "execution_failed"

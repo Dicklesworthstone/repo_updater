@@ -359,6 +359,118 @@ test_agent_sweep_failed_commit_receipt_is_never_replayed() {
     log_test_pass "$test_name"
 }
 
+test_agent_sweep_resumes_confirmed_commit_publication() {
+    local test_name="agent-sweep: resume publishes confirmed commits once across all receivers"
+    log_test_start "$test_name"
+    e2e_setup
+    e2e_create_mock_ntm
+    e2e_init_ru
+    local repo_dir first second state_dir receipt base head ref rc output calls
+    repo_dir=$(create_dirty_repo testrepo)
+    first="$E2E_TEMP_DIR/remotes/testrepo.git"
+    second="$E2E_TEMP_DIR/remotes/second.git"
+    git clone --bare --quiet "$first" "$second" || return 1
+    git -C "$repo_dir" remote set-url --add --push origin "$first"
+    git -C "$repo_dir" remote set-url --add --push origin "$second"
+    base=$(git -C "$repo_dir" rev-parse HEAD)
+    ref=$(git -C "$repo_dir" symbolic-ref HEAD)
+    state_dir="$XDG_STATE_HOME/ru/agent-sweep"
+    e2e_add_repo example/testrepo
+    printf '\n.ru-agent.json\n' >> "$repo_dir/.git/info/exclude"
+    printf '%s\n' '{"agent_sweep":{
+        "pre_hook":"printf \"pre\\n\" >> .git/workflow-hooks",
+        "post_hook":"printf \"post\\n\" >> .git/workflow-hooks"
+    }}' > "$repo_dir/.ru-agent.json"
+    printf '%s\n' '#!/bin/sh' 'printf "commit\n" >> .git/commit-hooks' > "$repo_dir/.git/hooks/pre-commit"
+    printf '%s\n' '#!/bin/sh' 'printf "%s\n" "$2" >> .git/push-hooks' > "$repo_dir/.git/hooks/pre-push"
+    printf '#!/bin/sh\ntest -f "%s/allow-publication"\n' "$E2E_TEMP_DIR" > "$second/hooks/pre-receive"
+    chmod +x "$repo_dir/.git/hooks/pre-commit" "$repo_dir/.git/hooks/pre-push" "$second/hooks/pre-receive"
+
+    # Keep the normal fresh-response protocol, requesting publication in the
+    # same real commit plan used by the other end-to-end workflow fixtures.
+    export SWEEP_PUBLISH_TMUX="$E2E_PROJECT_DIR/scripts/test_bin/tmux"
+    cat > "$E2E_MOCK_BIN/tmux" <<'MOCK'
+#!/usr/bin/env bash
+set -o pipefail
+if [[ "${1:-}" == capture-pane ]]; then
+    "$SWEEP_PUBLISH_TMUX" "$@" | sed 's/"push": false/"push": true/'
+else
+    exec "$SWEEP_PUBLISH_TMUX" "$@"
+fi
+MOCK
+    chmod +x "$E2E_MOCK_BIN/tmux"
+    rc=0
+    "$E2E_RU_SCRIPT" agent-sweep --json > "$E2E_TEMP_DIR/initial.json" 2> "$E2E_TEMP_DIR/initial.stderr" || rc=$?
+    assert_equals 1 "$rc" "a rejected receiver fails the original run"
+    head=$(git -C "$repo_dir" rev-parse HEAD)
+    receipt=$(find "$state_dir/runs" -name workflow.json -type f)
+    assert_equals "$base" "$(git -C "$repo_dir" rev-parse HEAD^)" "exactly one local work commit exists"
+    assert_equals "$head" "$(git -C "$first" rev-parse "$ref")" "the first receiver confirms the intended commit"
+    assert_equals "$base" "$(git -C "$second" rev-parse "$ref")" "the rejected receiver retains its original history"
+    assert_equals commit_publishing "$(jq -r .phase "$receipt")" "local completion is durable before any receiver changes"
+    assert_equals "$head" "$(jq -r .commit_head "$receipt")" "the receipt binds the confirmed local commit"
+
+    # Recovery must not need ntm or tmux. Any attempted planning call fails
+    # and is recorded, independently of the real Git publication checks.
+    export SWEEP_RETRY_AGENT_CALLS="$E2E_TEMP_DIR/retry-agent.calls"
+    printf '%s\n' '#!/bin/sh' 'printf "%s\n" "$*" >> "$SWEEP_RETRY_AGENT_CALLS"' 'exit 127' > "$E2E_MOCK_BIN/ntm"
+    cp "$E2E_MOCK_BIN/ntm" "$E2E_MOCK_BIN/tmux"
+    chmod +x "$E2E_MOCK_BIN/ntm" "$E2E_MOCK_BIN/tmux"
+    calls=$(cat "$repo_dir/.git/push-hooks")
+    printf 'peer staging\n' > "$repo_dir/modified.txt"
+    git -C "$repo_dir" add modified.txt
+    rc=0
+    "$E2E_RU_SCRIPT" agent-sweep --resume >/dev/null 2> "$E2E_TEMP_DIR/dirty.stderr" || rc=$?
+    assert_equals 1 "$rc" "peer staging prevents publication recovery"
+    assert_equals 'peer staging' "$(git -C "$repo_dir" show :modified.txt)" "refusal preserves the peer index"
+    assert_equals "$calls" "$(cat "$repo_dir/.git/push-hooks")" "dirty recovery starts no push"
+    git -C "$repo_dir" show "$head:modified.txt" > "$repo_dir/modified.txt"
+    git -C "$repo_dir" add modified.txt
+    git -C "$repo_dir" remote set-url --push origin "$E2E_TEMP_DIR/changed.git" "$second"
+    rc=0
+    "$E2E_RU_SCRIPT" agent-sweep --resume >/dev/null 2> "$E2E_TEMP_DIR/destination.stderr" || rc=$?
+    assert_equals 1 "$rc" "changed receiver configuration prevents recovery"
+    assert_equals "$calls" "$(cat "$repo_dir/.git/push-hooks")" "retargeted recovery starts no push"
+    git -C "$repo_dir" remote set-url --push origin "$second" "$E2E_TEMP_DIR/changed.git"
+
+    # Simulate losing the terminal receipt after the remaining push succeeds.
+    # Another retry must observe both remote refs, without repeating hooks.
+    : > "$E2E_TEMP_DIR/allow-publication"
+    export SWEEP_PUBLICATION_MV SWEEP_BLOCK_COMMIT_DONE=true
+    SWEEP_PUBLICATION_MV=$(command -v mv)
+    cat > "$E2E_MOCK_BIN/mv" <<'MOCK'
+#!/usr/bin/env bash
+if [[ "${SWEEP_BLOCK_COMMIT_DONE:-false}" == true && "${!#}" == */workflow.json && "$#" -ge 2 ]]; then
+    source_index=$(( $# - 1 ))
+    if jq -e '.phase == "commit_done"' "${!source_index}" >/dev/null 2>&1; then exit 1; fi
+fi
+exec "$SWEEP_PUBLICATION_MV" "$@"
+MOCK
+    chmod +x "$E2E_MOCK_BIN/mv"
+    rc=0
+    "$E2E_RU_SCRIPT" agent-sweep --resume >/dev/null 2> "$E2E_TEMP_DIR/receipt.stderr" || rc=$?
+    assert_equals 1 "$rc" "lost completion receipt leaves recovery pending"
+    assert_equals "$head" "$(git -C "$second" rev-parse "$ref")" "the remaining receiver has the original confirmed commit"
+    assert_equals commit_publishing "$(jq -r .phase "$receipt")" "failed receipt update retains the recoverable boundary"
+    assert_equals 1 "$(grep -Fxc "$first" "$repo_dir/.git/push-hooks")" "the already published receiver has one push-hook call"
+    assert_equals 2 "$(grep -Fxc "$second" "$repo_dir/.git/push-hooks")" "only the rejected receiver gets one additional attempt"
+    export SWEEP_BLOCK_COMMIT_DONE=false
+    calls=$(cat "$repo_dir/.git/push-hooks")
+    rc=0
+    output=$("$E2E_RU_SCRIPT" agent-sweep --resume --json 2> "$E2E_TEMP_DIR/recovered.stderr") || rc=$?
+    assert_equals 0 "$rc" "confirmed publication can finish without any agent tools"
+    assert_equals "$calls" "$(cat "$repo_dir/.git/push-hooks")" "receipt repair performs no duplicate push"
+    assert_equals commit "$(cat "$repo_dir/.git/commit-hooks")" "commit hooks execute exactly once"
+    assert_equals $'pre\npost' "$(cat "$repo_dir/.git/workflow-hooks")" "workflow hooks each execute once around recovery"
+    assert_equals "$head" "$(git -C "$repo_dir" rev-parse HEAD)" "recovery creates no replacement commit"
+    assert_equals 1 "$(printf '%s' "$output" | jq -r .data.summary.succeeded)" "the final summary reports completion"
+    assert_true "[[ ! -f \"$state_dir/state.json\" ]]" "successful recovery retires the checkpoint"
+    assert_true "[[ ! -s \"$SWEEP_RETRY_AGENT_CALLS\" ]]" "recovery starts no agent operation"
+    unset SWEEP_PUBLISH_TMUX SWEEP_RETRY_AGENT_CALLS SWEEP_PUBLICATION_MV SWEEP_BLOCK_COMMIT_DONE
+    e2e_cleanup
+    log_test_pass "$test_name"
+}
+
 test_agent_sweep_failed_hooks_are_never_replayed() {
     local test_name="agent-sweep: ambiguous hook side effects run once"
     log_test_start "$test_name"
@@ -1385,6 +1497,7 @@ run_test test_agent_sweep_rejects_unconfirmed_robot_operations
 run_test test_agent_sweep_native_rate_limit_recovery
 run_test test_agent_sweep_serial_cooldown_interrupt
 run_test test_agent_sweep_failed_commit_receipt_is_never_replayed
+run_test test_agent_sweep_resumes_confirmed_commit_publication
 run_test test_agent_sweep_failed_hooks_are_never_replayed
 run_test test_agent_sweep_json_dry_run
 run_test test_agent_sweep_single_repo_success

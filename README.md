@@ -2685,6 +2685,14 @@ Once the release plan is saved, resume
 uses that exact plan and its recorded release steps. A completed workflow can
 also restore a missing journal summary without another commit, hook, or push.
 
+If local commits are confirmed but a push fails, `ru agent-sweep --resume`
+retries publication from the recorded commit, including when only some push
+destinations succeeded. It verifies completed destinations and skips their push
+hooks, without repeating agents, commits, or completed workflow hooks. Recovery
+requires the exact recorded commit in the original clean checkout and unchanged
+publication destinations. An unconfirmed `commit_applying` receipt still requires
+manual recovery because ru cannot infer whether its commits or hooks completed.
+
 Each NTM spawn, prompt delivery, and completion must return a valid successful
 robot response. Empty, malformed, failed, or contradictory responses stop the
 workflow before pane output can authorize a commit or release. For each commit
