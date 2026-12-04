@@ -1189,17 +1189,32 @@ detect_dep_update_test_command() {
         return 1
     fi
     while IFS= read -r manager; do
-        if [[ "$manager" == pnpm ]]; then
+        if [[ "$manager" == pnpm || ( "$manager" == npm && -f "$repo_path/package.json" &&
+              "$(jq -r '.workspaces != null' "$repo_path/package.json")" == true ) ]]; then
             local projects project quoted_project
-            projects=$(run_with_input "$outdated_json" jq -er '[.results[] | select(.manager == "pnpm") | .outdated[] | .project // "."] | unique[]') || return 1
+            projects=$(run_with_input "$outdated_json" jq -er --arg manager "$manager" '[.results[] | select(.manager == $manager) | .outdated[] | .project // "."] | unique[]') || return 1
             while IFS= read -r project; do
                 local manifest="$project/package.json"
                 [[ "$project" != . ]] || manifest=package.json
                 _dep_update_evidence_file "$repo_path" "$manifest" || return 1
-                test_cmd=$(detect_test_command "$repo_path/$project" pnpm) || return 1
+                test_cmd=$(detect_test_command "$repo_path/$project" "$manager") || return 1
                 if [[ "$project" != . ]]; then
                     printf -v quoted_project '%q' "$project"
-                    test_cmd="(cd -- $quoted_project && $test_cmd)"
+                    if [[ "$manager" == npm ]]; then
+                        case "$test_cmd" in
+                            'npm test') test_cmd="npm --workspace=$quoted_project test" ;;
+                            'npx '*) test_cmd="npm --workspace=$quoted_project exec --offline -- ${test_cmd#npx }" ;;
+                            *) return 1 ;;
+                        esac
+                    else
+                        test_cmd="(cd -- $quoted_project && $test_cmd)"
+                    fi
+                elif [[ "$manager" == npm ]]; then
+                    case "$test_cmd" in
+                        'npm test') test_cmd='npm --workspaces=false test' ;;
+                        'npx '*) test_cmd="npm --workspaces=false exec --offline -- ${test_cmd#npx }" ;;
+                        *) return 1 ;;
+                    esac
                 fi
                 combined+="${combined:+ && }$test_cmd"
             done < <(printf '%s\n' "$projects")
@@ -1251,6 +1266,145 @@ _dep_update_npm_lock_path() {
     else
         printf 'package-lock.json\n'
     fi
+}
+
+# Let npm expand workspace patterns, then bind every importer to a regular
+# manifest inside this checkout. All update inputs must survive the isolated
+# Git clone, including every workspace manifest and package-manager config.
+_dep_update_npm_workspace_inputs() {
+    local repo="$1" tracked="${2:-true}" lock inventory declared projects project path file selection manifest hash
+    local manifests='{}' hashes='{}' locked
+    lock=$(_dep_update_npm_lock_path "$repo") || return 1
+    _dep_update_evidence_file "$repo" package.json "$tracked" || return 1
+    _dep_update_evidence_file "$repo" "$lock" "$tracked" || return 1
+    locked=$(jq -cse 'if length == 1 and (.[0] | type == "object" and
+        (.lockfileVersion == 2 or .lockfileVersion == 3) and (.packages | type == "object"))
+        then .[0] else error("Unsupported npm workspace lock") end' "$repo/$lock") || return 1
+    if ! run_with_input "$locked" jq -e --slurpfile manifest "$repo/package.json" '
+        ($manifest | length) == 1 and ($manifest[0] | type == "object") and
+        $manifest[0].workspaces != null and .packages[""].workspaces == $manifest[0].workspaces
+    ' >/dev/null; then return 1; fi
+    inventory=$(cd "$repo" && npm query .workspace --package-lock-only --ignore-scripts --workspaces=false --global=false) || return 1
+    # The virtual lock graph can omit an ignored or newly added workspace.
+    # Compare npm's filesystem expansion so the clone and source use the same set.
+    declared=$(cd "$repo" && npm pkg get name --json --workspaces --include-workspace-root=false --global=false) || return 1
+    projects=$(printf '%s\n' "$inventory" "$declared" | jq -ers --arg root "$repo" '
+        def path: type == "string" and length > 0 and (test("[[:cntrl:]]") | not) and
+            (split("/") | all(.[]; . != "" and . != "." and . != ".." and . != "node_modules"));
+        if length == 2 and (.[1] | type == "object") and
+            all(.[1] | to_entries[]; .key == .value) and
+            ([.[0][].name] | sort) == (.[1] | keys | sort) and
+            (.[0] | type == "array" and length > 0 and all(.[];
+            (.location | path) and .path == ($root + "/" + .location) and .realpath == .path and
+            (.name | type == "string" and length > 0)) and
+            (map(.location) | length == (unique | length)) and (map(.name) | length == (unique | length)))
+        then ["."] + (.[0] | map(.location) | sort) | .[]
+        else error("Invalid npm workspace inventory") end') || return 1
+    while IFS= read -r project; do
+        path="$repo/$project"; file="$project/package.json"
+        [[ "$project" != . ]] || { path="$repo"; file=package.json; }
+        [[ "$(cd "$path" && pwd -P)" == "$path" ]] || return 1
+        _dep_update_evidence_file "$repo" "$file" "$tracked" || return 1
+        selection=$(_resolve_node_manager "$path" npm) || return 1
+        [[ "${selection%%$'\t'*}" == npm ]] || return 1
+        if [[ "$project" != . && ( -e "$path/package-lock.json" || -L "$path/package-lock.json" ||
+            -e "$path/npm-shrinkwrap.json" || -L "$path/npm-shrinkwrap.json" ) ]]; then return 1; fi
+        manifest=$(jq -cse 'if length == 1 and (.[0] | type == "object") then .[0] else error("Invalid npm manifest") end' "$repo/$file") || return 1
+        manifests=$(printf '%s\n' "$manifests" "$manifest" | jq -cn --arg project "$project" 'input as $prior | $prior + {($project):input}') || return 1
+        hash=$(git -C "$repo" hash-object -- "$file") || return 1
+        hashes=$(run_with_input "$hashes" jq -c --arg file "$file" --arg hash "$hash" '. + {($file):$hash}') || return 1
+        for file in .npmrc package-lock.json npm-shrinkwrap.json; do
+            [[ "$project" == . ]] || file="$project/$file"
+            [[ -e "$repo/$file" || -L "$repo/$file" ]] || continue
+            _dep_update_evidence_file "$repo" "$file" "$tracked" || return 1
+            hash=$(git -C "$repo" hash-object -- "$file") || return 1
+            hashes=$(run_with_input "$hashes" jq -c --arg file "$file" --arg hash "$hash" '. + {($file):$hash}') || return 1
+        done
+    done < <(printf '%s\n' "$projects")
+    printf '%s\n' "$manifests" "$hashes" "$locked" | jq -cn --arg lock "$lock" \
+        'input as $manifests | input as $hashes | {manifests:$manifests,file_hashes:$hashes,lockfile_path:$lock,lock:input}'
+}
+
+dep_update_npm_workspace_snapshot() {
+    local repo="$1" request="$2" name inputs native after state
+    name=$(run_with_input "$request" jq -r '.name // ""') || return 3
+    if ! inputs=$(_dep_update_npm_workspace_inputs "$repo"); then
+        _dep_update_evidence_error npm "$name" unsupported_update "npm workspaces require tracked member manifests, configuration and one shared root lock"
+        return 3
+    fi
+    if ! native=$(cd "$repo" && npm ls --package-lock-only --depth=0 --json --long --ignore-scripts \
+        --include=dev --include=optional --include=peer --workspaces --include-workspace-root --global=false); then
+        _dep_update_evidence_error npm "$name" manager_validation_failed "npm rejected the locked workspace dependency graph"
+        return 3
+    fi
+    if ! state=$(printf '%s\n' "$inputs" "$native" | jq -cne --arg root "$repo" --argjson request "$request" '
+        input as $inputs | input as $native |
+        def scopes: ["dependencies","devDependencies","optionalDependencies","peerDependencies"];
+        def declarations($m): reduce scopes[] as $scope ({}; .[$scope] = ($m[$scope] // {}));
+        def relative($path): if ($path | type) == "string" and ($path | startswith($root + "/"))
+            then $path[($root | length)+1:] else error("External npm resolution") end;
+        def registry_edge: (.link | not) and
+            (.name | test("^(?:@[A-Za-z0-9._-]+/)?[A-Za-z0-9_-][A-Za-z0-9._-]*$")) and
+            all(.requirements[]; test("[/:#@]") | not) and
+            ((.package.resolved // "") | startswith("file:") | not);
+        ($request.project // ".") as $project | $request.name as $name | $inputs.lock as $lock |
+        if ($native | type) != "object" or $native.error != null or (($native.problems // []) | length) != 0 or $native.path != $root
+        then error("Invalid npm workspace resolution") else . end |
+        [$inputs.manifests | to_entries[] as $m |
+            (if $m.key == "." then "" else $m.key end) as $location |
+            (if $m.key == "." then $native else $native.dependencies[$m.value.name] end) as $member |
+            if declarations($m.value) != declarations($lock.packages[$location]) or
+                ($member | type) != "object" or $member.name != $m.value.name or
+                ($m.key != "." and $lock.packages["node_modules/" + $m.value.name].resolved != $m.key)
+            then error("Workspace manifest differs from its lock or native member") else . end |
+            (declarations($m.value) | [.[] | keys[]] | unique[]) as $dep |
+            $member.dependencies[$dep] as $resolved |
+            relative($resolved.path) as $path | $lock.packages[$path] as $entry |
+            if $entry.link == true and $inputs.manifests[$entry.resolved] == null
+            then error("External linked npm dependency") else . end |
+            (if $entry.link == true then $entry.resolved
+                elif $inputs.manifests[$path] != null then $path else null end) as $workspace |
+            (if $workspace != null then $lock.packages[$workspace] else $entry end) as $package |
+            if ($resolved | type) != "object" or $resolved.invalid != null or
+                ($package.version | type) != "string" or $resolved.version != $package.version or
+                ($package.name != null and $package.name != $dep) or
+                ($workspace != null and $inputs.manifests[$workspace].name != $dep) or
+                any(declarations($m.value)[] | to_entries[] | select(.key == $dep);
+                    (.value | type) != "string" or (.value | startswith("npm:")))
+            then error("Cannot verify a direct npm workspace resolution") else . end |
+            {project:$m.key,name:$dep,path:$path,link:($workspace != null),workspace:$workspace,package:$package,
+             requirements:(declarations($m.value) | with_entries(select(.value | has($dep))) | map_values(.[$dep]))}] as $edges |
+        if $request == null then
+            {status:"success",manager:"npm",dependencies:[$edges[] | select(registry_edge) |
+                {name,project,current:.package.version}]}
+        else
+        [$edges[] | select(.project == $project and .name == $name)] as $targets |
+        if ($targets | length) != 1 or ($targets[0] | registry_edge | not)
+        then error("Request must identify one external workspace dependency") else . end |
+        $targets[0] as $target |
+        (if $project == "." then "package.json" else $project + "/package.json" end) as $manifest |
+        {status:"success",manager:"npm",name:$name,project:$project,workspace:true,actual_version:$target.package.version,
+         dependency_key:([$project,$name] | tojson),target_requirements:$target.requirements,
+         stable_manifest:(reduce scopes[] as $scope ($inputs.manifests; del(.[$project][$scope][$name]))),
+         direct_versions:(reduce $edges[] as $edge ({}; .[([$edge.project,$edge.name] | tojson)] =
+            (if $edge.link then {workspace:$edge.workspace,version:$edge.package.version}
+             else $edge.package | del(.dev,.optional,.devOptional,.peer) end))),
+         lock_metadata:{metadata:($lock | del(.packages,.dependencies)),
+            importers:($lock.packages | with_entries(select(.key == "" or (.key | split("/") | index("node_modules") | not))) |
+                reduce scopes[] as $scope (.; del(.[(if $project == "." then "" else $project end)][$scope][$name]))),
+            configuration:($inputs.file_hashes | with_entries(select(.key | endswith("package.json") or . == $inputs.lockfile_path | not)))},
+         target_source:{name:$name},resolution:$lock.packages,installed_path:$target.path,
+         manifest_path:$manifest,lockfile_path:$inputs.lockfile_path,files:[$manifest,$inputs.lockfile_path],file_hashes:$inputs.file_hashes}
+        end
+    '); then
+        _dep_update_evidence_error npm "$name" unsupported_update "Cannot bind this dependency to one npm workspace importer and its native lock resolution"
+        return 3
+    fi
+    if ! after=$(_dep_update_npm_workspace_inputs "$repo") || [[ "$inputs" != "$after" ]]; then
+        _dep_update_evidence_error npm "$name" validation_mutated_files "Native npm inspection changed the verified workspace inputs"
+        return 3
+    fi
+    printf '%s\n' "$state"
 }
 
 # A requirements file owns direct pins, not a transitive lock. Share its strict
@@ -1949,6 +2103,10 @@ dep_update_snapshot() {
         pnpm) dep_update_pnpm_snapshot "$repo" "$request"; return $? ;;
         yarn) dep_update_yarn_snapshot "$repo" "$request"; return $? ;;
         npm)
+            if jq -e '.workspaces != null' "$repo/package.json" >/dev/null; then
+                dep_update_npm_workspace_snapshot "$repo" "$request"
+                return "$?"
+            fi
             if ! lock_path=$(_dep_update_npm_lock_path "$repo"); then
                 _dep_update_evidence_error npm "$name" unsupported_update "Cannot verify a root npm project with conflicting or invalid package manager evidence"
                 return 3
@@ -2344,6 +2502,33 @@ dep_update_verify_installed() {
             return 0
             ;;
         npm)
+            if run_with_input "$snapshot" jq -e '.workspace == true' >/dev/null; then
+                local installed_path installed_inputs workspace_native
+                installed_path=$(run_with_input "$snapshot" jq -er '.installed_path') || return 3
+                if ! _dep_update_evidence_file "$repo" "$installed_path/package.json" false ||
+                   ! jq -se --arg name "$name" --arg expected "$expected" \
+                        'length == 1 and (.[0] | .name == $name and .version == $expected)' "$repo/$installed_path/package.json" >/dev/null; then
+                    _dep_update_evidence_error npm "$name" installed_version_mismatch "The npm workspace package does not contain its locked name and version"
+                    return 3
+                fi
+                if ! installed_inputs=$(_dep_update_npm_workspace_inputs "$repo") ||
+                   ! printf '%s\n' "$snapshot" "$installed_inputs" | jq -ne 'input as $before | input as $after | $before.file_hashes == $after.file_hashes' >/dev/null ||
+                   ! workspace_native=$(cd "$repo" && npm ls --depth=0 --json --long --ignore-scripts \
+                        --include=dev --include=optional --include=peer --workspaces --include-workspace-root --global=false) ||
+                   ! printf '%s\n' "$snapshot" "$installed_inputs" "$workspace_native" | jq -ne --arg root "$repo" '
+                        input as $snapshot | input as $inputs | input as $native |
+                        (if $snapshot.project == "." then $native else $native.dependencies[$inputs.manifests[$snapshot.project].name] end) as $member |
+                        $native.error == null and (($native.problems // []) | length == 0) and
+                        $member.dependencies[$snapshot.name].version == $snapshot.actual_version and
+                        $member.dependencies[$snapshot.name].path == ($root + "/" + $snapshot.installed_path) and
+                        $member.dependencies[$snapshot.name].invalid == null' >/dev/null; then
+                    _dep_update_evidence_error npm "$name" installed_validation_failed "npm rejected the installed workspace graph or its verified inputs changed"
+                    return 3
+                fi
+                jq -cn --arg name "$name" --arg version "$expected" --argjson project "$(run_with_input "$snapshot" jq '.project')" \
+                    '{status:"success",manager:"npm",name:$name,project:$project,actual_version:$version,installed:true}'
+                return 0
+            fi
             if ! _dep_update_evidence_file "$repo" "node_modules/$name/package.json" false ||
                ! jq -se --arg name "$name" --arg expected "$expected" 'length == 1 and (.[0] | .name == $name and .version == $expected)' \
                     "$repo/node_modules/$name/package.json" >/dev/null; then
@@ -2484,6 +2669,61 @@ _dep_scan_error() {
         printf '%s\n' '{"status":"error","error_code":"missing_tool","error":"Dependency scanning requires jq","outdated":[]}'
     fi
     return 3
+}
+
+# npm outdated inspects installed packages and silently omits some registry
+# errors. Workspace updates instead query every external direct locked name;
+# a missing or failed query invalidates the scan, including a partial result.
+_dep_scan_npm_workspaces() {
+    local repo="$1" graph names name output latest older selector versions='{}'
+    repo=$(cd "$repo" && pwd -P) || return 3
+    if ! command -v npm >/dev/null; then
+        _dep_scan_error npm missing_tool "npm is not installed"
+        return 3
+    fi
+    if ! graph=$(dep_update_npm_workspace_snapshot "$repo" null); then
+        _dep_scan_error npm unsupported_scan "Cannot inspect the tracked npm workspace manifests and shared lock"
+        return 3
+    fi
+    names=$(run_with_input "$graph" jq -er '[.dependencies[].name] | unique | .[]' ) || {
+        if run_with_input "$graph" jq -e '.dependencies == []' >/dev/null; then
+            printf '%s\n' '{"manager":"npm","status":"ok","outdated":[]}'
+            return 0
+        fi
+        _dep_scan_error npm invalid_output "Invalid npm workspace dependency inventory"
+        return 3
+    }
+    while IFS= read -r name; do
+        if ! output=$(cd "$repo" && npm view --json --workspaces=false --global=false -- "$name" version); then
+            _dep_scan_error npm command_failed "npm could not query the configured registry for $name"
+            return 3
+        fi
+        if ! latest=$(run_with_input "$output" jq -ers 'if length == 1 and (.[0] | type == "string" and
+            test("^[0-9]+\\.[0-9]+\\.[0-9]+([+-][0-9A-Za-z.+-]+)?$")) then .[0] else error("Invalid npm version") end'); then
+            _dep_scan_error npm invalid_output "npm returned an invalid latest version for $name"
+            return 3
+        fi
+        # Compare versions through npm itself, including prerelease ordering.
+        # A stale latest tag must never turn dependency updating into a downgrade.
+        selector="[name=\"$name\"]:semver($latest, [version], lt)"
+        if ! output=$(cd "$repo" && npm query "$selector" --package-lock-only --ignore-scripts --workspaces=false --global=false); then
+            _dep_scan_error npm command_failed "npm could not compare locked versions of $name"
+            return 3
+        fi
+        if ! older=$(run_with_input "$output" jq -ces --arg name "$name" '
+            if length == 1 and (.[0] | type == "array" and all(.[];
+                .name == $name and (.version | type == "string")))
+            then [.[0][].version] | unique else error("Invalid native npm version comparison") end'); then
+            _dep_scan_error npm invalid_output "npm returned an invalid version comparison for $name"
+            return 3
+        fi
+        versions=$(run_with_input "$versions" jq -c --arg name "$name" --arg version "$latest" --argjson older "$older" \
+            '. + {($name):{latest:$version,older:$older}}') || return 3
+    done < <(printf '%s\n' "$names")
+    run_with_input "$graph" jq -c --argjson versions "$versions" \
+        '{manager:"npm",status:"ok",outdated:[.dependencies[] |
+            select(.current as $current | $versions[.name].older | index($current) != null) |
+            . + {latest:$versions[.name].latest}]}'
 }
 
 # Native recursive outdated JSON keys by dependency name and can overwrite
@@ -2774,6 +3014,10 @@ _check_outdated_for_manager() {
             if [[ "$selection" != $'npm\tpackage.json' ]]; then
                 _dep_scan_error "$manager" unsupported_scan "A root package.json is required for npm dependency discovery"
                 return 3
+            fi
+            if jq -e '.workspaces != null' "$repo_path/package.json" >/dev/null; then
+                _dep_scan_npm_workspaces "$repo_path"
+                return "$?"
             fi
             tool=npm
             scan_command=(npm outdated --json)
@@ -4994,6 +5238,11 @@ dep_update_repo_matches() {
     elif [[ -n "$expected_npm_lock" ]]; then
         [[ "$(_dep_update_npm_lock_path "$path")" == "$expected_npm_lock" ]] &&
             _dep_update_evidence_file "$path" "$expected_npm_lock" || return 1
+        if jq -e '.workspaces != null' "$path/package.json" >/dev/null; then
+            [[ "$inspection_deadline" =~ ^[0-9]+$ && -d "$inspection_dir" ]] || return 1
+            run_inherited_ai_deadline "$inspection_deadline" "$inspection_dir/npm-layout.json" "$inspection_dir/npm-layout.stderr" \
+                _dep_update_npm_workspace_inputs "$path" || return "$?"
+        fi
     fi
     [[ "$(git -C "$path" rev-parse --verify HEAD)" == "$head" ]] || return 1
     [[ "$(git -C "$path" symbolic-ref --quiet HEAD)" == "$ref" ]] || return 1
@@ -5016,7 +5265,12 @@ dep_update_install_command() {
         case "$manager" in
             pnpm) command='pnpm install --frozen-lockfile --ignore-scripts --prod=false --dev=false --optional=true' ;;
             yarn) command='YARN_IGNORE_PATH=1 yarn install --frozen-lockfile --ignore-scripts --production=false --non-interactive --no-progress' ;;
-            npm) command='npm ci --ignore-scripts --no-audit --no-fund --include=dev --include=optional --include=peer --global=false --workspaces=false' ;;
+            npm)
+                command='npm ci --ignore-scripts --no-audit --no-fund --include=dev --include=optional --include=peer --global=false'
+                if [[ -n "${2:-}" ]] && jq -e '.workspaces != null' "$2/package.json" >/dev/null; then
+                    command+=' --workspaces --include-workspace-root'
+                else command+=' --workspaces=false'; fi
+                ;;
             cargo) command='cargo fetch --locked' ;;
             go) command='go mod download' ;;
             composer) command='composer install --no-interaction --no-scripts --no-plugins --no-progress' ;;
@@ -5361,6 +5615,15 @@ run_dep_update_transactions() {
         if ! npm_lock=$(_dep_update_npm_lock_path "$repo") || ! _dep_update_evidence_file "$repo" "$npm_lock"; then
             error='The original checkout must select a tracked npm lockfile reproducible in an isolated clone'
             error_code=unsupported_update
+        elif jq -e '.workspaces != null' "$repo/package.json" >/dev/null; then
+            operation_exit=0
+            run_inherited_ai_deadline "$deadline" "$evidence/npm-inputs.json" "$evidence/npm-inputs.stderr" \
+                _dep_update_npm_workspace_inputs "$repo" || operation_exit=$?
+            if [[ "$operation_exit" -ne 0 ]]; then
+                error='The original npm workspace inputs must be tracked and reproducible in the isolated clone'
+                error_code=unsupported_update
+                if [[ "$operation_exit" -eq 124 ]]; then status=timeout; error_code=deadline_expired; fi
+            fi
         fi
     fi
     if [[ -z "$error" ]] && run_with_input "$requests" jq -e 'any(.[]; .manager == "pnpm")' >/dev/null; then

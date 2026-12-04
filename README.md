@@ -2980,7 +2980,7 @@ standalone Python requirements files with exact pins.
 
 | Manager | Detection Files | Discovery |
 |---------|-----------------|-----------|
-| npm | `package.json`, `npm-shrinkwrap.json`, `package-lock.json` | `npm outdated --json` |
+| npm | `package.json`, `npm-shrinkwrap.json`, `package-lock.json` | `npm outdated --json`; workspace lock inventory and `npm view` |
 | cargo | `Cargo.toml` | `cargo outdated --workspace --root-deps-only --format json` |
 | go | `go.mod` | Direct, unreplaced requirements from `go list -m -u -json all` |
 | composer | `composer.json` | `composer outdated --direct --locked --format=json` |
@@ -3049,6 +3049,26 @@ bound to the original checkout and checked again before promotion; workspace,
 PnP, alias, linked-dependency and custom installation-directory setups require
 manual handling.
 
+For npm workspaces, `ru dep-update --manager=npm --dry-run` reads direct locked
+versions without requiring an existing `node_modules`. Native `npm query` and
+`npm pkg` inventories must agree on the workspace members, and every member
+manifest, package-manager configuration file and shared v2/v3 root lock must be
+tracked. This also catches ignored workspace members that would disappear from
+an isolated clone. RU queries each direct registry package through the configured
+registry and uses npm's semantic-version comparison to avoid downgrades when a
+registry's latest tag is behind the locked version. A failed registry query
+fails the scan.
+
+Workspace records retain a relative `project` path, so the same dependency in
+two members produces two independently verified updates. Internal workspace
+dependencies remain linked to their original members. Only the selected
+member's manifest and the shared root lock may change; all other manifests and
+direct resolutions stay fixed. Installation includes the workspace root and
+all members, with lifecycle scripts disabled. Automatic test selection runs
+`npm --workspace=<project> test` for each selected member; `--test-cmd` can
+provide a combined suite. Nested lockfiles, external workspace paths, aliases
+and external linked dependencies require manual handling.
+
 For pnpm, `ru dep-update --manager=pnpm --dry-run` discovers direct dependencies
 using the native registry and lockfile configuration. In a workspace, RU lists
 the members and scans each package separately, including a root package.
@@ -3100,7 +3120,7 @@ Discovery support and automatic update verification are separate contracts:
 
 | Manager | Automatically verifiable update scope |
 |---------|---------------------------------------|
-| npm | One root project with tracked `package.json` and a tracked v2/v3 npm lockfile. A root `npm-shrinkwrap.json` takes precedence over `package-lock.json`. The selected lockfile must be tracked in the original checkout and still active at promotion. Updates leave any inactive lockfile untouched. Native lock validation and the installed package must agree on the requested name and version. Workspaces, competing managers, aliases and linked direct dependencies are unsupported. |
+| npm | A root project or workspace with tracked manifests, configuration and one shared v2/v3 root lock. A root `npm-shrinkwrap.json` takes precedence over `package-lock.json`; any inactive lockfile stays unchanged. Workspace filesystem and lock inventories must agree. Only the selected importer's manifest and root lock may change, preserving all other direct resolutions and internal workspace identities. Native lock validation, physical installed package metadata and host tests must agree on the requested name and version. Competing managers, nested locks, aliases and external linked dependencies are unsupported. |
 | pnpm | A root project or workspace with tracked manifests, configuration and one shared root lockfile. Only the target importer's manifest and the root lock may change. All other direct importer resolutions must remain unchanged. Standard isolated and hoisted installation layouts are supported; separate or branch lockfiles, custom module/lock directories, aliases and linked target dependencies are refused. |
 | Yarn Classic | One standalone project with a tracked manifest, v1 lockfile and root configuration. The native offline resolver, frozen installation and physical installed package metadata must agree. The target keeps its package identity and registry origin; every other direct lock entry stays unchanged. Grouped selectors retain resolutions still needed by transitive dependencies. Workspaces, modern Yarn, PnP, aliases, linked direct dependencies and custom installation routing are unsupported. |
 | Cargo | One direct registry dependency identified by its workspace member, kind and platform, resolved by `cargo metadata --locked --offline`. With Python 3.11 or newer, the selected member's explicit version requirement and `Cargo.lock` may change, including major-version updates; all other manifest settings and direct resolutions stay unchanged. Renamed dependencies and normal, development, build and target-specific declarations are supported. Shared workspace requirements, declarations the TOML reader cannot bind, and environments without `tomllib` retain lockfile-only support. The required resolution must already be available to the offline reader. |

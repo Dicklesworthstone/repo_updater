@@ -23,7 +23,7 @@ tx_plan() {
 tx_create_fixture() {
     local mode="$1" names="${2:-}" root repo
     [[ -n "$names" ]] || names='["alpha","beta","gamma"]'
-    root=$(mktemp -d /tmp/ru-dep-transaction.XXXXXX) || return 1
+    root=$(mktemp -d "${TMPDIR:-/tmp}/ru-dep-transaction.XXXXXX") || return 1
     repo="$root/project"
     mkdir -p "$repo" "$root/bin" || return 1
     printf '0\n' > "$root/agent.count"
@@ -827,6 +827,140 @@ test_dep_transaction_native_npm() {
     [[ "$failures" -eq 0 ]]
 }
 
+tx_native_npm_workspace_case() (
+    local mode="$1" root repo server_pid port before after plan command result rc=0 member lock_version=3
+    local failures_before=$TF_ASSERTIONS_FAILED
+    root=$(tx_create_fixture "$mode" '["alpha"]') || return 1
+    repo="$root/project"
+    export TX_ROOT="$root" TX_MODE="$mode" TX_NATIVE_NPM=true TX_REAL_NPM
+    export PATH="$root/bin:$TX_ORIGINAL_PATH" CI=true RU_CHECK_UPDATES=false AGENT_SWEEP_SECRET_SCAN=block
+    export NPM_CONFIG_CACHE="$root/npm-cache"
+    printf 'Retained native npm workspace fixture %s: %s\n' "$mode" "$root" >&2
+    tx_yarn_registry_fixture "$root" || return 1
+    python3 "$root/registry.py" "$root" > "$root/registry.stdout" 2> "$root/registry.stderr" &
+    server_pid=$!
+    trap 'kill "$server_pid" 2>/dev/null || true; wait "$server_pid" 2>/dev/null || true' EXIT
+    for _ in {1..100}; do
+        [[ ! -s "$root/registry.port" ]] || break
+        kill -0 "$server_pid" 2>/dev/null || return 1
+        sleep 0.05
+    done
+    port=$(cat "$root/registry.port") || return 1
+    export NPM_CONFIG_REGISTRY="http://127.0.0.1:$port"
+    printf 'registry=http://127.0.0.1:%s\n' "$port" > "$repo/.npmrc"
+    printf '%s\n' '{"name":"workspace-root","version":"1.0.0","private":true,"workspaces":["packages/*"],"dependencies":{"beta":"1.0.0"}}' > "$repo/package.json"
+    for member in a b; do
+        mkdir -p "$repo/packages/$member" || return 1
+        jq -cn --arg name "@ru/$member" '{name:$name,version:"1.0.0",private:true,scripts:{test:"node test.js"},
+            dependencies:({alpha:"1.0.0"} + if $name == "@ru/b" then {"@ru/a":"1.0.0"} else {} end)}' > "$repo/packages/$member/package.json"
+        cat > "$repo/packages/$member/test.js" <<'TEST'
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const cp = require('node:child_process');
+const manifest = require('./package.json');
+const root = process.env.TX_ROOT;
+assert.equal(fs.readFileSync(root + '/ntm.stopped', 'utf8'), fs.readFileSync(root + '/ntm.state', 'utf8'));
+assert.equal(require('alpha'), manifest.dependencies.alpha);
+if (process.env.TX_MODE === 'workspace-second-test-failure' && manifest.name === '@ru/b') {
+  assert.equal(require('alpha'), '1.0.0', 'the second update fails its real member suite');
+}
+const head = cp.execFileSync('git', ['rev-parse', 'HEAD'], {encoding:'utf8'}).trim();
+const tree = cp.execFileSync('git', ['rev-parse', 'HEAD^{tree}'], {encoding:'utf8'}).trim();
+fs.appendFileSync(root + '/tested', head + ' ' + tree + '\n');
+fs.appendFileSync(root + '/workspace-tests', manifest.name + ' ' + require('alpha') + '\n');
+TEST
+    done
+    mv "$repo/package-lock.json" "$root/synthetic-initial-lock.json" || return 1
+    [[ "$mode" != workspace-no-push ]] || lock_version=2
+    (cd "$repo" && npm install --lockfile-version="$lock_version" --package-lock-only --ignore-scripts --no-audit --no-fund) > "$root/baseline.stdout" 2> "$root/baseline.stderr" || return 1
+    assert_file_not_exists "$repo/node_modules" 'Workspace discovery starts with only native lock evidence'
+    git -C "$repo" add . || return 1
+    git -C "$repo" commit -qm 'Native shared-lock npm workspace' || return 1
+    git -C "$root/receiver.git" fetch -q "$repo" refs/heads/main:refs/heads/main || return 1
+    before=$(git -C "$repo" rev-parse HEAD) || return 1
+    printf 'new versions available\n' > "$root/publish-new"
+    if [[ "$mode" == workspace-success ]]; then
+        local refused refusal_rc=0
+        mkdir "$repo/packages/ignored" || return 1
+        printf '%s\n' '{"name":"@ru/ignored","version":"1.0.0","private":true}' > "$repo/packages/ignored/package.json"
+        printf 'packages/ignored/\n' >> "$repo/.git/info/exclude"
+        assert_equals "" "$(git -C "$repo" status --porcelain)" 'Ignored workspace is invisible to the ordinary clean-checkout guard'
+        refused=$(dep_update_snapshot "$repo" '{"manager":"npm","name":"alpha","project":"packages/a","current":"1.0.0","latest":"1.1.0"}') || refusal_rc=$?
+        assert_not_equals 0 "$refusal_rc" 'An ignored workspace missing from the shared lock refuses update evidence'
+        tx_json_assert "$refused" '.error_code=="unsupported_update"' 'Native workspace inventories must agree before an isolated update'
+        mv "$repo/packages/ignored" "$root/ignored-member-evidence" || return 1
+    fi
+    plan=$(check_outdated_deps "$repo" npm) || return 1
+    printf '%s\n' "$plan" > "$root/discovery.json"
+    tx_json_assert "$plan" '.total_outdated==3 and ([.results[0].outdated[] | select(.name=="alpha") | .project] | sort)==["packages/a","packages/b"]' 'Native discovery retains both workspace instances of the same package without node_modules'
+    tx_json_assert "$plan" 'all(.results[0].outdated[]; .name != "@ru/a")' 'Internal workspace links are never treated as registry updates'
+    tx_json_assert "$plan" 'all(.results[0].outdated[]; .current=="1.0.0" and .latest=="1.1.0")' 'Discovery compares registry latest versions with the actual shared lock'
+    plan=$(_filter_outdated_deps "$plan" alpha '') || return 1
+    printf '%s\n' "$plan" > "$root/plan.json"
+    command=$(detect_dep_update_test_command "$repo" "$plan") || return 1
+    assert_equals 'npm --workspace=packages/a test && npm --workspace=packages/b test' "$command" 'Both selected importer suites are explicit and reproducible in the clone'
+    cat > "$root/agent.sh" <<'AGENT'
+#!/usr/bin/env bash
+set -uo pipefail
+repo=$(cat "$TX_ROOT/ntm.repo") || exit 2
+ordinal=$(cat "$TX_ROOT/agent.count") || exit 2
+project=$(jq -er --argjson ordinal "$ordinal" '.results[0].outdated[$ordinal-1].project' "$TX_ROOT/plan.json") || exit 2
+if [[ "$TX_MODE" == workspace-wrong-member && "$project" == packages/a ]]; then project=packages/b; fi
+(cd "$repo" && npm install alpha@1.1.0 --workspace="$project" --lockfile-version="$(jq -r .lockfileVersion package-lock.json)" --save-exact --package-lock-only --ignore-scripts --no-audit --no-fund) || exit 2
+git -C "$repo" add . || exit 2
+git -C "$repo" commit -qm "Provider updates alpha in $project" || exit 2
+AGENT
+    local no_push=false
+    [[ "$mode" != workspace-no-push ]] || no_push=true
+    result=$(run_dep_update_transactions "$repo" "$plan" "$command" 600 codex "$no_push" 1) 2> "$root/transaction.stderr" || rc=$?
+    printf '%s\n' "$result" > "$root/result.json"
+    after=$(git -C "$repo" rev-parse HEAD) || return 1
+    tx_json_assert "$result" '.deps_outdated_before==2 and (.dependencies|length)==2 and [.dependencies[].project]==["packages/a","packages/b"]' 'Transaction receipts account for each workspace dependency separately'
+    if [[ "$mode" == workspace-second-test-failure ]]; then
+        assert_not_equals 0 "$rc" 'A member test failure fails the run after retaining the earlier verified update'
+        tx_json_assert "$result" '.deps_updated==1 and .status=="partial" and .dependencies[0].status=="updated" and .dependencies[1].status=="reverted"' 'Only the passing workspace update is promoted'
+        assert_equals 1.0.0 "$(jq -r '.dependencies.alpha' "$repo/packages/b/package.json")" 'Failed second importer update cannot enter the original checkout'
+    elif [[ "$mode" == workspace-wrong-member ]]; then
+        assert_not_equals 0 "$rc" 'Updating a sibling importer cannot satisfy the selected request'
+        tx_json_assert "$result" '.deps_updated==1 and .dependencies[0].status!="updated" and .dependencies[1].status=="updated"' 'Wrong-member attempt is refused while a later legitimate request can succeed'
+        assert_equals 1.0.0 "$(jq -r '.dependencies.alpha' "$repo/packages/a/package.json")" 'Wrong-member attempt preserves the selected manifest'
+    else
+        assert_equals 0 "$rc" 'Real npm workspace install, per-member tests and promotion succeed'
+        tx_json_assert "$result" '.deps_updated==2 and all(.dependencies[]; .status=="updated" and .actual_version=="1.1.0" and .installed.actual_version=="1.1.0")' 'Each counted update has actual installed-version and host-test evidence'
+        assert_equals 1.1.0 "$(jq -r '.dependencies.alpha' "$repo/packages/a/package.json")" 'First importer reaches the requested version'
+        assert_equals 1.1.0 "$(jq -r '.dependencies.alpha' "$repo/packages/b/package.json")" 'Second importer reaches the requested version'
+    fi
+    assert_equals 1.0.0 "$(jq -r '.dependencies.beta' "$repo/package.json")" 'Unselected root dependency remains fixed'
+    assert_equals "" "$(git -C "$repo" status --porcelain)" 'Original workspace remains clean'
+    if [[ "$no_push" == true ]]; then
+        assert_equals "$before" "$(git -C "$root/receiver.git" rev-parse main)" 'No-push leaves the real receiver untouched'
+        assert_file_not_exists "$root/received-updates" 'No-push sends no publication attempt'
+        tx_json_assert "$result" '.publication.status=="not_requested"' 'No-push receipt distinguishes local updates from publication'
+    else
+        assert_equals "$after" "$(git -C "$root/receiver.git" rev-parse main)" 'Only host-tested commits reach the real local receiver'
+    fi
+    if [[ "$mode" == workspace-success ]]; then
+        local current_plan scan_rc=0
+        mv "$root/publish-new" "$root/new-versions-withheld" || return 1
+        current_plan=$(check_outdated_deps "$repo" npm) || scan_rc=$?
+        assert_equals 1 "$scan_rc" 'A registry latest tag behind the locked version is not an upgrade'
+        tx_json_assert "$current_plan" '.status=="ok" and .total_outdated==0 and .failed_managers==0' 'Native semver comparison never offers a downgrade'
+        scan_rc=0
+        current_plan=$(NPM_CONFIG_REGISTRY="$NPM_CONFIG_REGISTRY/missing" check_outdated_deps "$repo" npm) || scan_rc=$?
+        assert_equals 3 "$scan_rc" 'A registry failure cannot be reported as all dependencies current'
+        tx_json_assert "$current_plan" '.status=="error" and .failed_managers==1 and .results[0].error_code=="command_failed"' 'Failed registry lookup produces a typed incomplete scan'
+    fi
+    [[ "$TF_ASSERTIONS_FAILED" -eq "$failures_before" ]]
+)
+
+test_dep_transaction_native_npm_workspaces() {
+    local mode failures=0
+    for mode in workspace-success workspace-no-push workspace-second-test-failure workspace-wrong-member; do
+        tx_native_npm_workspace_case "$mode" || ((failures+=1))
+    done
+    [[ "$failures" -eq 0 ]]
+}
+
 tx_yarn_registry_fixture() {
     local root="$1" package name version
     mkdir "$root/registry" || return 1
@@ -1295,6 +1429,7 @@ if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
         run_test test_dep_cli_selected_checkout_identity
         run_test test_dep_cli_selected_checkout_promotion_and_recovery
         run_test test_dep_transaction_native_npm
+        run_test test_dep_transaction_native_npm_workspaces
         run_test test_dep_transaction_native_yarn
         run_test test_dep_transaction_native_pip
         run_test test_dep_transaction_python_scope_deadline

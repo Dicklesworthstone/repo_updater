@@ -57,6 +57,7 @@ extract_function() {
 
 source <(extract_function "detect_package_managers" "$PROJECT_DIR/ru")
 for scan_function in _resolve_node_manager _dep_scan_pnpm _dep_scan_yarn_classic _dep_scan_error _dep_scan_pip_pins _check_outdated_for_manager check_outdated_deps \
+    _dep_scan_npm_workspaces _dep_update_npm_lock_path _dep_update_npm_workspace_inputs dep_update_npm_workspace_snapshot _dep_update_evidence_error \
     cmd_dep_update _dep_update_skipped_json _dep_update_timeout_json supervise_ai_deadline _filter_outdated_deps _filter_major_updates \
     validate_ai_session_result detect_test_command detect_dep_update_test_command run_test_gate \
     dep_update_pip_code _dep_update_evidence_file; do
@@ -1351,6 +1352,34 @@ test_cargo_workspace_test_command() {
     return "$result_rc"
 }
 
+# A root fallback suite must not inherit workspaces=true and run only members.
+test_dep_update_npm_workspace_test_scope() {
+    local failures_before=$TF_ASSERTIONS_FAILED runner repo plan command expected result_rc=0
+    setup_test_env
+    for runner in jest vitest; do
+        repo="$TEMP_DIR/$runner"
+        mkdir -p "$repo/packages/a" || return 1
+        printf '%s\n' '{"name":"root","private":true,"workspaces":["packages/*"]}' > "$repo/package.json"
+        printf '%s\n' '{"name":"member","version":"1.0.0"}' > "$repo/packages/a/package.json"
+        printf 'workspaces=true\n' > "$repo/.npmrc"
+        printf 'module.exports = {};\n' > "$repo/$runner.config.js"
+        printf 'module.exports = {};\n' > "$repo/packages/a/$runner.config.js"
+        git -C "$repo" init -q || return 1
+        git -C "$repo" add package.json packages/a/package.json .npmrc || return 1
+        plan='{"status":"ok","failed_managers":0,"results":[{"manager":"npm","status":"ok","outdated":[{"name":"alpha","project":"."}]}]}'
+        expected="$runner"
+        [[ "$runner" != vitest ]] || expected+=' run'
+        command=$(detect_dep_update_test_command "$repo" "$plan") || return 1
+        assert_equals "npm --workspaces=false exec --offline -- $expected" "$command" "$runner fallback explicitly tests the root importer without fetching tools"
+        plan='{"status":"ok","failed_managers":0,"results":[{"manager":"npm","status":"ok","outdated":[{"name":"alpha","project":"packages/a"}]}]}'
+        command=$(detect_dep_update_test_command "$repo" "$plan") || return 1
+        assert_equals "npm --workspace=packages/a exec --offline -- $expected" "$command" "$runner fallback explicitly tests the selected member"
+    done
+    [[ "$TF_ASSERTIONS_FAILED" -eq "$failures_before" ]] || result_rc=1
+    cleanup_test_env
+    return "$result_rc"
+}
+
 # Real manifest selection and shell command chaining with controlled tool/AI
 # boundaries. No package manager, compiler, registry or AI work is exercised.
 test_dep_update_manager_test_selection() {
@@ -1932,6 +1961,7 @@ main() {
     run_test test_node_manager_selection
     run_test test_dep_scan_cargo_workspace_contract
     run_test test_cargo_workspace_test_command
+    run_test test_dep_update_npm_workspace_test_scope
     run_test test_dep_update_manager_test_selection
     run_test test_dep_scan_missing_tools_and_partial_results
     run_test test_dep_update_counts_scan_failure
