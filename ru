@@ -20802,6 +20802,7 @@ declare -g ORCH_TOTAL_REPOS=0
 declare -g ORCH_ITEMS_COMPLETED=0
 declare -g HANDLE_SESSION_LAST_OUTCOME="unknown"
 declare -g REVIEW_RESUME_COMPLETED_REPOS=""
+declare -g REVIEW_RESUME_DEFERRED_REPOS=""
 declare -g REVIEW_INTERRUPTED=false
 declare -g REVIEW_STARTING_SESSION=false
 declare -g REVIEW_LAUNCH_OWNED_SESSION=""
@@ -20945,6 +20946,9 @@ review_orchestration_init() {
     ORCH_COMPLETED_REPOS=()
     ORCH_FAILED_REPOS=()
     ORCH_DEFERRED_REPOS=()
+    if [[ -n "${REVIEW_RESUME_DEFERRED_REPOS:-}" ]]; then
+        IFS=" " run_with_input "$REVIEW_RESUME_DEFERRED_REPOS" read -ra ORCH_DEFERRED_REPOS
+    fi
     ORCH_EXIT_CODES=()
     ORCH_BUDGET_STOPPED="false"
     ORCH_ITEMS_COMPLETED=0
@@ -20975,7 +20979,7 @@ review_orchestration_init() {
         idx=$((idx + 1))
     done
 
-    ORCH_TOTAL_REPOS="${#ORCH_PENDING_REPOS[@]}"
+    ORCH_TOTAL_REPOS=$((${#ORCH_PENDING_REPOS[@]} + ${#ORCH_DEFERRED_REPOS[@]}))
 
     # Initialize cost budget
     COST_BUDGET_START_TIME=$(date +%s)
@@ -27808,6 +27812,10 @@ discover_work_items() {
     local allowed_repos="${4:-}"
     local line spec repo
 
+    # Until discovery proves otherwise, every unfinished repository remains
+    # recoverable. A selector or changed configuration must not consume it.
+    REVIEW_RESUME_DEFERRED_REPOS="$allowed_repos"
+
     local -A allowed_repo_map=()
     if [[ -n "$allowed_repos" ]]; then
         local allowed_repo
@@ -27946,6 +27954,31 @@ discover_work_items() {
         fi
         _items_ref+=("${item//$'\t'/|}")
     done < <(printf '%s\n' "$sorted_items")
+
+    if [[ -n "$allowed_repos" ]]; then
+        local -A queried_repos=() repos_with_items=()
+        for repo in "${github_repos[@]}"; do
+            queried_repos["$repo"]=1
+        done
+        while IFS= read -r row; do
+            [[ -n "$row" ]] || continue
+            repo_id="${row%%$'\t'*}"
+            repos_with_items["$repo_id"]=1
+        done < <(printf '%s\n' "$all_work_items")
+
+        REVIEW_RESUME_DEFERRED_REPOS=""
+        local pending_repo
+        for pending_repo in $allowed_repos; do
+            # Only admitted repositories, or a complete query proving there
+            # are no open items left, may leave the saved pending partition.
+            if [[ -n "${queried_repos[$pending_repo]:-}" ]] &&
+               { [[ -n "${selected_repos[$pending_repo]:-}" ]] ||
+                 [[ -z "${repos_with_items[$pending_repo]:-}" ]]; }; then
+                continue
+            fi
+            REVIEW_RESUME_DEFERRED_REPOS+="${REVIEW_RESUME_DEFERRED_REPOS:+ }$pending_repo"
+        done
+    fi
 
     log_verbose "Discovered ${#_items_ref[@]} work item(s)"
 }
@@ -28796,6 +28829,7 @@ cmd_review() {
     local resume_run_id=""
     local repos_scanned=0
     REVIEW_RESUME_COMPLETED_REPOS=""
+    REVIEW_RESUME_DEFERRED_REPOS=""
 
     if [[ "$REVIEW_RESUME" == "true" ]]; then
         local checkpoint
@@ -28979,6 +29013,13 @@ cmd_review() {
     fi
 
     if [[ ${#work_items[@]} -eq 0 ]]; then
+        if [[ "$REVIEW_DRY_RUN" != true && -n "$REVIEW_RESUME_DEFERRED_REPOS" ]]; then
+            log_warn "No pending review repositories match this selection; unfinished work remains in the checkpoint"
+            if [[ "$JSON_OUTPUT" == true ]]; then
+                build_review_completion_json "$run_id" "$REVIEW_MODE" "$review_start_epoch" 5 || return 3
+            fi
+            return 5
+        fi
         log_success "No work items need review"
         if [[ "$JSON_OUTPUT" == "true" ]]; then
             build_review_discovery_json "$run_id" "$repos_scanned" "${work_items[@]}" || return 3
@@ -29021,7 +29062,12 @@ cmd_review() {
         fi
     done
     pending_repos_list="${pending_repos_list%" "}"
-    if ! checkpoint_review_state "$resume_completed_repos" "$pending_repos_list"; then
+    local checkpoint_pending_repos="$pending_repos_list"
+    if [[ -n "$REVIEW_RESUME_DEFERRED_REPOS" ]]; then
+        checkpoint_pending_repos+="${checkpoint_pending_repos:+ }$REVIEW_RESUME_DEFERRED_REPOS"
+        log_info "Preserving unselected review repositories for a later --resume: $REVIEW_RESUME_DEFERRED_REPOS"
+    fi
+    if ! checkpoint_review_state "$resume_completed_repos" "$checkpoint_pending_repos"; then
         log_error "Review was not started because its checkpoint could not be saved"
         return 3
     fi

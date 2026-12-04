@@ -1854,6 +1854,13 @@ exit with code 5. A session created during an interrupted or failed launch is
 included in shutdown. Successfully completed repositories remain completed;
 unfinished repositories stay in the checkpoint for `ru review --resume`.
 
+When `--resume` is combined with `--repos`, `--priority`, or `--max-repos`,
+repositories excluded by those limits stay in the same checkpoint. The command
+exits with code 5 while saved work remains; continue with `ru review --resume`
+to finish. Completed repositories are not restarted. An empty selection
+preserves recovery state; a complete query confirming no open items may finish
+the run.
+
 If an owned session cannot be stopped, ru retains the review lock and records
 its identity. A later review refuses to start until it can confirm that session
 is gone. Inspect `ru review --status` and resolve the surviving session before

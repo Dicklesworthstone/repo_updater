@@ -773,6 +773,119 @@ test_no_plan_fails_and_resume_skips_completed_repo() {
     log_test_pass "$test_name"
 }
 
+# A resume selection is an admission limit, not permission to forget the rest
+# of the saved run. Exercise the complete CLI, checkpoint writer and scheduler.
+test_scoped_resume_retains_unselected_repositories() {
+    require_review_tools || return 0
+    local selection
+    for selection in pattern budget; do
+        setup_review_env 2
+        local run_id="resume-selection-$selection"
+        local checkpoint="$RU_STATE_DIR/review/review-checkpoint.json"
+        mkdir -p "${checkpoint%/*}"
+        jq -n --arg run "$run_id" '{version:1,run_id:$run,mode:"plan",config_hash:"",
+            repos_total:3,repos_completed:1,repos_pending:2,questions_pending:0,
+            completed_repos:["owner/completed"],pending_repos:["owner/repo0","owner/repo1"]}' > "$checkpoint"
+
+        local -a selection_args=()
+        if [[ "$selection" == pattern ]]; then
+            selection_args=(--repos=owner/repo0)
+            e2e_create_mock_gh 0 "{\"data\":{\"repo0\":$(e2e_graphql_repo_with_items owner/repo0)}}"
+        else
+            selection_args=(--max-repos=1)
+        fi
+        local first_starts="$E2E_TEMP_DIR/scoped-starts" first_out="$E2E_LOG_DIR/scoped.json"
+        create_tracking_mock_tmux "$first_starts"
+        "$E2E_RU_SCRIPT" review --resume --mode=local --parallel=1 --plan --json --non-interactive \
+            "${selection_args[@]}" > "$first_out" 2> "$E2E_LOG_DIR/scoped.stderr" &
+        local first_pid=$!
+        local mapping="$RU_STATE_DIR/worktrees/$run_id/mapping.json"
+        wait_for_mapping_repos "$mapping" 1 15 || true
+        write_valid_plan_for_repo "$run_id" owner/repo0
+        write_pipe_event "$run_id" owner/repo0 '{"type":"result","status":"success"}'
+        local first_rc=0
+        wait_pid "$first_pid" 25 || first_rc=$?
+
+        assert_equals 5 "$first_rc" "$selection resume reports unfinished saved work"
+        assert_file_exists "$checkpoint" "$selection resume preserves its checkpoint"
+        assert_success "$selection retains exactly the unselected repository" jq -e \
+            '.pending_repos == ["owner/repo1"] and .completed_repos == ["owner/completed","owner/repo0"] and
+             .repos_total == 3 and .repos_completed == 2 and .repos_pending == 1' "$checkpoint"
+        assert_equals 5 "$(jq -r '._meta.exit_code' "$first_out")" "$selection JSON agrees with the resumable exit"
+        assert_equals 1 "$(wc -l < "$first_starts" | tr -d ' ')" "$selection starts only its selected repository"
+        if [[ ! -f "$checkpoint" ]]; then
+            e2e_cleanup
+            continue
+        fi
+
+        # Keep the same run, then consume the retained repository without
+        # replaying either the prior completion or this batch's completed repo.
+        e2e_create_mock_gh 0 "{\"data\":{\"repo0\":$(e2e_graphql_repo_with_items owner/repo1)}}"
+        local second_starts="$E2E_TEMP_DIR/remaining-starts" second_out="$E2E_LOG_DIR/remaining.json"
+        create_tracking_mock_tmux "$second_starts"
+        "$E2E_RU_SCRIPT" review --resume --mode=local --parallel=1 --plan --json --non-interactive \
+            > "$second_out" 2> "$E2E_LOG_DIR/remaining.stderr" &
+        local second_pid=$!
+        wait_for_mapping_repos "$mapping" 2 15 || true
+        write_valid_plan_for_repo "$run_id" owner/repo1
+        write_pipe_event "$run_id" owner/repo1 '{"type":"result","status":"success"}'
+        local second_rc=0
+        wait_pid "$second_pid" 25 || second_rc=$?
+        assert_equals 0 "$second_rc" "$selection remaining work resumes successfully"
+        assert_file_not_exists "$checkpoint" "$selection checkpoint clears after all saved work finishes"
+        assert_equals "ru-review-$run_id-owner-repo1" "$(cat "$second_starts")" "$selection resume launches only the remaining repository"
+        e2e_cleanup
+    done
+}
+
+test_empty_resume_selection_preserves_checkpoint() {
+    require_review_tools || return 0
+    local selection
+    for selection in pattern priority removed; do
+        setup_review_env 2
+        local checkpoint="$RU_STATE_DIR/review/review-checkpoint.json"
+        mkdir -p "${checkpoint%/*}"
+        jq -n --arg run "resume-empty-$selection" '{version:1,run_id:$run,mode:"plan",config_hash:"",
+            repos_total:3,repos_completed:1,repos_pending:2,questions_pending:0,
+            completed_repos:["owner/completed"],pending_repos:["owner/repo0","owner/repo1"]}' > "$checkpoint"
+        cp "$checkpoint" "$E2E_TEMP_DIR/checkpoint-before.json"
+        local starts="$E2E_TEMP_DIR/empty-starts" out="$E2E_LOG_DIR/empty.json"
+        create_tracking_mock_tmux "$starts"
+        local -a selection_args=()
+        case "$selection" in
+            pattern) selection_args=(--repos=owner/not-configured) ;;
+            priority) selection_args=(--priority=critical) ;;
+            removed) : > "$RU_CONFIG_DIR/repos.d/public.txt" ;;
+        esac
+        local rc=0
+        "$E2E_RU_SCRIPT" review --resume --mode=local --plan --json --non-interactive \
+            "${selection_args[@]}" > "$out" 2> "$E2E_LOG_DIR/empty.stderr" || rc=$?
+        assert_equals 5 "$rc" "$selection empty selection cannot complete unprocessed saved work"
+        assert_success "$selection leaves the saved checkpoint byte-for-byte intact" cmp -s \
+            "$E2E_TEMP_DIR/checkpoint-before.json" "$checkpoint"
+        assert_equals 5 "$(jq -r '._meta.exit_code' "$out")" "$selection empty selection reports its resumable status in JSON"
+        assert_file_not_exists "$starts" "$selection empty selection starts no agents"
+        e2e_cleanup
+    done
+
+    # A complete, unfiltered query proving that the pending repo now has no
+    # open items may finish the run; mere exclusion by a selector may not.
+    setup_review_env 1
+    local checkpoint="$RU_STATE_DIR/review/review-checkpoint.json"
+    mkdir -p "${checkpoint%/*}"
+    jq -n '{version:1,run_id:"resume-empty-verified",mode:"plan",config_hash:"",
+        repos_total:1,repos_completed:0,repos_pending:1,questions_pending:0,
+        completed_repos:[],pending_repos:["owner/repo0"]}' > "$checkpoint"
+    e2e_create_mock_gh 0 "{\"data\":{\"repo0\":$(e2e_graphql_repo_empty owner/repo0)}}"
+    create_tracking_mock_tmux "$E2E_TEMP_DIR/verified-empty-starts"
+    local rc=0
+    "$E2E_RU_SCRIPT" review --resume --mode=local --plan --json --non-interactive \
+        > "$E2E_LOG_DIR/verified-empty.json" 2> "$E2E_LOG_DIR/verified-empty.stderr" || rc=$?
+    assert_equals 0 "$rc" "Verified empty backlog completes the saved run"
+    assert_file_not_exists "$checkpoint" "Verified empty backlog may clear its checkpoint"
+    e2e_cleanup
+}
+
 #------------------------------------------------------------------------------
 # Test 3: Local driver direct logging (no FIFO deadlock) + non-zero exit tracking
 #------------------------------------------------------------------------------
@@ -1644,6 +1757,8 @@ run_test test_signal_during_launch_registers_then_stops_session
 run_test test_failed_signal_shutdown_blocks_resume_until_session_absent
 run_test test_local_review_retries_require_fresh_provider_results
 run_test test_no_plan_fails_and_resume_skips_completed_repo
+run_test test_scoped_resume_retains_unselected_repositories
+run_test test_empty_resume_selection_preserves_checkpoint
 run_test test_local_driver_direct_log_no_fifo_deadlock_and_nonzero_exit
 run_test test_non_interactive_auto_answer_fail_blocks_cleanly
 run_test test_dashboard_non_tty_and_conflicting_flag_refusals
