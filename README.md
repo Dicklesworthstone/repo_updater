@@ -2921,6 +2921,14 @@ The `dep-update` subcommand asks AI agents to update dependencies one at a time.
 RU independently checks the actual manifest, locked resolution, installed target
 and required tests before retaining each update in the original repository.
 
+Configured targets must match their repository origin and requested branch or
+tag, and each destination must be unambiguous. These checks run before package
+discovery and remain bound to the original checkout through commit promotion
+and publication recovery, including updates made with `--no-push`. A changed
+origin or ref is a failed repository, not a successful preview. An explicit
+`--repo=PATH` selects that worktree root directly; an empty path or a directory
+inside another worktree is refused.
+
 ### Prerequisites
 
 A discovery preview (`--dry-run`) requires jq and the project’s package manager. Applying updates also requires the following agent tools.

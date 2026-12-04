@@ -4889,6 +4889,41 @@ dep_update_go_workspace_safe() {
     [[ -z "$workspace" || "$workspace" == off ]]
 }
 
+# Bind discovery and later mutations to the selected checkout, including the
+# configured repository/ref rather than merely whichever project occupies its path.
+dep_update_checkout_identity() {
+    local repo="$1" expected_url="${2:-}" requested_ref="${3:-}" root git_dir
+    git_routing_environment_safe || return 1
+    root=$(git -C "$repo" rev-parse --show-toplevel 2>/dev/null) || {
+        log_error "Dependency target is not a Git worktree: $repo"
+        return 1
+    }
+    if [[ ! "$repo" -ef "$root" ]]; then
+        log_error "Dependency target must be the worktree root: $repo (root: $root)"
+        return 1
+    fi
+    root=$(cd -- "$root" && pwd -P) || return 1
+    git_dir=$(agent_sweep_repo_git_dir "$root") || return 1
+    if [[ -n "$expected_url" ]] && check_remote_mismatch "$root" "$expected_url"; then
+        log_error "Dependency target origin differs from configured repository $expected_url: $repo"
+        return 1
+    fi
+    if ! repo_matches_requested_ref "$root" "$requested_ref"; then
+        log_error "Dependency target is not on configured branch/tag '$requested_ref': $repo"
+        return 1
+    fi
+    jq -cn --arg repo "$root" --arg git_dir "$git_dir" --arg url "$expected_url" --arg ref "$requested_ref" \
+        '{repo:$repo,git_dir:$git_dir,expected_url:$url,requested_ref:$ref}'
+}
+
+dep_update_checkout_matches() {
+    local repo="$1" identity="$2" expected_url requested_ref current
+    expected_url=$(run_with_input "$identity" jq -er '.expected_url | select(type == "string")') || return 1
+    requested_ref=$(run_with_input "$identity" jq -er '.requested_ref | select(type == "string")') || return 1
+    current=$(dep_update_checkout_identity "$repo" "$expected_url" "$requested_ref") || return 1
+    run_with_input "$identity" jq -e --argjson current "$current" '. == $current' >/dev/null
+}
+
 dep_update_repo_matches() {
     local path="$1" head="$2" ref="$3" expected_npm_lock="${4:-}" root untracked state state_path
     local inspection_deadline="${5:-}" inspection_dir="${6:-}"
@@ -4896,6 +4931,9 @@ dep_update_repo_matches() {
     root=$(git -C "$path" rev-parse --show-toplevel) || return 1
     root=$(cd "$root" && pwd -P) || return 1
     [[ "$root" == "$path" ]] || return 1
+    if [[ -n "${dep_update_checkout_binding:-}" && "$path" == "${dep_update_checkout_root:-}" ]]; then
+        dep_update_checkout_matches "$path" "$dep_update_checkout_binding" || return 1
+    fi
     if [[ -n "${dep_update_python_context:-}" ]]; then
         local python python_root
         python=$(jq -er '.python' "$dep_update_python_context") || return 1
@@ -5003,6 +5041,9 @@ dep_update_publication_receipt() {
         select(length == 1) | .[0] |
         select(.schema == 1 and .workflow == "dep-update" and .evidence_dir == $evidence and
             (.repo | text and startswith("/")) and (.git_dir | text and startswith("/")) and
+            (. as $receipt |
+                (.checkout | type == "object" and .repo == $receipt.repo and .git_dir == $receipt.git_dir and
+                    (.expected_url | type == "string") and (.requested_ref | type == "string"))) and
             (.before_head | oid) and (.after_head | oid) and (.after_tree | oid) and
             .before_head != .after_head and (.ref | text and startswith("refs/heads/")) and
             (.target | type == "object") and (.target.remote | text) and
@@ -5034,18 +5075,20 @@ dep_update_publication_receipt() {
 # out after earlier updates were verified. A no-push run never calls this.
 save_dep_update_publication() {
     local repo="$1" evidence="$2" before="$3" head="$4" ref="$5" target="$6" records="$7"
-    local git_dir tree receipt
+    local checkout="${8:-}" git_dir tree receipt
     git_routing_environment_safe || return 1
     [[ "$(agent_sweep_repo_root "$repo")" == "$repo" &&
        "$(git -C "$repo" rev-parse HEAD)" == "$head" &&
        "$(git -C "$repo" symbolic-ref --quiet HEAD)" == "$ref" ]] || return 1
     git_dir=$(agent_sweep_repo_git_dir "$repo") || return 1
     tree=$(git -C "$repo" rev-parse "$head^{tree}") || return 1
+    [[ -n "$checkout" ]] || checkout=$(dep_update_checkout_identity "$repo") || return 1
     receipt=$(printf '%s\n' "$target" "$records" | jq -cn \
         --arg repo "$repo" --arg git_dir "$git_dir" --arg evidence "$evidence" \
+        --argjson checkout "$checkout" \
         --arg before "$before" --arg head "$head" --arg tree "$tree" --arg ref "$ref" '
         input as $target | input as $records |
-        {schema:1,workflow:"dep-update",repo:$repo,git_dir:$git_dir,evidence_dir:$evidence,
+        {schema:1,workflow:"dep-update",repo:$repo,git_dir:$git_dir,evidence_dir:$evidence,checkout:$checkout,
          before_head:$before,after_head:$head,after_tree:$tree,ref:$ref,target:$target,
          updates:[$records[] | select(.status == "updated")],
          unresolved_dependencies:([$records[] | select(.status != "updated" and .status != "skipped")] | length)}
@@ -5059,17 +5102,20 @@ save_dep_update_publication() {
 retry_dep_update_publication_work() {
     local receipt="$1" attempt="$2" dry_run="$3"
     local repo head ref before tree target git_dir common lock lock_owner lock_cleanup changes
-    local expected_commits actual_commits commit previous
+    local expected_commits actual_commits commit previous dep_update_checkout_binding="" dep_update_checkout_root=""
     repo=$(run_with_input "$receipt" jq -r '.repo') || return 1
     head=$(run_with_input "$receipt" jq -r '.after_head') || return 1
     ref=$(run_with_input "$receipt" jq -r '.ref') || return 1
     before=$(run_with_input "$receipt" jq -r '.before_head') || return 1
     tree=$(run_with_input "$receipt" jq -r '.after_tree') || return 1
     target=$(run_with_input "$receipt" jq -c '.target') || return 1
+    dep_update_checkout_binding=$(run_with_input "$receipt" jq -ce '.checkout | select(type == "object")') || return 1
+    dep_update_checkout_root="$repo"
     git_routing_environment_safe || return 1
     [[ "$(agent_sweep_repo_root "$repo")" == "$repo" ]] || return 1
     git_dir=$(agent_sweep_repo_git_dir "$repo") || return 1
     [[ "$git_dir" == "$(run_with_input "$receipt" jq -r '.git_dir')" ]] || return 1
+    dep_update_checkout_matches "$repo" "$dep_update_checkout_binding" || return 1
     common=$(git -C "$repo" rev-parse --git-common-dir) || return 1
     [[ "$common" == /* ]] || common="$repo/$common"
     common=$(cd "$common" && pwd -P) || return 1
@@ -5195,6 +5241,7 @@ run_dep_update_transactions() {
     (
     local repo="$1" plan="$2" test_command="$3" timeout_seconds="$4" agent="$5" no_push="$6" max_attempts="$7"
     local inherited_deadline="${8:-}"
+    local dep_update_checkout_binding="${9:-}" dep_update_checkout_root=""
     local started=$SECONDS deadline count requests evidence head ref initial_head common lock lock_owner lock_cleanup target=null npm_lock=""
     local status=success result_exit=0 publication=not_requested error="" error_code=repository_preflight_failed records='[]' updated_count=0
     local request ordinal=0 attempt candidate_repo prompt single_plan session session_exit remaining candidate record dep_status operation_exit
@@ -5239,6 +5286,14 @@ run_dep_update_transactions() {
     else
         head=$(git -C "$repo" rev-parse --verify HEAD) || head=""
         ref=$(git -C "$repo" symbolic-ref --quiet HEAD) || ref=""
+        if [[ -z "$dep_update_checkout_binding" ]]; then
+            dep_update_checkout_binding=$(dep_update_checkout_identity "$repo") || error='Cannot establish dependency checkout identity'
+        fi
+        dep_update_checkout_root="$repo"
+        if [[ -z "$error" ]] && ! dep_update_checkout_matches "$repo" "$dep_update_checkout_binding"; then
+            error='Dependency checkout no longer matches its selected repository and ref'
+            error_code=repository_identity_mismatch
+        fi
     fi
     initial_head="$head"
     if [[ -n "$error" ]]; then
@@ -5424,7 +5479,7 @@ run_dep_update_transactions() {
     fi
     local recovery_saved=false
     if [[ "$updated_count" -gt 0 && "$no_push" == false ]]; then
-        if save_dep_update_publication "$repo" "$evidence" "$initial_head" "$head" "$ref" "$target" "$records"; then
+        if save_dep_update_publication "$repo" "$evidence" "$initial_head" "$head" "$ref" "$target" "$records" "$dep_update_checkout_binding"; then
             recovery_saved=true
         else
             result_exit=1; publication=blocked
@@ -5554,6 +5609,10 @@ cmd_dep_update() {
                 ;;
             --repo=*)
                 single_repo="${arg#*=}"
+                if [[ -z "$single_repo" ]]; then
+                    log_error "dep-update: --repo requires a worktree path"
+                    return 4
+                fi
                 retry_conflict=true
                 ;;
             --agent=*)
@@ -5626,40 +5685,54 @@ cmd_dep_update() {
 
     # Build list of repos to process
     local -a repos_to_process=()
+    local -a selected_urls=() selected_refs=() selected_specs=()
     if [[ -n "$single_repo" ]]; then
         if [[ ! -d "$single_repo" ]]; then
             log_error "Repository not found: $single_repo"
             return 4
         fi
         repos_to_process+=("$single_repo")
+        selected_urls+=("")
+        selected_refs+=("")
+        selected_specs+=("")
     else
-        # Resolve configured repos the same way list and ai-sync do. A
-        # configured repo that cannot be processed is counted as skipped
-        # with its reason, never reported as missing configuration.
-        local configured_repos
-        if ! configured_repos=$(get_all_repos); then
+        # Retain rejected specs too: scalar output drops conflicting owners
+        # and pins. Do not update either claim to an ambiguous destination.
+        local -a configured_specs=() configured_conflicts=() configured_winners=()
+        if ! get_all_repos configured_specs configured_conflicts configured_winners; then
             log_error "Could not read configured repositories; dependency update was not started"
             return 3
         fi
-        local -a configured_specs=()
-        local spec
-        while IFS= read -r spec; do
-            [[ -n "$spec" ]] && configured_specs+=("$spec")
-        done < <(printf '%s\n' "$configured_repos")
+        local spec winner collision
         if [[ ${#configured_specs[@]} -eq 0 ]]; then
             log_warn "No repositories configured. Run 'ru add <repo>' first."
             return 0
         fi
         local url branch custom_name local_path repo_id skip_reason
-        for spec in "${configured_specs[@]}"; do
+        for spec in ${configured_conflicts[@]+"${configured_conflicts[@]}"}; do
+            ((failed++))
+            local_path=$(repo_spec_to_path "$spec") || local_path="$spec"
+            results+=("$(jq -cn --arg repo "$local_path" --arg spec "$spec" \
+                '{repo:$repo,spec:$spec,status:"failed",error_code:"repository_collision",error:"Multiple configured repositories or refs select the same destination"}')")
+        done
+        for spec in ${configured_specs[@]+"${configured_specs[@]}"}; do
             skip_reason=""
+            collision=false
+            for winner in ${configured_winners[@]+"${configured_winners[@]}"}; do
+                [[ "$winner" != "$spec" ]] || collision=true
+            done
+            if [[ "$collision" == true ]]; then
+                ((failed++))
+                local_path=$(repo_spec_to_path "$spec") || local_path="$spec"
+                results+=("$(jq -cn --arg repo "$local_path" --arg spec "$spec" \
+                    '{repo:$repo,spec:$spec,status:"failed",error_code:"repository_collision",error:"Multiple configured repositories or refs select the same destination"}')")
+                continue
+            fi
             if ! resolve_repo_spec "$spec" "$PROJECTS_DIR" "$LAYOUT" url branch custom_name local_path repo_id; then
                 skip_reason="cannot resolve repo spec"
                 local_path="$spec"
             elif [[ ! -d "$local_path" ]]; then
                 skip_reason="not cloned locally"
-            elif [[ ! -d "$local_path/.git" && ! -f "$local_path/.git" ]]; then
-                skip_reason="not a git repository"
             fi
             if [[ -n "$skip_reason" ]]; then
                 log_info "Skipping $local_path: $skip_reason"
@@ -5668,6 +5741,9 @@ cmd_dep_update() {
                 continue
             fi
             repos_to_process+=("$local_path")
+            selected_urls+=("$url")
+            selected_refs+=("$branch")
+            selected_specs+=("$spec")
         done
     fi
 
@@ -5676,11 +5752,22 @@ cmd_dep_update() {
     fi
 
     # Use ${arr[@]+"${arr[@]}"} pattern for Bash 4.0-4.3 empty array safety
-    local repo_path
+    local repo_path selection_index=0 selected_checkout selected_spec
     for repo_path in ${repos_to_process[@]+"${repos_to_process[@]}"}; do
         local repo_name
         repo_name=$(basename "$repo_path")
         local repo_deadline=$((SECONDS + timeout_seconds)) discovery_dir remaining
+        selected_spec="${selected_specs[selection_index]}"
+        if ! selected_checkout=$(dep_update_checkout_identity "$repo_path" \
+            "${selected_urls[selection_index]}" "${selected_refs[selection_index]}"); then
+            ((selection_index++))
+            ((failed++))
+            results+=("$(jq -cn --arg repo "$repo_path" --arg spec "$selected_spec" \
+                '{repo:$repo,spec:$spec,status:"failed",error_code:"repository_identity_mismatch",
+                  error:"The selected path, repository identity or configured branch/tag does not match the checkout"}')")
+            continue
+        fi
+        ((selection_index++))
         if ! discovery_dir=$(mktemp -d "${TMPDIR:-/tmp}/ru-dep-discovery.XXXXXX"); then
             log_error "Could not prepare dependency discovery for $repo_name"
             ((failed++))
@@ -5744,6 +5831,13 @@ cmd_dep_update() {
             log_error "Dependency discovery timed out for $repo_name; no update session started"
             ((failed++))
             results+=("$(_dep_update_timeout_json "$repo_path" discovery "$discovery_dir")")
+            continue
+        fi
+        if ! dep_update_checkout_matches "$repo_path" "$selected_checkout"; then
+            ((failed++))
+            results+=("$(jq -cn --arg repo "$repo_path" --arg spec "$selected_spec" \
+                '{repo:$repo,spec:$spec,status:"failed",error_code:"repository_identity_mismatch",
+                  error:"The selected checkout changed during dependency discovery"}')")
             continue
         fi
         # Stream JSON concurrently with its consumer; some Bash/macOS
@@ -5858,7 +5952,7 @@ cmd_dep_update() {
         log_info "Updating dependencies individually in $repo_name..."
         local session_result session_exit=0 status=failed
         session_result=$(run_dep_update_transactions "$repo_path" "$outdated_json" "$test_cmd" \
-            "$remaining" "$agent_type" "$no_push" "$max_fix_attempts" "$repo_deadline") || session_exit=$?
+            "$remaining" "$agent_type" "$no_push" "$max_fix_attempts" "$repo_deadline" "$selected_checkout") || session_exit=$?
         if run_with_input "$session_result" jq -es --argjson exit_code "$session_exit" \
             'length == 1 and (.[0] | .exit_code == $exit_code and
                 (.dependencies | type == "array") and (.deps_updated | type == "number" and . >= 0) and

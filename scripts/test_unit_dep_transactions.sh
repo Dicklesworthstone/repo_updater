@@ -115,6 +115,14 @@ TMUX
 #!/usr/bin/env bash
 set -uo pipefail
 printf '%s | %s\n' "$PWD" "$*" >> "$TX_ROOT/npm.calls"
+if [[ "${1:-}" == outdated && -n "${TX_SCAN_PLAN:-}" ]]; then
+    jq '[.results[].outdated[] | {key:.name,value:{current:.current,wanted:.wanted,latest:.latest,type:.type}}] | from_entries' "$TX_SCAN_PLAN" || exit 2
+    case "$TX_MODE" in
+        scanner-remote) git -C "$TX_ROOT/project" remote set-url origin https://github.com/other/project.git || exit 2 ;;
+        scanner-ref) git -C "$TX_ROOT/project" switch -q release || exit 2 ;;
+    esac
+    exit 1
+fi
 if [[ "${TX_NATIVE_NPM:-false}" == true || "${1:-}" != ci ]]; then
     exec "$TX_REAL_NPM" "$@"
 fi
@@ -350,6 +358,151 @@ tx_retry_cli() {
     env PATH="$TX_ROOT/retry-bin:$TX_ORIGINAL_PATH" CI=true RU_CHECK_UPDATES=false \
         RU_CONFIG_DIR="$TX_ROOT/config/ru" RU_STATE_DIR="$TX_ROOT/state/ru" RU_PROJECTS_DIR="$TX_ROOT/projects" \
         bash "$TX_PROJECT_DIR/ru" dep-update --timeout=20 --json "$@" > "$TX_ROOT/retry.stdout" 2> "$TX_ROOT/retry.stderr"
+}
+
+tx_configured_fixture() {
+    local mode="$1" root repo
+    root=$(tx_create_fixture "$mode" '["alpha"]') || return 1
+    repo="$root/project"
+    mkdir -p "$root/config/ru/repos.d" "$root/state/ru" "$root/cache/ru" "$root/retry-bin" || return 1
+    printf 'owner/project@main\n' > "$root/config/ru/repos.d/public.txt"
+    tx_plan '["alpha"]' > "$root/plan.json" || return 1
+    git -C "$repo" remote set-url origin https://github.com/owner/project.git || return 1
+    git -C "$repo" config "url.$root/receiver.git.insteadOf" https://github.com/owner/project.git || return 1
+    printf '%s\n' "$root"
+}
+
+tx_selected_cli() {
+    env PATH="$TX_ROOT/bin:$TX_ORIGINAL_PATH" CI=true RU_CHECK_UPDATES=false \
+        RU_CONFIG_DIR="$TX_ROOT/config/ru" RU_STATE_DIR="$TX_ROOT/state/ru" RU_CACHE_DIR="$TX_ROOT/cache/ru" \
+        RU_PROJECTS_DIR="$TX_ROOT" RU_LAYOUT=flat TX_SCAN_PLAN="$TX_ROOT/plan.json" \
+        bash "$TX_PROJECT_DIR/ru" dep-update --agent=codex --timeout=45 --json --non-interactive \
+        "--test-cmd=bash $TX_ROOT/project-test.sh" "$@" > "$TX_ROOT/selected.stdout" 2> "$TX_ROOT/selected.stderr"
+}
+
+test_dep_cli_selected_checkout_identity() {
+    local failures_before=$TF_ASSERTIONS_FAILED root repo mode before index_before config_before rc expected_code
+    local TX_ROOT TX_MODE TX_NATIVE_NPM=false NPM_CONFIG_CACHE PATH="$TX_ORIGINAL_PATH"
+    local -a options=()
+    export TX_ROOT TX_MODE TX_NATIVE_NPM TX_REAL_NPM NPM_CONFIG_CACHE PATH
+    root=$(tx_configured_fixture success) || return 1
+    TX_ROOT="$root"; TX_MODE=success; NPM_CONFIG_CACHE="$root/npm-cache"
+    rc=0; tx_selected_cli --dry-run --repo= || rc=$?
+    assert_equals 4 "$rc" 'An empty explicit repository cannot select every configured project'
+    assert_file_not_exists "$root/npm.calls" 'Empty repository selection starts no package manager'
+    assert_equals 0 "$(cat "$root/agent.count")" 'Empty repository selection starts no provider'
+    for mode in wrong-origin wrong-pin tag-on-branch nested collision scanner-remote scanner-ref; do
+        root=$(tx_configured_fixture "$mode") || return 1
+        TX_ROOT="$root"; TX_MODE="$mode"; repo="$root/project"; NPM_CONFIG_CACHE="$root/npm-cache"
+        printf 'Retained selected checkout fixture %s: %s\n' "$mode" "$root" >&2
+        options=(--dry-run)
+        expected_code=repository_identity_mismatch
+        case "$mode" in
+            wrong-origin) git -C "$repo" remote set-url origin https://github.com/other/project.git || return 1 ;;
+            wrong-pin)
+                git -C "$repo" branch release || return 1
+                printf 'owner/project@release\n' > "$root/config/ru/repos.d/public.txt" ;;
+            tag-on-branch)
+                git -C "$repo" tag v1.0.0 || return 1
+                printf 'owner/project@v1.0.0\n' > "$root/config/ru/repos.d/public.txt" ;;
+            nested)
+                mkdir "$repo/nested" || return 1
+                cp "$repo/package.json" "$repo/nested/package.json" || return 1
+                options+=("--repo=$repo/nested") ;;
+            collision)
+                printf 'owner/project@main\nowner/project@release\n' > "$root/config/ru/repos.d/public.txt"
+                expected_code=repository_collision ;;
+            scanner-ref) git -C "$repo" branch release || return 1 ;;
+        esac
+        before=$(git -C "$repo" rev-parse HEAD) || return 1
+        index_before=$(git -C "$repo" hash-object .git/index) || return 1
+        config_before=$(git -C "$repo" hash-object .git/config) || return 1
+        rc=0; tx_selected_cli "${options[@]}" || rc=$?
+        assert_equals 1 "$rc" "$mode cannot become a successful dependency preview"
+        assert_success "$mode retains an explicit identity or collision failure" jq -e --arg code "$expected_code" \
+            '.data.updated==0 and .data.failed>0 and all(.data.results[]; .status=="failed" and .error_code==$code)' "$root/selected.stdout"
+        assert_equals "$before" "$(git -C "$repo" rev-parse HEAD)" "$mode preserves the original commit"
+        assert_equals "$index_before" "$(git -C "$repo" hash-object .git/index)" "$mode preserves the original index"
+        assert_equals 0 "$(cat "$root/agent.count")" "$mode starts no provider"
+        case "$mode" in
+            scanner-*) assert_file_contains "$root/npm.calls" 'outdated --json' "$mode revalidates after the controlled scan" ;;
+            *)
+                assert_file_not_exists "$root/npm.calls" "$mode is refused before package-manager discovery"
+                assert_equals "$config_before" "$(git -C "$repo" hash-object .git/config)" "$mode preserves the user's Git configuration"
+                assert_equals refs/heads/main "$(git -C "$repo" symbolic-ref HEAD)" "$mode does not switch branches" ;;
+        esac
+        if [[ "$mode" == collision ]]; then
+            assert_success 'Both conflicting configured claims retain their destination' jq -e --arg repo "$repo" \
+                '.data.failed==2 and (.data.results|length)==2 and ([.data.results[].spec]|unique|length)==2 and all(.data.results[]; .repo==$repo)' "$root/selected.stdout"
+        fi
+    done
+    [[ "$TF_ASSERTIONS_FAILED" -eq "$failures_before" ]]
+}
+
+test_dep_cli_selected_checkout_promotion_and_recovery() {
+    local failures_before=$TF_ASSERTIONS_FAILED root repo before after mode rc evidence received_count args_hash tests_hash receipt_filter
+    local TX_ROOT TX_MODE TX_NATIVE_NPM=false NPM_CONFIG_CACHE PATH="$TX_ORIGINAL_PATH"
+    export TX_ROOT TX_MODE TX_NATIVE_NPM TX_REAL_NPM NPM_CONFIG_CACHE PATH
+    for mode in success original-remote push-rejected; do
+        root=$(tx_configured_fixture "$mode") || return 1
+        TX_ROOT="$root"; TX_MODE="$mode"; repo="$root/project"; NPM_CONFIG_CACHE="$root/npm-cache"
+        printf 'Retained selected transaction fixture %s: %s\n' "$mode" "$root" >&2
+        before=$(git -C "$repo" rev-parse HEAD) || return 1
+        rc=0
+        if [[ "$mode" == push-rejected ]]; then
+            # A stable push URL alone cannot establish the configured repo's
+            # identity after origin is replaced with an unrelated repository.
+            git -C "$repo" remote set-url --push origin "$root/receiver.git" || return 1
+            tx_selected_cli || rc=$?
+        else
+            tx_selected_cli --no-push || rc=$?
+        fi
+        after=$(git -C "$repo" rev-parse HEAD) || return 1
+        case "$mode" in
+            success)
+                assert_equals 0 "$rc" 'Matching configured identity reaches the real update transaction'
+                assert_not_equals "$before" "$after" 'Matching configured identity promotes its tested dependency commit'
+                assert_success 'Configured success preserves the native evidence and receipt' jq -e \
+                    '.data.updated==1 and .data.results[0].deps_updated==1 and .data.results[0].dependencies[0].tests.ok' "$root/selected.stdout" ;;
+            original-remote)
+                assert_equals 1 "$rc" 'Changing configured origin during an agent session refuses promotion even with --no-push'
+                assert_equals "$before" "$after" 'Changed configured origin retains the original local branch'
+                assert_file_exists "$root/tested" 'The changed-origin candidate actually reached host tests'
+                assert_success 'The fully tested but misdirected candidate is retained as unverified' jq -e \
+                    '.data.results[0].deps_updated==0 and .data.results[0].dependencies[0].error_code=="promotion_failed"' "$root/selected.stdout" ;;
+            push-rejected)
+                assert_equals 1 "$rc" 'Configured update retains partial success after receiver rejection'
+                assert_not_equals "$before" "$after" 'Rejected publication preserves the verified local commit'
+                evidence=$(jq -er '.data.results[0].evidence_dir' "$root/selected.stdout") || return 1
+                # parse_repo_spec preserves the configured shorthand; remote
+                # identity comparison normalizes it when checking the checkout.
+                assert_success 'Publication receipt binds the original configured repository and pin' jq -e \
+                    '.checkout.expected_url=="owner/project" and .checkout.requested_ref=="main"' "$evidence/publication-recovery.json"
+                args_hash=$(git hash-object "$root/ntm.args") || return 1
+                tests_hash=$(git hash-object "$root/tests.trace") || return 1
+                received_count=$(wc -l < "$root/received-updates")
+                git -C "$repo" remote set-url origin https://github.com/other/project.git || return 1
+                TX_MODE=success
+                cp "$evidence/publication-recovery.json" "$root/publication-original.json" || return 1
+                for receipt_filter in 'del(.checkout)' '.checkout=null'; do
+                    jq "$receipt_filter" "$root/publication-original.json" > "$evidence/publication-recovery.json" || return 1
+                    rc=0; tx_retry_cli "--retry-push=$evidence" || rc=$?
+                    assert_equals 1 "$rc" 'Recovery requires retained checkout identity metadata'
+                    assert_equals "$received_count" "$(wc -l < "$root/received-updates")" 'Missing identity metadata cannot authorize publication'
+                done
+                cp "$root/publication-original.json" "$evidence/publication-recovery.json" || return 1
+                rc=0; tx_retry_cli "--retry-push=$evidence" || rc=$?
+                assert_equals 1 "$rc" 'Retry refuses a changed configured origin despite an unchanged push URL'
+                assert_equals "$received_count" "$(wc -l < "$root/received-updates")" 'Identity refusal never contacts the receiver'
+                git -C "$repo" remote set-url origin https://github.com/owner/project.git || return 1
+                rc=0; tx_retry_cli "--retry-push=$evidence" || rc=$?
+                assert_equals 0 "$rc" 'Restoring the configured origin permits exact-commit publication recovery'
+                assert_equals "$after" "$(git -C "$root/receiver.git" rev-parse refs/heads/main)" 'Recovery publishes exactly the tested original commit'
+                assert_equals "$args_hash" "$(git hash-object "$root/ntm.args")" 'Identity recovery runs no additional agent'
+                assert_equals "$tests_hash" "$(git hash-object "$root/tests.trace")" 'Identity recovery preserves the original test evidence' ;;
+        esac
+    done
+    [[ "$TF_ASSERTIONS_FAILED" -eq "$failures_before" ]]
 }
 
 test_dep_transaction_publication_recovery() {
@@ -1139,6 +1292,8 @@ if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
         run_test test_dep_transaction_publication_recovery
         run_test test_dep_transaction_recovery_after_partial_timeout
         run_test test_dep_transaction_git_environment
+        run_test test_dep_cli_selected_checkout_identity
+        run_test test_dep_cli_selected_checkout_promotion_and_recovery
         run_test test_dep_transaction_native_npm
         run_test test_dep_transaction_native_yarn
         run_test test_dep_transaction_native_pip
