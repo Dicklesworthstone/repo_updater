@@ -607,13 +607,129 @@ test_import_github_space_separated_flags() {
     e2e_cleanup
 }
 
+test_named_checkout_configuration_round_trip() {
+    e2e_setup
+    "$E2E_RU_SCRIPT" init >/dev/null 2>&1
+    local out rc=0 paths
+    out=$("$E2E_RU_SCRIPT" --json add 'owner/project@main as project-main' \
+        'https://github.com/owner/project.git@release in clients/acme as project-stable' 2>"$E2E_LOG_DIR/named-add.stderr") || rc=$?
+    assert_equals 0 "$rc" 'Distinct pinned checkouts can be added together'
+    assert_equals 2 "$(printf '%s\n' "$out" | jq '.data.added | length')" 'Both named checkouts are actually added'
+    rc=0
+    out=$("$E2E_RU_SCRIPT" --json add --private 'git@github.com:owner/project.git@review in experiments as project-review' 2>/dev/null) || rc=$?
+    assert_equals 0 "$rc" 'A separate private-list checkout can share the repository identity'
+    assert_equals 1 "$(printf '%s\n' "$out" | jq '.data.added | length')" 'Private-list checkout is not lost as a duplicate'
+    out=$("$E2E_RU_SCRIPT" --json add 'ssh://git@github.com/owner/project.git@main as project-main' 2>/dev/null)
+    assert_equals 0 "$(printf '%s\n' "$out" | jq '.data.added | length')" 'Equivalent URL spelling does not duplicate the same checkout'
+    assert_equals 1 "$(printf '%s\n' "$out" | jq '.data.already_configured | length')" 'Equivalent checkout remains explicitly reported as a duplicate'
+    paths=$("$E2E_RU_SCRIPT" list --paths 2>/dev/null)
+    assert_equals 3 "$(printf '%s\n' "$paths" | wc -l | tr -d ' ')" 'All three configured destinations remain discoverable'
+    assert_contains "$paths" "$RU_PROJECTS_DIR/project-main" 'Default named path resolves'
+    assert_contains "$paths" "$RU_PROJECTS_DIR/clients/acme/project-stable" 'Grouped pinned path resolves'
+    assert_contains "$paths" "$RU_PROJECTS_DIR/experiments/project-review" 'Private grouped path resolves'
+
+    rc=0
+    out=$("$E2E_RU_SCRIPT" --json remove 'git@github.com:owner/project.git@release in clients/acme as project-stable' 2>/dev/null) || rc=$?
+    assert_equals 0 "$rc" 'Qualified removal accepts equivalent repository URL spelling'
+    assert_file_contains "$RU_CONFIG_DIR/repos.d/public.txt" 'owner/project@main as project-main' 'Qualified removal preserves another branch checkout'
+    assert_file_contains "$RU_CONFIG_DIR/repos.d/private.txt" 'project-review' 'Qualified removal preserves a separate private checkout'
+    assert_false "grep -q 'project-stable' '$RU_CONFIG_DIR/repos.d/public.txt'" 'Only the specified checkout is removed'
+    rc=0
+    "$E2E_RU_SCRIPT" --json remove owner/project >/dev/null 2>&1 || rc=$?
+    assert_equals 0 "$rc" 'An unqualified repository removal still selects all of its checkouts'
+    assert_equals '' "$("$E2E_RU_SCRIPT" list --paths 2>/dev/null)" 'Unqualified removal leaves no configured clone of that repository'
+    e2e_cleanup
+}
+
+test_checkout_configuration_refuses_invalid_and_colliding_specs() {
+    e2e_setup
+    "$E2E_RU_SCRIPT" init >/dev/null 2>&1
+    "$E2E_RU_SCRIPT" add 'owner/project@main as shared' >/dev/null 2>&1
+    local before out rc spec
+    before=$(cat "$RU_CONFIG_DIR/repos.d/public.txt")
+    for spec in 'other/project as shared' 'owner/project@release as shared' \
+        'owner/project as ../escape' 'owner/project@-unsafe as other' 'owner/project in a in b'; do
+        rc=0
+        out=$("$E2E_RU_SCRIPT" --json add "$spec" 2>/dev/null) || rc=$?
+        assert_equals 4 "$rc" 'Invalid or conflicting selection is refused by add'
+        assert_equals 1 "$(printf '%s\n' "$out" | jq '.data.invalid | length')" 'Rejected selection is represented in machine output'
+        assert_equals "$before" "$(cat "$RU_CONFIG_DIR/repos.d/public.txt")" 'Refused selection preserves the exact configured entries'
+    done
+    for spec in 'owner/project as ../escape' 'owner/project@-unsafe as other'; do
+        rc=0
+        "$E2E_RU_SCRIPT" --json remove "$spec" >/dev/null 2>&1 || rc=$?
+        assert_equals 4 "$rc" 'Invalid qualified removal cannot broaden into a repository-wide removal'
+        assert_equals "$before" "$(cat "$RU_CONFIG_DIR/repos.d/public.txt")" 'Invalid removal preserves all existing selections'
+    done
+    e2e_cleanup
+}
+
+test_import_preserves_distinct_checkout_selections() {
+    e2e_setup
+    "$E2E_RU_SCRIPT" init >/dev/null 2>&1
+    create_import_gh_stub
+    "$E2E_RU_SCRIPT" add 'owner/project@main as project-main' >/dev/null 2>&1
+    local input="$E2E_TEMP_DIR/checkouts.txt" out rc=0
+    printf '%s\n' 'owner/project@release as project-stable' \
+        'git@github.com:owner/project.git@main as project-main' \
+        'other/project as project-main' 'owner/project as ../escape' > "$input"
+    out=$("$E2E_RU_SCRIPT" --json import --public "$input" 2>/dev/null) || rc=$?
+    assert_equals 1 "$rc" 'Import reports partial success when other requested selections are invalid'
+    assert_equals 1 "$(printf '%s\n' "$out" | jq '.data.imported.public')" 'Import retains a distinct branch and directory for the same repository'
+    assert_equals 1 "$(printf '%s\n' "$out" | jq '.data.duplicates')" 'Import coalesces only the equivalent checkout'
+    assert_equals 2 "$(printf '%s\n' "$out" | jq '.data.invalid | length')" 'Import identifies unsafe and conflicting destinations'
+    assert_equals 2 "$("$E2E_RU_SCRIPT" list --paths 2>/dev/null | wc -l | tr -d ' ')" 'Imported selections are usable by ordinary list resolution'
+    assert_file_contains "$RU_CONFIG_DIR/repos.d/public.txt" 'project-stable' 'Imported pinned checkout is durable'
+    assert_false "grep -q 'other/project\\|escape' '$RU_CONFIG_DIR/repos.d/public.txt'" 'Refused import entries never enter the configuration'
+    e2e_cleanup
+}
+
 #==============================================================================
 # Run Tests
 #==============================================================================
 
+test_custom_lists_and_partial_checkout_removal() {
+    e2e_setup
+    "$E2E_RU_SCRIPT" init >/dev/null 2>&1
+    local lists="$XDG_CONFIG_HOME/ru/repos.d" out rc=0 before
+    printf '%s\n' 'owner/project@main in clients as customer-main' > "$lists/clients.txt"
+    out=$("$E2E_RU_SCRIPT" add --json 'git@github.com:owner/project.git@main in clients as customer-main' 2>/dev/null)
+    assert_equals '0 clients' "$(printf '%s\n' "$out" | jq -r '"\(.data.added|length) \(.data.already_configured[0].list)"')" "Custom list participates in duplicate selection"
+    out=$("$E2E_RU_SCRIPT" add --json 'other/project in clients as customer-main' 2>/dev/null) || rc=$?
+    assert_equals '4 path_collision' "$rc $(printf '%s\n' "$out" | jq -r '.data.invalid[0].reason')" "Another list cannot claim a custom list destination"
+
+    before=$(cat "$lists/public.txt")
+    printf '%s\n' 'owner/project@release as customer-stable' \
+        'owner/project@main in clients as customer-main' \
+        'other/project in clients as customer-main' > "$E2E_TEMP_DIR/checkouts.txt"
+    rc=0
+    out=$("$E2E_RU_SCRIPT" import --json --public --dry-run "$E2E_TEMP_DIR/checkouts.txt" 2>/dev/null) || rc=$?
+    assert_equals '1 1 1 1' "$rc $(printf '%s\n' "$out" | jq -r '"\(.data.imported.public) \(.data.duplicates) \(.data.invalid|length)"')" "Import preview uses complete selections across custom lists"
+    assert_equals "$before" "$(cat "$lists/public.txt")" "Import preview preserves the target list"
+
+    "$E2E_RU_SCRIPT" add --private 'owner/project@release in releases as customer-stable' >/dev/null 2>&1
+    rc=0
+    "$E2E_RU_SCRIPT" remove 'owner/project@release' >/dev/null 2>&1 || rc=$?
+    assert_equals '0' "$rc" "A branch-only qualifier selects its named checkout"
+    assert_file_contains "$lists/clients.txt" 'customer-main' "Branch-only removal preserves the other configured pin"
+    assert_false "grep -q customer-stable '$lists/private.txt'" "Branch-only removal removes the requested pin"
+
+    "$E2E_RU_SCRIPT" add --private 'owner/project@review in experiments as customer-review' >/dev/null 2>&1
+    "$E2E_RU_SCRIPT" remove 'owner/project in clients' >/dev/null 2>&1
+    assert_false "grep -q customer-main '$lists/clients.txt'" "Group-only removal selects the matching checkout"
+    assert_file_contains "$lists/private.txt" 'customer-review' "Group-only removal preserves other groups"
+    "$E2E_RU_SCRIPT" remove 'owner/project as customer-review' >/dev/null 2>&1
+    assert_false "grep -q customer-review '$lists/private.txt'" "Name-only removal selects the matching checkout"
+    e2e_cleanup
+}
+
 run_test test_add_single_repo
+run_test test_custom_lists_and_partial_checkout_removal
 run_test test_add_multiple_repos
 run_test test_add_duplicate_repo
+run_test test_named_checkout_configuration_round_trip
+run_test test_checkout_configuration_refuses_invalid_and_colliding_specs
+run_test test_import_preserves_distinct_checkout_selections
 run_test test_add_invalid_format
 run_test test_add_and_remove_invalid_specs_fail
 run_test test_config_commands_print_one_json_result
@@ -678,3 +794,4 @@ run_test test_import_github_space_separated_flags
 run_test test_add_remove_reject_unknown_options_and_empty_group
 
 print_results
+exit "$(get_exit_code)"

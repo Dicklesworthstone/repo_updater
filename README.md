@@ -844,10 +844,28 @@ The repo spec parser supports flexible combinations:
 
 **Notes:**
 - The `@branch` specifier must come before `as name`
-- Branch names cannot contain `/` (use `v2` not `feature/v2`)
+- Branch names may contain `/`, for example `owner/repo@feature/v2`
 - The SSH `@` in `git@github.com` is not confused with branch syntax
 - Custom names are case-sensitive and become the directory name
 - `in <group>` and `as <name>` may appear in either order, once each
+
+`add` and `import` preserve separate named checkouts of the same repository,
+including different branch or tag pins:
+
+```bash
+ru add 'owner/repo@main as repo-main' 'owner/repo@release as repo-stable'
+ru remove 'owner/repo@release as repo-stable'
+```
+
+The removal above keeps `repo-main` configured. A supplied pin, custom name, or
+group restricts removal to matching entries; a bare `ru remove owner/repo`
+removes all configured checkouts of that repository from the selected lists.
+Removal edits the configuration and leaves checkout files on disk.
+
+Equivalent URL spellings of an existing selection are reported as duplicates.
+`add` and `import` reject invalid pins, unsafe names, and destinations already
+claimed by a different repository or pin, checking every `repos.d/*.txt` list.
+These checks also apply to import previews.
 
 ### Grouping Repos
 

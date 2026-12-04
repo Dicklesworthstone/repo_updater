@@ -16068,6 +16068,29 @@ cmd_init() {
     fi
 }
 
+# Read every configured list before add/import makes a selection. Keep source
+# names for duplicate diagnostics, including user-created repos.d/*.txt lists.
+# Args: specs_array [lists_array]
+load_configured_repo_specs() {
+    local _crs_dir="$RU_CONFIG_DIR/repos.d" _crs_file _crs_content _crs_line
+    local -a _crs_specs=() _crs_lists=()
+    [[ -d "$_crs_dir" && -r "$_crs_dir" && -x "$_crs_dir" ]] || return 1
+    for _crs_file in "$_crs_dir"/*.txt; do
+        if [[ ! -f "$_crs_file" ]]; then
+            [[ ! -e "$_crs_file" && ! -L "$_crs_file" ]] || return 1
+            continue
+        fi
+        _crs_content=$(load_repo_list "$_crs_file") || return 1
+        while IFS= read -r _crs_line; do
+            [[ -n "$_crs_line" ]] || continue
+            _crs_specs+=("$_crs_line")
+            _crs_lists+=("${_crs_file##*/}")
+        done < <(printf '%s\n' "$_crs_content")
+    done
+    _set_out_array "$1" "${_crs_specs[@]+"${_crs_specs[@]}"}" || return 1
+    [[ $# -lt 2 ]] || _set_out_array "$2" "${_crs_lists[@]+"${_crs_lists[@]}"}"
+}
+
 cmd_add() {
     # Parse command-specific options
     local use_public="false"
@@ -16166,9 +16189,14 @@ cmd_add() {
         repos_file="$RU_CONFIG_DIR/repos.d/public.txt"
     fi
 
+    local -a configured_specs=() configured_lists=()
+    if ! load_configured_repo_specs configured_specs configured_lists; then
+        log_error "Could not read configured repositories; nothing was added"
+        emit_command_refusal add config_read_failed 3
+        return 3
+    fi
+
     for repo in "${repo_args[@]}"; do
-        # Parse the repo spec to extract URL (ignoring branch/custom name for dupe check)
-        # shellcheck disable=SC2034  # spec_branch/spec_name set by parse_repo_spec, intentionally unused
         local spec_url spec_branch spec_name spec_group
         parse_repo_spec "$repo" spec_url spec_branch spec_name spec_group
 
@@ -16193,90 +16221,58 @@ cmd_add() {
             continue
         fi
 
-        # Validate the URL can be parsed and get canonical form
-        local host owner repo_name
-        if ! parse_repo_url "$spec_url" host owner repo_name; then
+        # Resolve exactly as sync does, validating pins and destination names as
+        # well as URLs. Use distinct output names because the resolver has locals.
+        # shellcheck disable=SC2034 # Resolver also returns the validated URL.
+        local selection_url selection_ref selection_name selection_path selection_id
+        if ! resolve_repo_spec "$repo" "$PROJECTS_DIR" "$LAYOUT" \
+                selection_url selection_ref selection_name selection_path selection_id; then
             log_error "Invalid repo format: $repo"
             invalid_json+=("$(printf '{"repo":"%s","reason":"invalid_format"}' "$(json_escape "$repo")")")
             continue
         fi
 
-        # Build canonical form for duplicate detection: host/owner/repo
-        local canonical="${host}/${owner}/${repo_name}"
-
-        # Check if already in file by comparing normalized URLs
-        # This handles owner/repo vs https://github.com/owner/repo as duplicates
-        local already_exists="false"
-        local matching_line=""
-
-        # Read all non-comment lines and check each one
-        while IFS= read -r line; do
-            [[ -z "$line" ]] && continue
-
-            # Parse the existing spec to get its URL
-            # shellcheck disable=SC2034  # existing_branch/existing_name set by parse_repo_spec, intentionally unused
-            local existing_url existing_branch existing_name
-            parse_repo_spec "$line" existing_url existing_branch existing_name
-
-            # Parse and normalize the existing URL
-            local existing_host existing_owner existing_repo
-            if parse_repo_url "$existing_url" existing_host existing_owner existing_repo; then
-                local existing_canonical="${existing_host}/${existing_owner}/${existing_repo}"
-                if [[ "$canonical" == "$existing_canonical" ]]; then
-                    already_exists="true"
-                    matching_line="$line"
-                    break
-                fi
+        # Match dedupe_repos: equivalent URL spellings for the same pin and
+        # destination are duplicates; distinct named checkouts are intentional.
+        local already_exists=false collision=false matching_line="" matching_list=""
+        # shellcheck disable=SC2034 # Duplicate checks need identity/path, not URL spelling.
+        local index existing_url existing_ref existing_name existing_path existing_id
+        for index in "${!configured_specs[@]}"; do
+            resolve_repo_spec "${configured_specs[index]}" "$PROJECTS_DIR" "$LAYOUT" \
+                existing_url existing_ref existing_name existing_path existing_id || continue
+            if [[ "$selection_path" == "$existing_path" &&
+                  ( "$selection_id" != "$existing_id" || "$selection_ref" != "$existing_ref" ) ]]; then
+                collision=true
+                matching_line="${configured_specs[index]}"
+                break
             fi
-        done < <(grep -v '^[[:space:]]*#' "$repos_file" 2>/dev/null)
-
-        if [[ "$already_exists" == "true" ]]; then
-            if [[ "$repo" == "$matching_line" ]]; then
-                log_warn "Already configured: $repo"
-            else
-                log_warn "Already configured: $repo (matches: $matching_line)"
+            if [[ "$selection_id" == "$existing_id" && "$selection_ref" == "$existing_ref" &&
+                  ( "$selection_path" == "$existing_path" || "$selection_name" == "$existing_name" ) ]]; then
+                already_exists=true
+                matching_line="${configured_specs[index]}"
+                matching_list="${configured_lists[index]%.txt}"
+                # Continue to catch an incompatible destination in another list.
             fi
-            existing_json+=("$(printf '{"repo":"%s","matches":"%s","list":"%s"}' "$(json_escape "$repo")" \
-                "$(json_escape "$matching_line")" "$([[ "$use_private" == true ]] && echo private || echo public)")")
+        done
+        if [[ "$collision" == true ]]; then
+            log_error "Destination collision: $repo (already used by: $matching_line)"
+            invalid_json+=("$(printf '{"repo":"%s","reason":"path_collision"}' "$(json_escape "$repo")")")
             continue
-        fi
-
-        # Also check the other repos file (public vs private)
-        local other_file other_label
-        if [[ "$use_private" == "true" ]]; then
-            other_file="$RU_CONFIG_DIR/repos.d/public.txt"
-            other_label="public"
-        else
-            other_file="$RU_CONFIG_DIR/repos.d/private.txt"
-            other_label="private"
-        fi
-
-        if [[ -f "$other_file" ]]; then
-            while IFS= read -r line; do
-                [[ -z "$line" ]] && continue
-                # shellcheck disable=SC2034  # existing_branch, existing_name set by parse_repo_spec but only URL used
-                local existing_url existing_branch existing_name
-                parse_repo_spec "$line" existing_url existing_branch existing_name
-                local existing_host existing_owner existing_repo
-                if parse_repo_url "$existing_url" existing_host existing_owner existing_repo; then
-                    local existing_canonical="${existing_host}/${existing_owner}/${existing_repo}"
-                    if [[ "$canonical" == "$existing_canonical" ]]; then
-                        log_warn "Already configured in $other_label list: $line"
-                        existing_json+=("$(printf '{"repo":"%s","matches":"%s","list":"%s"}' "$(json_escape "$repo")" \
-                            "$(json_escape "$line")" "$other_label")")
-                        already_exists="true"
-                        break
-                    fi
-                fi
-            done < <(grep -v '^[[:space:]]*#' "$other_file" 2>/dev/null)
-        fi
-
-        if [[ "$already_exists" == "true" ]]; then
+        elif [[ "$already_exists" == true ]]; then
+            log_warn "Already configured in $matching_list list: $repo (matches: $matching_line)"
+            existing_json+=("$(printf '{"repo":"%s","matches":"%s","list":"%s"}' "$(json_escape "$repo")" \
+                "$(json_escape "$matching_line")" "$(json_escape "$matching_list")")")
             continue
         fi
 
         # Add to file
-        echo "$repo" >> "$repos_file"
+        if ! printf '%s\n' "$repo" >> "$repos_file"; then
+            log_error "Could not write repository list: $repos_file"
+            emit_command_refusal add write_failed 3
+            return 3
+        fi
+        configured_specs+=("$repo")
+        configured_lists+=("${repos_file##*/}")
         local file_label=""
         [[ "$use_private" == "true" ]] && file_label=" (private)"
         log_success "Added: $repo$file_label"
@@ -16472,26 +16468,27 @@ cmd_import() {
     [[ ! -f "$public_file" ]] && touch "$public_file"
     [[ ! -f "$private_file" ]] && touch "$private_file"
 
-    # Load existing repos into associative array for fast deduplication
-    local -A existing_repos
-    for f in "$public_file" "$private_file"; do
-        [[ -f "$f" ]] || continue
-        while IFS= read -r line || [[ -n "$line" ]]; do
-            # Skip empty lines and comments
-            [[ -z "$line" || "$line" =~ ^[[:space:]]*# ]] && continue
-
-            # Trim whitespace
-            line="${line#"${line%%[![:space:]]*}"}"
-            line="${line%"${line##*[![:space:]]}"}"
-
-            # shellcheck disable=SC2034 # Variables set by parse_repo_spec
-            local ex_url ex_branch ex_name ex_host ex_owner ex_repo
-            parse_repo_spec "$line" ex_url ex_branch ex_name
-            if parse_repo_url "$ex_url" ex_host ex_owner ex_repo; then
-                # Store canonical ID: host/owner/repo
-                existing_repos["${ex_host}/${ex_owner}/${ex_repo}"]=1
-            fi
-        done < "$f"
+    # Index complete checkout selections, not just remote URLs. Imports share
+    # add/sync's pin, custom-name and destination semantics across every list.
+    local -a configured_specs=()
+    if ! load_configured_repo_specs configured_specs; then
+        log_error "Could not read configured repositories; nothing was imported"
+        emit_command_refusal import config_read_failed 3
+        return 3
+    fi
+    local -A existing_repos=() existing_path_ids=() existing_path_refs=() conflicting_paths=()
+    # shellcheck disable=SC2034 # Resolver also returns the validated URL.
+    local existing_spec ex_url ex_branch ex_name ex_path ex_id
+    for existing_spec in "${configured_specs[@]+"${configured_specs[@]}"}"; do
+        resolve_repo_spec "$existing_spec" "$PROJECTS_DIR" "$LAYOUT" \
+            ex_url ex_branch ex_name ex_path ex_id || continue
+        if [[ -n "${existing_path_ids[$ex_path]:-}" &&
+              ( "${existing_path_ids[$ex_path]}" != "$ex_id" || "${existing_path_refs[$ex_path]}" != "$ex_branch" ) ]]; then
+            conflicting_paths["$ex_path"]=1
+        fi
+        existing_repos["$ex_id|$ex_name|$ex_branch"]=1
+        existing_path_ids["$ex_path"]="$ex_id"
+        existing_path_refs["$ex_path"]="$ex_branch"
     done
 
     # Counters
@@ -16532,14 +16529,18 @@ cmd_import() {
             ((total_lines++))
             ((file_line_count++))
 
-            # Parse the repo spec to get base URL and metadata
-            # shellcheck disable=SC2034 # Variables set by parse_repo_spec
-            local spec_url spec_branch spec_name spec_group
-            parse_repo_spec "$line" spec_url spec_branch spec_name spec_group
+            # Validate the entire selection before importing a usable spec.
+            local import_url import_ref import_name import_group import_path import_id
+            if ! resolve_repo_spec "$line" "$PROJECTS_DIR" "$LAYOUT" \
+                    import_url import_ref import_name import_path import_id import_group; then
+                ((skipped_invalid++))
+                invalid_repos+=("$line")
+                continue
+            fi
 
             # Parse the URL
             local host="" owner="" repo=""
-            if ! parse_repo_url "$spec_url" host owner repo 2>/dev/null; then
+            if ! parse_repo_url "$import_url" host owner repo 2>/dev/null; then
                 ((skipped_invalid++))
                 invalid_repos+=("$line")
                 continue
@@ -16547,15 +16548,25 @@ cmd_import() {
 
             # Normalize to canonical form (preserve branch/custom name)
             local normalized output_spec
-            normalized=$(normalize_url "$spec_url")
+            normalized=$(normalize_url "$import_url")
             output_spec="$normalized"
-            [[ -n "$spec_branch" ]] && output_spec+="@$spec_branch"
-            [[ -n "$spec_group" ]] && output_spec+=" in $spec_group"
-            [[ -n "$spec_name" ]] && output_spec+=" as $spec_name"
+            [[ -n "$import_ref" ]] && output_spec+="@$import_ref"
+            [[ -n "$import_group" ]] && output_spec+=" in $import_group"
+            [[ -n "$import_name" ]] && output_spec+=" as $import_name"
 
-            # Check for duplicates using canonical ID
+            # Check path conflicts before duplicate identities so a request
+            # cannot hide an incompatible checkout already using its path.
             local canonical_id="${host}/${owner}/${repo}"
-            if [[ -n "${existing_repos[$canonical_id]:-}" ]]; then
+            local selection_key="$import_id|$import_name|$import_ref"
+            if [[ -n "${conflicting_paths[$import_path]:-}" ||
+                  ( -n "${existing_path_ids[$import_path]:-}" &&
+                    ( "${existing_path_ids[$import_path]}" != "$import_id" || "${existing_path_refs[$import_path]}" != "$import_ref" ) ) ]]; then
+                log_warn "Destination collision: $line"
+                ((skipped_invalid++))
+                invalid_repos+=("$line")
+                continue
+            fi
+            if [[ -n "${existing_repos[$selection_key]:-}" || -n "${existing_path_ids[$import_path]:-}" ]]; then
                 ((skipped_duplicate++))
                 continue
             fi
@@ -16592,18 +16603,28 @@ cmd_import() {
             # Add to appropriate file
             if [[ "$is_private" == "true" ]]; then
                 if [[ "$DRY_RUN" != "true" ]]; then
-                    printf '%s\n' "$output_spec" >> "$private_file"
+                    if ! printf '%s\n' "$output_spec" >> "$private_file"; then
+                        ((skipped_error++))
+                        error_repos+=("$line|could not write private list")
+                        continue
+                    fi
                 fi
                 ((imported_private++))
             else
                 if [[ "$DRY_RUN" != "true" ]]; then
-                    printf '%s\n' "$output_spec" >> "$public_file"
+                    if ! printf '%s\n' "$output_spec" >> "$public_file"; then
+                        ((skipped_error++))
+                        error_repos+=("$line|could not write public list")
+                        continue
+                    fi
                 fi
                 ((imported_public++))
             fi
 
             # Prevent duplicates within the same import run
-            existing_repos["$canonical_id"]=1
+            existing_repos["$selection_key"]=1
+            existing_path_ids["$import_path"]="$import_id"
+            existing_path_refs["$import_path"]="$import_ref"
 
         done < "$input_file"
 
@@ -16641,7 +16662,7 @@ cmd_import() {
     fi
 
     if [[ $skipped_invalid -gt 0 ]]; then
-        printf '%b\n' "${RED}✗${RESET} Invalid:     ${BOLD}$skipped_invalid${RESET} (couldn't parse)" >&2
+        printf '%b\n' "${RED}✗${RESET} Invalid:     ${BOLD}$skipped_invalid${RESET} (invalid spec or destination collision)" >&2
         if [[ "$VERBOSE" == "true" ]]; then
             for item in "${invalid_repos[@]}"; do
                 printf '%b\n' "              └─ ${DIM}$item${RESET}" >&2
@@ -16750,13 +16771,13 @@ cmd_remove() {
     local -a removed_json=() not_found_json=() invalid_json=()
 
     for repo in "${repo_args[@]}"; do
-        # Normalize the repo URL for matching (accept @branch / "as name")
-        # shellcheck disable=SC2034  # spec_branch/spec_name set by parse_repo_spec, intentionally unused
-        local spec_url spec_branch spec_name
-        parse_repo_spec "$repo" spec_url spec_branch spec_name
-
-        local host owner repo_name
-        if ! parse_repo_url "$spec_url" host owner repo_name; then
+        # A bare URL removes every configured checkout of this repository.
+        # Supplied pin/name/group modifiers narrow that selection; malformed
+        # modifiers must never degrade into a broader repository-wide removal.
+        # shellcheck disable=SC2034 # Full resolution validates the request; URL/path are not removal selectors.
+        local removal_url removal_ref removal_name removal_group removal_path removal_id
+        if ! resolve_repo_spec "$repo" "$PROJECTS_DIR" "$LAYOUT" \
+                removal_url removal_ref removal_name removal_path removal_id removal_group; then
             log_error "Invalid repo format: $repo"
             invalid_json+=("$(printf '{"repo":"%s","reason":"invalid_format"}' "$(json_escape "$repo")")")
             continue
@@ -16784,17 +16805,15 @@ cmd_remove() {
                     continue
                 fi
 
-                # Parse the line to extract URL and compare owner/repo
-                # shellcheck disable=SC2034  # line_branch and line_custom_name are set by parse_repo_spec but unused here
-                local line_url line_branch line_custom_name
-                parse_repo_spec "$line" line_url line_branch line_custom_name
-
-                # shellcheck disable=SC2034  # line_host is set by parse_repo_url but unused here
-                local line_host line_owner line_repo
+                # shellcheck disable=SC2034 # Match configured fields; URL spelling and resolved path do not narrow removal.
+                local line_url line_branch line_custom_name line_group line_path line_id
                 local should_remove="false"
-                if parse_repo_url "$line_url" line_host line_owner line_repo; then
-                    # Match if host, owner, and repo name are exactly the same
-                    if [[ "$line_host" == "$host" && "$line_owner" == "$owner" && "$line_repo" == "$repo_name" ]]; then
+                if resolve_repo_spec "$line" "$PROJECTS_DIR" "$LAYOUT" \
+                        line_url line_branch line_custom_name line_path line_id line_group; then
+                    if [[ "$line_id" == "$removal_id" &&
+                          ( -z "$removal_ref" || "$removal_ref" == "$line_branch" ) &&
+                          ( -z "$removal_name" || "$removal_name" == "$line_custom_name" ) &&
+                          ( -z "$removal_group" || "$removal_group" == "$line_group" ) ]]; then
                         should_remove="true"
                     fi
                 fi
@@ -16808,7 +16827,11 @@ cmd_remove() {
             done < "$repos_file"
 
             if [[ "$found" == "true" ]]; then
-                mv "$tmp_file" "$repos_file"
+                if ! mv "$tmp_file" "$repos_file"; then
+                    log_error "Could not update repository list: $repos_file"
+                    emit_command_refusal remove write_failed 3
+                    return 3
+                fi
                 local file_name
                 file_name=$(basename "$repos_file" .txt)
                 log_success "Removed: $repo (from $file_name)"
@@ -36533,8 +36556,8 @@ _robot_docs_schemas() {
         "properties":{
           "list":{"enum":["public","private"]},
           "added":{"type":"array","items":{"type":"object","required":["repo","list"],"properties":{"repo":{"type":"string"},"list":{"enum":["public","private"]}}}},
-          "already_configured":{"type":"array","items":{"type":"object","required":["repo","matches","list"],"properties":{"repo":{"type":"string"},"matches":{"type":"string"},"list":{"enum":["public","private"]}}}},
-          "invalid":{"type":"array","items":{"type":"object","required":["repo","reason"],"properties":{"repo":{"type":"string"},"reason":{"enum":["invalid_format","invalid_group","conflicting_group"]}}}}
+          "already_configured":{"type":"array","items":{"type":"object","required":["repo","matches","list"],"properties":{"repo":{"type":"string"},"matches":{"type":"string"},"list":{"type":"string"}}}},
+          "invalid":{"type":"array","items":{"type":"object","required":["repo","reason"],"properties":{"repo":{"type":"string"},"reason":{"enum":["invalid_format","invalid_group","conflicting_group","path_collision"]}}}}
         }
       }
     },
