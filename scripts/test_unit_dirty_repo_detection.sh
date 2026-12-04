@@ -61,6 +61,7 @@ create_test_repo() {
     git -C "$repo_path" init -q
     git -C "$repo_path" config user.email "test@example.com"
     git -C "$repo_path" config user.name "Test User"
+    git -C "$repo_path" remote add origin "https://github.com/$name.git"
 
     # Create initial commit so we have a valid repo
     echo "initial" > "$repo_path/README.md"
@@ -359,6 +360,82 @@ test_unknown_option_returns_error() {
     assert_equals 4 "$exit_code" "Unknown option should return exit code 4"
 }
 
+test_linked_worktree_is_inspected() {
+    local original linked="$TEST_PROJECTS_DIR/linked" result rc=0
+    original=$(create_test_repo "test-owner/worktree" clean)
+    git -C "$original" worktree add --quiet -b linked "$linked" || return 1
+    printf 'pending linked work\n' >> "$linked/README.md"
+    add_repo_to_config "test-owner/worktree@linked as linked"
+
+    result=$(run_dirty_repos --json) || rc=$?
+    assert_equals 0 "$rc" "A dirty linked worktree is a configured target" || return 1
+    assert_equals "$linked" "$(printf '%s\n' "$result" | jq -r '.[0].path')" "The linked root, not the primary checkout, is selected" || return 1
+    assert_equals 1 "$(printf '%s\n' "$result" | jq length)" "The linked worktree is selected once" || return 1
+    assert_equals '' "$(git -C "$original" status --porcelain)" "Discovery preserves the primary checkout"
+}
+
+test_mismatched_origin_is_an_incomplete_scan() {
+    local repo result rc=0
+    repo=$(create_test_repo "test-owner/identity" staged)
+    add_repo_to_config test-owner/identity
+    git -C "$repo" remote set-url origin https://github.com/another-owner/identity.git
+    result=$(run_dirty_repos --json 2>/dev/null) || rc=$?
+    assert_equals 3 "$rc" "A different repository at the configured path is refused" || return 1
+    assert_equals '' "$result" "An incomplete scan exposes no partial target set" || return 1
+    assert_equals staged.txt "$(git -C "$repo" diff --cached --name-only)" "Refusal preserves staged work" || return 1
+    git -C "$repo" remote set-url origin git@github.com:test-owner/identity.git
+    rc=0
+    result=$(run_dirty_repos --json 2>/dev/null) || rc=$?
+    assert_equals 0 "$rc" "Equivalent SSH origin is accepted" || return 1
+    assert_equals "$repo" "$(printf '%s\n' "$result" | jq -r '.[0].path')" "The intended repository remains selectable"
+}
+
+test_configured_pin_must_match() {
+    local repo result rc=0
+    repo=$(create_test_repo "test-owner/pinned" untracked)
+    git -C "$repo" branch release
+    add_repo_to_config test-owner/pinned@release
+    result=$(run_dirty_repos --json 2>/dev/null) || rc=$?
+    assert_equals 3 "$rc" "Work on another branch does not satisfy the configured pin" || return 1
+    assert_equals '' "$result" "Mismatched branch is not passed to an agent" || return 1
+    git -C "$repo" checkout --quiet release || return 1
+    rc=0
+    result=$(run_dirty_repos --json 2>/dev/null) || rc=$?
+    assert_equals 0 "$rc" "The explicitly selected configured branch is accepted" || return 1
+    assert_equals "$repo" "$(printf '%s\n' "$result" | jq -r '.[0].path')" "Pending work remains visible after correction"
+}
+
+test_conflicting_destinations_do_not_select_a_winner() {
+    create_test_repo "test-owner/shared" staged >/dev/null
+    add_repo_to_config test-owner/shared
+    add_repo_to_config different-owner/shared
+    local result rc=0
+    result=$(run_dirty_repos --json 2>/dev/null) || rc=$?
+    assert_equals 3 "$rc" "Conflicting repository destinations make discovery incomplete" || return 1
+    assert_equals '' "$result" "Neither conflicting identity is authorized for AI work"
+}
+
+test_git_status_failure_is_not_clean() {
+    local repo result rc args real_git
+    repo=$(create_test_repo "test-owner/unreadable" staged)
+    add_repo_to_config test-owner/unreadable
+    real_git=$(command -v git)
+    mkdir -p "$TEST_TEMP/bin"
+    cat > "$TEST_TEMP/bin/git" <<'MOCK'
+#!/usr/bin/env bash
+if [[ "${3:-}" == status ]]; then exit 128; fi
+exec "$RU_TEST_REAL_GIT" "$@"
+MOCK
+    chmod +x "$TEST_TEMP/bin/git"
+    for args in '' --no-untracked; do
+        rc=0
+        result=$(PATH="$TEST_TEMP/bin:$PATH" RU_TEST_REAL_GIT="$real_git" run_dirty_repos $args 2>/dev/null) || rc=$?
+        assert_equals 3 "$rc" "Git inspection failure is not an empty successful scan ($args)" || return 1
+        assert_equals '' "$result" "No partial target set escapes a failed scan ($args)" || return 1
+    done
+    assert_equals staged.txt "$(git -C "$repo" diff --cached --name-only)" "Inspection failure preserves the index"
+}
+
 #------------------------------------------------------------------------------
 # Tests: Return Value
 #------------------------------------------------------------------------------
@@ -476,6 +553,11 @@ TESTS=(
     test_nonexistent_repo_skipped
     test_not_git_repo_skipped
     test_unknown_option_returns_error
+    test_linked_worktree_is_inspected
+    test_mismatched_origin_is_an_incomplete_scan
+    test_configured_pin_must_match
+    test_conflicting_destinations_do_not_select_a_winner
+    test_git_status_failure_is_not_clean
 
     # Return value
     test_return_true_when_dirty_found

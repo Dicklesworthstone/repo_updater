@@ -2874,6 +2874,11 @@ git rebase origin/main  # Or merge
 
 The `ai-sync` subcommand scans for dirty repositories and launches the selected AI agent through ntm to read project context and create logical commits. ru then inspects the resulting Git state and publishes the validated revision when publication is requested.
 
+AI sync and agent-sweep verify that each selected worktree matches its configured
+repository origin and branch or tag. Linked worktrees are supported. Conflicting
+destinations, mismatched checkouts, and failed status inspections stop discovery
+instead of silently omitting work or launching an agent in a different project.
+
 ### Prerequisites
 
 - **ntm** (Named Tmux Manager) - for session orchestration

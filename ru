@@ -3149,10 +3149,33 @@ _fetch_github_releases() {
 # Find repos with uncommitted changes (staged, unstaged, untracked)
 #------------------------------------------------------------------------------
 
+# A configured destination authorizes work only in that repository and pin.
+# Git accepts child directories and linked worktrees, so inspect the actual
+# root instead of inferring ownership from a .git directory alone.
+validate_configured_checkout() {
+    local repo_path="$1" expected_url="$2" requested_ref="${3:-}" root
+    if ! git_routing_environment_safe; then
+        log_error "Inherited Git routing overrides prevent checkout verification: $repo_path"
+        return 1
+    fi
+    if ! root=$(git -C "$repo_path" rev-parse --show-toplevel 2>/dev/null) || [[ ! "$repo_path" -ef "$root" ]]; then
+        log_error "Configured destination is not the Git worktree root: $repo_path"
+        return 1
+    fi
+    if check_remote_mismatch "$repo_path" "$expected_url"; then
+        log_error "Configured repository does not match origin at $repo_path (expected $expected_url)"
+        return 1
+    fi
+    if ! repo_matches_requested_ref "$repo_path" "$requested_ref"; then
+        log_error "Configured branch/tag is not checked out at $repo_path: $requested_ref"
+        return 1
+    fi
+}
+
 # Get list of repos with uncommitted changes.
 # Usage: get_dirty_repos [--no-untracked] [--json]
 # Output: Newline-separated repo paths to stdout (or JSON array with --json)
-# Returns: 0 if any dirty repos found, 1 if all clean
+# Returns: 0 if any dirty repos found, 1 if all clean, 3 if scan is incomplete
 # Example: get_dirty_repos --json → [{"path":"/data/projects/foo","status":"dirty"}]
 get_dirty_repos() {
     local include_untracked="true"
@@ -3176,16 +3199,20 @@ get_dirty_repos() {
         esac
     done
 
-    local configured_repos
-    if ! configured_repos=$(get_all_repos); then
+    local -a configured_repos=() conflicts=() winners=()
+    if ! get_all_repos configured_repos conflicts winners; then
         log_error "Could not read configured repositories; dirty-repository scan is incomplete"
+        return 3
+    fi
+    if [[ ${#conflicts[@]} -gt 0 ]]; then
+        log_error "Configured repository destinations conflict; dirty-repository scan is incomplete"
         return 3
     fi
     local -a dirty_repos=()
     local spec url branch custom_name local_path repo_id
 
     # Iterate through all configured repos
-    while IFS= read -r spec; do
+    for spec in ${configured_repos[@]+"${configured_repos[@]}"}; do
         [[ -z "$spec" ]] && continue
 
         # Resolve spec to get local path
@@ -3201,25 +3228,32 @@ get_dirty_repos() {
         fi
 
         # Skip if not a git repo
-        if [[ ! -d "$local_path/.git" ]]; then
+        if [[ ! -e "$local_path/.git" ]]; then
             log_warn "get_dirty_repos: Not a git repo: $local_path"
             continue
         fi
+        validate_configured_checkout "$local_path" "$url" "$branch" || return 3
 
         # Check for dirty status using git plumbing
         local status_output
         if [[ "$include_untracked" == "true" ]]; then
             # Include untracked files
-            status_output=$(git -C "$local_path" status --porcelain 2>/dev/null)
+            if ! status_output=$(git -C "$local_path" status --porcelain 2>/dev/null); then
+                log_error "Could not inspect dirty work at $local_path"
+                return 3
+            fi
         else
             # Exclude untracked files (only staged and unstaged changes)
-            status_output=$(git -C "$local_path" status --porcelain --untracked-files=no 2>/dev/null)
+            if ! status_output=$(git -C "$local_path" status --porcelain --untracked-files=no 2>/dev/null); then
+                log_error "Could not inspect dirty work at $local_path"
+                return 3
+            fi
         fi
 
         if [[ -n "$status_output" ]]; then
             dirty_repos+=("$local_path")
         fi
-    done < <(printf '%s\n' "$configured_repos")
+    done
 
     # Output results
     if [[ "$json_output" == "true" ]]; then
@@ -10016,7 +10050,7 @@ sweep_receipt_require_clean() {
 agent_sweep_validate_targets() {
     local -n targets_ref=$1
     local -a roots=() git_dirs=() specs=()
-    local spec path root git_dir prior_root i
+    local spec path root git_dir prior_root i url branch custom_name
     for spec in ${targets_ref[@]+"${targets_ref[@]}"}; do
         path=$(repo_spec_to_path "$spec") || return 1
         # Missing saved targets remain ordinary preflight failures; they
@@ -10035,6 +10069,10 @@ agent_sweep_validate_targets() {
         roots+=("$root")
         git_dirs+=("$git_dir")
         specs+=("$spec")
+    done
+    for ((i=0; i<${#specs[@]}; i++)); do
+        parse_repo_spec "${specs[i]}" url branch custom_name || return 1
+        validate_configured_checkout "${roots[i]}" "$url" "$branch" || return 1
     done
     return 0
 }
@@ -34610,6 +34648,9 @@ run_single_agent_workflow() {
         return 1
     fi
     rp=$(agent_sweep_repo_root "$rp") || return 1
+    local configured_url configured_branch configured_name
+    parse_repo_spec "$repo_spec" configured_url configured_branch configured_name || return 1
+    validate_configured_checkout "$rp" "$configured_url" "$configured_branch" || return 1
     repo_key=$(agent_sweep_repo_key "$rp") || return 1
     sweep_receipt_check_target "$repo_spec" "$repo_key" || return 1
 

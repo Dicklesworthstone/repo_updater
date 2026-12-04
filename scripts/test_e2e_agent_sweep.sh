@@ -40,8 +40,11 @@ create_dirty_repo() {
     git -C "$repo_dir" add README.md >/dev/null 2>&1
     git -C "$repo_dir" commit -m "init" >/dev/null 2>&1
 
-    # Set up remote and push
-    git -C "$repo_dir" remote add origin "$remote_dir" >/dev/null 2>&1
+    # Keep configured identity realistic while transporting only to local Git.
+    local repo_id="$name"
+    [[ "$repo_id" == */* ]] || repo_id="example/$repo_id"
+    git -C "$repo_dir" config "url.$remote_dir.insteadOf" "https://github.com/$repo_id.git"
+    git -C "$repo_dir" remote add origin "https://github.com/$repo_id.git" >/dev/null 2>&1
     git -C "$repo_dir" push -u origin main >/dev/null 2>&1 || \
         git -C "$repo_dir" push -u origin master >/dev/null 2>&1
 
@@ -1255,7 +1258,7 @@ test_agent_sweep_linked_worktree_anchors() {
     e2e_setup
     e2e_create_mock_ntm
     e2e_init_ru
-    "$E2E_RU_SCRIPT" config --set LAYOUT=owner-repo >/dev/null 2>&1
+    "$E2E_RU_SCRIPT" config --set LAYOUT=flat >/dev/null 2>&1
     local source_repo first="$RU_PROJECTS_DIR/alice/shared" second="$RU_PROJECTS_DIR/bob/shared"
     source_repo=$(create_dirty_repo source)
     git -C "$source_repo" add modified.txt
@@ -1274,8 +1277,9 @@ test_agent_sweep_linked_worktree_anchors() {
     second_head=$(git -C "$second" rev-parse HEAD)
     printf 'first worktree change\n' > "$first/modified.txt"
     printf 'second worktree change\n' > "$second/modified.txt"
-    e2e_add_repo alice/shared
-    e2e_add_repo bob/shared
+    # Load both intended checkouts directly; add coalesces a repeated origin.
+    printf '%s\n' 'example/source@first-work in alice as shared' \
+        'example/source@second-work in bob as shared' > "$RU_CONFIG_DIR/repos.d/public.txt"
     local output exit_code=0
     output=$("$E2E_RU_SCRIPT" agent-sweep -j2 --json 2>"$E2E_TEMP_DIR/worktrees.stderr") || exit_code=$?
     assert_equals 0 "$exit_code" "distinct linked worktree indices are allowed"
@@ -1327,8 +1331,54 @@ test_agent_sweep_retry_preserves_initial_anchor() {
     log_test_pass "$test_name"
 }
 
+test_agent_workflows_require_configured_checkout() {
+    local test_name="AI workflows: configured origin and branch bind the selected checkout"
+    log_test_start "$test_name"
+    local command_name mode repo_dir initial_head initial_index output rc expected
+    for command_name in agent-sweep ai-sync; do
+        for mode in wrong-origin missing-origin wrong-pin; do
+            e2e_setup
+            e2e_init_ru
+            stub_agent_tools
+            repo_dir=$(create_dirty_repo testrepo)
+            git -C "$repo_dir" add modified.txt
+            initial_head=$(git -C "$repo_dir" rev-parse HEAD)
+            initial_index=$(git -C "$repo_dir" ls-files --stage)
+            e2e_add_repo example/testrepo
+            case "$mode" in
+                wrong-origin) git -C "$repo_dir" remote set-url origin https://github.com/unselected/testrepo.git ;;
+                missing-origin) git -C "$repo_dir" config --unset remote.origin.url ;;
+                wrong-pin)
+                    git -C "$repo_dir" branch requested
+                    printf '%s\n' example/testrepo@requested > "$RU_CONFIG_DIR/repos.d/public.txt"
+                    ;;
+            esac
+            rc=0
+            output=$("$E2E_RU_SCRIPT" "$command_name" --json 2> "$E2E_TEMP_DIR/refused.stderr") || rc=$?
+            expected=4
+            [[ "$command_name" != ai-sync ]] || expected=3
+            assert_equals "$expected" "$rc" "$command_name refuses $mode before execution"
+            assert_equals "$initial_head" "$(git -C "$repo_dir" rev-parse HEAD)" "$command_name $mode preserves HEAD"
+            assert_equals "$initial_index" "$(git -C "$repo_dir" ls-files --stage)" "$command_name $mode preserves staged work"
+            assert_equals dirty "$(cat "$repo_dir/modified.txt")" "$command_name $mode preserves working bytes"
+            assert_true "[[ ! -s \"$E2E_TEMP_DIR/agent_calls.log\" ]]" "$command_name $mode starts no provider"
+            assert_true "[[ ! -f \"$XDG_STATE_HOME/ru/agent-sweep/state.json\" ]]" "$command_name $mode does not create a successful checkpoint"
+            assert_equals "$expected" "$(printf '%s\n' "$output" | jq -r '._meta.exit_code')" "$command_name $mode machine output records refusal"
+            git -C "$repo_dir" config remote.origin.url https://github.com/example/testrepo.git
+            if [[ "$mode" == wrong-pin ]]; then git -C "$repo_dir" checkout --quiet requested; fi
+            rc=0
+            output=$("$E2E_RU_SCRIPT" "$command_name" --dry-run --json 2> "$E2E_TEMP_DIR/accepted.stderr") || rc=$?
+            assert_equals 0 "$rc" "$command_name accepts $mode after correcting identity"
+            assert_contains "$output" testrepo "$command_name preserves discoverable work after correction"
+            e2e_cleanup
+        done
+    done
+    log_test_pass "$test_name"
+}
+
 # Run tests
 setup_cleanup_trap
+run_test test_agent_workflows_require_configured_checkout
 run_test test_agent_sweep_dry_run_lists_repo
 run_test test_agent_sweep_delivers_large_context_once_per_phase
 run_test test_agent_sweep_rejects_unconfirmed_robot_operations

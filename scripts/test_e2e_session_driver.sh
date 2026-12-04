@@ -397,7 +397,8 @@ create_ai_cli_fixture() {
     git -C "$repo_path" add --all || return 1
     git -C "$repo_path" commit -qm 'CLI fixture baseline' || return 1
     git clone -q --bare "$repo_path" "$env_root/receiver.git" || return 1
-    git -C "$repo_path" remote add origin "$env_root/receiver.git" || return 1
+    git -C "$repo_path" remote add origin https://github.com/owner/repo.git || return 1
+    git -C "$repo_path" config "url.$env_root/receiver.git.insteadOf" https://github.com/owner/repo.git || return 1
     cat > "$env_root/receiver.git/hooks/pre-receive" <<'HOOK'
 #!/usr/bin/env bash
 set -uo pipefail
