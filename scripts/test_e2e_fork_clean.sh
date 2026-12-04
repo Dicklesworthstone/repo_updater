@@ -830,6 +830,48 @@ test_linked_checkout_keeps_its_original_identity() {
     e2e_cleanup
 }
 
+test_reset_preserves_ignored_work() {
+    e2e_setup
+    mkdir -p "$E2E_TEMP_DIR/remotes"
+    local UPSTREAM_DIR ORIGIN_DIR LOCAL_DIR
+    setup_fork_env ignoredreset
+    printf 'upstream tracked contents\n' > "$LOCAL_DIR/valuable.env"
+    git -C "$LOCAL_DIR" add valuable.env
+    git -C "$LOCAL_DIR" commit --quiet -m 'Upstream data'
+    git -C "$LOCAL_DIR" push --quiet upstream main
+    printf '*.env\n' >> "$LOCAL_DIR/.git/info/exclude"
+    git -C "$LOCAL_DIR" update-index --force-remove -- valuable.env
+    git -C "$LOCAL_DIR" commit --quiet -m 'Stop tracking local data'
+    printf 'useful ignored work\n' > "$LOCAL_DIR/valuable.env"
+    init_fork_config test_owner/ignoredreset
+    local before index_before origin_before out rc=0
+    before=$(git -C "$LOCAL_DIR" rev-parse HEAD)
+    index_before=$(git hash-object "$LOCAL_DIR/.git/index")
+    origin_before=$(git -C "$ORIGIN_DIR" rev-parse refs/heads/main)
+
+    out=$("$E2E_RU_SCRIPT" fork-clean --reset --force --push --json 2> "$E2E_LOG_DIR/ignored.stderr") || rc=$?
+    assert_equals 1 "$rc" "Reset refuses to overwrite ignored work even with --force"
+    assert_equals "$before" "$(git -C "$LOCAL_DIR" rev-parse HEAD)" "Refused reset preserves HEAD"
+    assert_equals "$index_before" "$(git hash-object "$LOCAL_DIR/.git/index")" "Refused reset preserves the index"
+    assert_equals 'useful ignored work' "$(cat "$LOCAL_DIR/valuable.env")" "Ignored bytes survive refusal"
+    assert_equals "$origin_before" "$(git -C "$ORIGIN_DIR" rev-parse refs/heads/main)" "Refused reset never publishes"
+    assert_equals '' "$(git -C "$LOCAL_DIR" for-each-ref --format='%(refname)' refs/heads/rescue)" "Refusal occurs before creating a rescue branch"
+    assert_success "Obstruction is recorded without claiming cleanup" jq -e \
+        '._meta.exit_code == 1 and .data.summary.failed == 1 and .data.summary.cleaned == 0 and (.data.results[0].message | contains("ignored"))' <<< "$out"
+
+    # Moving the data explicitly out of the way makes the original request
+    # executable; the guard must not turn a safe reset into a permanent block.
+    mv "$LOCAL_DIR/valuable.env" "$E2E_TEMP_DIR/preserved.env"
+    rc=0
+    out=$("$E2E_RU_SCRIPT" fork-clean --reset --force --push --json 2> "$E2E_LOG_DIR/retry.stderr") || rc=$?
+    assert_equals 0 "$rc" "Cleanup succeeds after the user preserves the obstructing data"
+    assert_equals 'useful ignored work' "$(cat "$E2E_TEMP_DIR/preserved.env")" "Preserved copy remains intact"
+    assert_equals 'upstream tracked contents' "$(cat "$LOCAL_DIR/valuable.env")" "Reset installs the requested upstream contents"
+    assert_success "Recovery reports one verified cleanup and publication" jq -e \
+        '.data.summary.cleaned == 1 and .data.summary.failed == 0 and .data.summary.published == 1' <<< "$out"
+    e2e_cleanup
+}
+
 log_suite_start "E2E Tests: ru fork-clean"
 
 run_test test_creates_rescue_branch
@@ -855,6 +897,7 @@ run_test test_missing_repository_reports_unknown_counts
 run_test test_nested_config_cannot_reset_enclosing_checkout
 run_test test_active_git_operation_cannot_be_reset
 run_test test_linked_checkout_keeps_its_original_identity
+run_test test_reset_preserves_ignored_work
 
 print_results
 exit "$(get_exit_code)"

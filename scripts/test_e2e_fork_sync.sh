@@ -531,6 +531,128 @@ test_checkout_hook_changes_are_preserved_without_sync() {
     e2e_cleanup
 }
 
+test_ignored_obstructions_are_preserved() {
+    local scenario
+    for scenario in ff-only merge rebase replay directory parent symlink newline; do
+        e2e_setup
+        mkdir -p "$E2E_TEMP_DIR/remotes"
+        local UPSTREAM_DIR ORIGIN_DIR LOCAL_DIR
+        setup_fork_env "ignored-$scenario"
+        local name=valuable.env upstream_clone="$E2E_TEMP_DIR/tmp_clone_ignored-$scenario"
+        [[ "$scenario" != newline ]] || name=$'valuable\nstate.env'
+        printf '*.env\nlocal-data\n' >> "$LOCAL_DIR/.git/info/exclude"
+        if [[ "$scenario" == replay ]]; then
+            # The final tree omits this path, but an intermediate rebase commit
+            # can still overwrite ignored work before removing it again.
+            printf 'old tracked data\n' > "$LOCAL_DIR/$name"
+            git -C "$LOCAL_DIR" add --force -- "$name"
+            git -C "$LOCAL_DIR" commit --quiet -m 'Track temporary data'
+            git -C "$LOCAL_DIR" update-index --force-remove -- "$name"
+            git -C "$LOCAL_DIR" commit --quiet -m 'Stop tracking temporary data'
+            printf 'upstream change\n' >> "$upstream_clone/README.md"
+            git -C "$upstream_clone" commit --quiet -am 'Upstream update'
+        else
+            case "$scenario" in
+                directory) name=local-data ;;
+                parent) name=local-data/valuable.env; mkdir -p "$upstream_clone/local-data" ;;
+            esac
+            printf 'incoming tracked data\n' > "$upstream_clone/$name"
+            git -C "$upstream_clone" add --force -- "$name"
+            git -C "$upstream_clone" commit --quiet -m 'Track formerly ignored path'
+        fi
+        git -C "$upstream_clone" push --quiet origin main
+        case "$scenario" in
+            directory)
+                mkdir -p "$LOCAL_DIR/local-data"
+                name=local-data/valuable.env
+                printf 'useful local work\n' > "$LOCAL_DIR/$name"
+                ;;
+            parent)
+                name=local-data
+                printf 'useful local work\n' > "$LOCAL_DIR/$name"
+                ;;
+            symlink)
+                printf 'useful local work\n' > "$E2E_TEMP_DIR/link-target"
+                ln -s "$E2E_TEMP_DIR/link-target" "$LOCAL_DIR/$name"
+                ;;
+            *) printf 'useful local work\n' > "$LOCAL_DIR/$name" ;;
+        esac
+        local before index_before origin_before out rc=0 strategy=--ff-only
+        before=$(git -C "$LOCAL_DIR" rev-parse HEAD)
+        index_before=$(git hash-object "$LOCAL_DIR/.git/index")
+        origin_before=$(git -C "$ORIGIN_DIR" rev-parse refs/heads/main)
+        case "$scenario" in merge) strategy=--merge ;; rebase|replay) strategy=--rebase ;; esac
+        init_fork_config "test_owner/ignored-$scenario"
+
+        out=$("$E2E_RU_SCRIPT" fork-sync "$strategy" --push --json 2> "$E2E_LOG_DIR/ignored.stderr") || rc=$?
+        assert_equals 1 "$rc" "$scenario refuses a destructive ignored-file collision"
+        assert_equals "$before" "$(git -C "$LOCAL_DIR" rev-parse HEAD)" "$scenario preserves HEAD"
+        assert_equals "$index_before" "$(git hash-object "$LOCAL_DIR/.git/index")" "$scenario preserves the exact index"
+        assert_equals "$origin_before" "$(git -C "$ORIGIN_DIR" rev-parse refs/heads/main)" "$scenario never publishes a refused operation"
+        assert_equals 'useful local work' "$(cat "$LOCAL_DIR/$name" 2>/dev/null)" "$scenario preserves ignored bytes"
+        assert_success "$scenario reports the obstruction as failure" jq -e \
+            '._meta.exit_code == 1 and .data.failed == 1 and .data.synced == 0 and (.data.repos[0].message | contains("ignored"))' <<< "$out"
+        if [[ "$scenario" == symlink ]]; then
+            assert_equals "$E2E_TEMP_DIR/link-target" "$(readlink "$LOCAL_DIR/$name")" "Ignored symlink is not replaced"
+            assert_equals 'useful local work' "$(cat "$E2E_TEMP_DIR/link-target")" "Symlink target is untouched"
+        fi
+        e2e_cleanup
+    done
+}
+
+test_branch_switch_preserves_ignored_work() {
+    e2e_setup
+    mkdir -p "$E2E_TEMP_DIR/remotes"
+    local UPSTREAM_DIR ORIGIN_DIR LOCAL_DIR
+    setup_fork_env switchignored
+    printf 'tracked branch data\n' > "$LOCAL_DIR/valuable.env"
+    git -C "$LOCAL_DIR" add valuable.env
+    git -C "$LOCAL_DIR" commit --quiet -m 'Main branch data'
+    git -C "$LOCAL_DIR" push --quiet upstream main
+    git -C "$LOCAL_DIR" checkout --quiet -b feature
+    printf '*.env\n' >> "$LOCAL_DIR/.git/info/exclude"
+    git -C "$LOCAL_DIR" update-index --force-remove -- valuable.env
+    git -C "$LOCAL_DIR" commit --quiet -m 'Feature no longer tracks data'
+    printf 'useful feature work\n' > "$LOCAL_DIR/valuable.env"
+    add_upstream_commit "$UPSTREAM_DIR" 'Later upstream change'
+    init_fork_config test_owner/switchignored
+    local before main_before out rc=0
+    before=$(git -C "$LOCAL_DIR" rev-parse HEAD)
+    main_before=$(git -C "$LOCAL_DIR" rev-parse refs/heads/main)
+
+    out=$("$E2E_RU_SCRIPT" fork-sync --json 2> "$E2E_LOG_DIR/switch.stderr") || rc=$?
+    assert_equals 1 "$rc" "Branch selection refuses ignored work that main would overwrite"
+    assert_equals "$before" "$(git -C "$LOCAL_DIR" rev-parse HEAD)" "Feature HEAD is unchanged"
+    assert_equals refs/heads/feature "$(git -C "$LOCAL_DIR" symbolic-ref --quiet HEAD)" "Feature remains checked out"
+    assert_equals "$main_before" "$(git -C "$LOCAL_DIR" rev-parse refs/heads/main)" "Default branch is unchanged"
+    assert_equals 'useful feature work' "$(cat "$LOCAL_DIR/valuable.env")" "Ignored feature data remains intact"
+    assert_success "Branch obstruction is reported" jq -e '.data.failed == 1 and .data.synced == 0' <<< "$out"
+    e2e_cleanup
+}
+
+test_noncolliding_ignored_files_allow_sync() {
+    e2e_setup
+    mkdir -p "$E2E_TEMP_DIR/remotes"
+    local UPSTREAM_DIR ORIGIN_DIR LOCAL_DIR
+    setup_fork_env ignoredsafe
+    printf '*.env\ncache/\n' >> "$LOCAL_DIR/.git/info/exclude"
+    mkdir -p "$LOCAL_DIR/cache"
+    printf 'private settings\n' > "$LOCAL_DIR/settings.env"
+    printf 'local cache\n' > "$LOCAL_DIR/cache/keep"
+    add_local_commit "$LOCAL_DIR" 'Local change to replay'
+    add_upstream_commit "$UPSTREAM_DIR" 'Unrelated upstream update'
+    init_fork_config test_owner/ignoredsafe
+    local out rc=0
+
+    out=$("$E2E_RU_SCRIPT" fork-sync --rebase --push --json 2> "$E2E_LOG_DIR/safe.stderr") || rc=$?
+    assert_equals 0 "$rc" "Unrelated ignored files do not block a real rebase and push"
+    assert_equals 'private settings' "$(cat "$LOCAL_DIR/settings.env")" "Unrelated settings are preserved"
+    assert_equals 'local cache' "$(cat "$LOCAL_DIR/cache/keep")" "Unrelated ignored directory is preserved"
+    assert_success "Verified rebase is reported as synced" jq -e '.data.synced == 1 and .data.failed == 0' <<< "$out"
+    assert_equals "$(git -C "$LOCAL_DIR" rev-parse HEAD)" "$(git -C "$ORIGIN_DIR" rev-parse refs/heads/main)" "Receiver contains the verified rebase"
+    e2e_cleanup
+}
+
 #==============================================================================
 # Run Tests
 #==============================================================================
@@ -554,6 +676,9 @@ run_test test_original_branch_identity_survives_shadowing_tag
 run_test test_active_git_operation_is_refused_before_fetch
 run_test test_conflicted_sync_retains_detached_recovery
 run_test test_checkout_hook_changes_are_preserved_without_sync
+run_test test_ignored_obstructions_are_preserved
+run_test test_branch_switch_preserves_ignored_work
+run_test test_noncolliding_ignored_files_allow_sync
 
 print_results
 exit "$(get_exit_code)"

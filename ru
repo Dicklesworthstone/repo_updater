@@ -31003,6 +31003,82 @@ fork_check_checkout() {
     fi
 }
 
+# Refuse ignored work that a target tree or an intermediate rebase commit
+# would replace. Git normally overwrites ignored files during checkout, merge
+# and reset; a clean porcelain status does not mean those bytes are disposable.
+# The optional third argument is the original tip whose commits will be replayed.
+# NUL-delimited paths preserve spaces, newlines and literal glob characters.
+check_ignored_overwrites() {
+    local path="$1" target="$2" replayed_head="${3:-}"
+    local entry parent ignored replayed_commits="" ignore_case=false scan_complete=false
+    local -A incoming_paths=() incoming_dirs=()
+    if ignore_case=$(git -C "$path" config --bool --get core.ignorecase); then
+        :
+    else
+        local config_rc=$?
+        if [[ "$config_rc" != 1 ]]; then
+            printf 'cannot inspect ignored-path case handling\n'
+            return 1
+        fi
+        ignore_case=false
+    fi
+    if [[ -n "$replayed_head" ]] && ! replayed_commits=$(git -C "$path" rev-list "$target..$replayed_head" --); then
+        printf 'cannot inspect paths in commits to be replayed\n'
+        return 1
+    fi
+    while IFS= read -r -d '' entry; do
+        if [[ -z "$entry" ]]; then
+            scan_complete=true
+            break
+        fi
+        [[ "$ignore_case" != true ]] || entry="${entry,,}"
+        incoming_paths["$entry"]=1
+        parent="$entry"
+        while [[ "$parent" == */* ]]; do
+            parent="${parent%/*}"
+            incoming_dirs["$parent"]=1
+        done
+    done < <(
+        git -C "$path" ls-tree --full-tree -r --name-only -z "$target" -- || exit 1
+        if [[ -n "$replayed_commits" ]]; then
+            run_with_input "$replayed_commits" git -C "$path" diff-tree --stdin --root -r \
+                --no-commit-id --name-only --no-renames --ignore-submodules=none -z || exit 1
+        fi
+        # Empty filenames cannot occur in Git's output. Only a successful
+        # producer may emit this completion record; partial inspection fails.
+        printf '\0'
+    )
+    if [[ "$scan_complete" != true ]]; then
+        printf 'cannot inspect target paths for ignored-file collisions\n'
+        return 1
+    fi
+    scan_complete=false
+    while IFS= read -r -d '' ignored; do
+        if [[ -z "$ignored" ]]; then
+            scan_complete=true
+            break
+        fi
+        entry="${ignored%/}"
+        [[ "$ignore_case" != true ]] || entry="${entry,,}"
+        if [[ -n "${incoming_paths[$entry]:-}" || -n "${incoming_dirs[$entry]:-}" ]]; then
+            printf 'ignored path would be overwritten: %q\n' "$ignored"
+            return 1
+        fi
+        parent="$entry"
+        while [[ "$parent" == */* ]]; do
+            parent="${parent%/*}"
+            if [[ -n "${incoming_paths[$parent]:-}" ]]; then
+                printf 'ignored path would be overwritten: %q\n' "$ignored"
+                return 1
+            fi
+        done
+    done < <(git -C "$path" ls-files --others --ignored --exclude-standard -z && printf '\0')
+    if [[ "$scan_complete" != true ]]; then
+        printf 'cannot inspect ignored work before updating the checkout\n'
+        return 1
+    fi
+}
+
 # Restore only from the exact checkout left by our fork operation. Never move
 # conflict state or new work onto the original branch, and never force checkout.
 fork_restore_checkout() {
@@ -31203,6 +31279,17 @@ cmd_fork_sync() {
             continue
         fi
 
+        local replayed_head=""
+        [[ "$strategy" != rebase ]] || replayed_head="$branch_head"
+        if [[ "$fork_status" != synced ]] &&
+           { ! checkout_error=$(check_ignored_overwrites "$local_path" "$branch_head") ||
+             ! checkout_error=$(check_ignored_overwrites "$local_path" "$upstream_head" "$replayed_head"); }; then
+            log_error "Cannot sync $repo_id: $checkout_error"
+            failed=$((failed + 1))
+            write_result "$repo_id" "fork-sync" "failed" "0" "$checkout_error" "$local_path"
+            continue
+        fi
+
         # Local convergence and publication are independent. A push-only retry
         # must reach the receiver without checking out the branch again.
         local sync_ok=true sync_head="$branch_head" sync_error="" switched=false
@@ -31230,19 +31317,20 @@ cmd_fork_sync() {
                 : # Preserve the unexpected checkout without running another operation.
             elif [[ -z "$sync_error" && "$checkout_ref" != "$branch_ref" ]]; then
                 switched=true
-                if ! git -C "$local_path" checkout --quiet "$up_branch" -- >&2; then
+                if ! git -C "$local_path" checkout --quiet --no-overwrite-ignore "$up_branch" -- >&2; then
                     sync_error="checkout of $up_branch failed"
                 fi
             fi
 
             if [[ -z "$sync_error" ]] &&
-               ! sync_error=$(fork_check_checkout "$local_path" "$checkout_git_dir" "$branch_head" "$branch_ref" true); then
+               { ! sync_error=$(fork_check_checkout "$local_path" "$checkout_git_dir" "$branch_head" "$branch_ref" true) ||
+                 ! sync_error=$(check_ignored_overwrites "$local_path" "$upstream_head" "$replayed_head"); }; then
                 : # Checkout hooks or another process changed the intended branch.
             elif [[ -z "$sync_error" ]]; then
                 case "$strategy" in
-                    ff-only) git -C "$local_path" merge --ff-only --quiet "$upstream_head" >&2 && sync_ok=true ;;
+                    ff-only) git -C "$local_path" merge --ff-only --quiet --no-overwrite-ignore "$upstream_head" >&2 && sync_ok=true ;;
                     rebase) git -C "$local_path" rebase --quiet "$upstream_head" >&2 && sync_ok=true ;;
-                    merge) git -C "$local_path" merge --quiet "$upstream_head" >&2 && sync_ok=true ;;
+                    merge) git -C "$local_path" merge --quiet --no-overwrite-ignore "$upstream_head" >&2 && sync_ok=true ;;
                 esac
                 [[ "$sync_ok" == true ]] || sync_error="$strategy failed"
             fi
@@ -31571,6 +31659,14 @@ cmd_fork_clean() {
             continue
         fi
 
+        if [[ "$ahead" != 0 && "$checkout_ref" == "$branch_ref" ]] &&
+           ! checkout_error=$(check_ignored_overwrites "$local_path" "$upstream_sha"); then
+            log_error "Cannot clean $repo_id: $checkout_error"
+            failed=$((failed + 1))
+            record_fork_clean_result "$repo_id" failed "$checkout_error" "$local_path"
+            continue
+        fi
+
         local origin_urls=""
         if ! checkout_error=$(fork_check_checkout "$local_path" "$checkout_git_dir" "$checkout_head" "$checkout_ref" true) ||
            { [[ "$do_push" == true ]] && ! origin_urls=$(git -C "$local_path" remote get-url --push --all origin); }; then
@@ -31644,6 +31740,12 @@ cmd_fork_clean() {
             record_fork_clean_result "$repo_id" failed "${checkout_error:-branch or publication destinations changed before cleanup}" "$local_path"
             continue
         fi
+        if [[ "$ahead" != 0 && "$checkout_ref" == "$branch_ref" ]] &&
+           ! checkout_error=$(check_ignored_overwrites "$local_path" "$upstream_sha"); then
+            failed=$((failed + 1))
+            record_fork_clean_result "$repo_id" failed "$checkout_error" "$local_path"
+            continue
+        fi
         local current_ref="$checkout_ref" clean_ok=false
         if [[ "$ahead" == 0 ]]; then
             # This is publication recovery, not a second reset. In particular,
@@ -31653,7 +31755,7 @@ cmd_fork_clean() {
             if [[ "$do_reset" == true ]]; then
                 git -C "$local_path" reset --hard --quiet "$upstream_sha" >&2 && clean_ok=true
             else
-                git -C "$local_path" merge --ff-only --quiet "$upstream_sha" >&2 && clean_ok=true
+                git -C "$local_path" merge --ff-only --quiet --no-overwrite-ignore "$upstream_sha" >&2 && clean_ok=true
             fi
         elif [[ "$do_reset" == true ]]; then
             # Update the off-checkout branch without touching HEAD or the index.
