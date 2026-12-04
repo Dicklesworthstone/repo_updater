@@ -2046,6 +2046,17 @@ already completed actions retain their idempotence records.
 `review --apply --dry-run` validates identity without running gates or mutations.
 `review --apply --json` emits the common envelope with per-repository exit codes,
 the run ID and a summary; refused applications include their actual nonzero result.
+When a plan contains commits, application without `--push` runs its quality gates
+and retains the candidate with status `pending_push`. This validation succeeds
+with exit 0, but does not count as an applied plan, post dependent GitHub actions,
+record resolution metrics, or clear a pending application checkpoint. The JSON
+summary counts these plans separately as `pending`. An explicit `--push` forbidden
+by `REVIEW_ALLOW_PUSH=false` returns exit 2 with status `blocked_by_policy`.
+Plans with only GitHub actions still apply without publishing code.
+Application progress is retained separately from planning history and binds to
+the exact plan and candidate commit. Reapplying a completed plan still performs
+identity, approval, gate and publication checks; it does not count the same plan
+again in decision history or metrics.
 Use `ru review --apply --repos='owner/service-*'` to apply only matching plans
 from the selected run. Positional patterns and repeated `--repos` options select
 their union. A filter with no matches produces an empty result. Only selected

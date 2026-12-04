@@ -24820,9 +24820,10 @@ dashboard_apply_selected() {
     enter_alt_screen
 
     if [[ "$apply_rc" -eq 0 ]]; then
-        DASHBOARD_STATE[last_status_message]="Applied plan for $target_repo"
-        if declare -f update_review_state &>/dev/null; then
-            update_review_state ".repos[\"$target_repo\"].applied = true | .repos[\"$target_repo\"].apply_exit_code = 0" 2>/dev/null || true
+        if [[ "${REVIEW_APPLY_STATUS:-}" == pending_push ]]; then
+            DASHBOARD_STATE[last_status_message]="Validated $target_repo; publication pending"
+        else
+            DASHBOARD_STATE[last_status_message]="Applied plan for $target_repo"
         fi
     else
         DASHBOARD_STATE[last_status_message]="Apply failed for $target_repo (exit $apply_rc)"
@@ -24867,7 +24868,7 @@ dashboard_bulk_apply_safe() {
         return 0
     fi
 
-    local applied=0 failed=0 idx=0 n_safe=${#safe_repos[@]} overall_rc=0
+    local applied=0 pending=0 failed=0 idx=0 n_safe=${#safe_repos[@]} overall_rc=0
     exit_alt_screen
     while (( idx < n_safe )); do
         repo_id="${safe_repos[$idx]}"
@@ -24875,9 +24876,10 @@ dashboard_bulk_apply_safe() {
         local rc=0
         apply_review_plan_for_repo "$repo_id" "$wt_path" || rc=$?
         if [[ "$rc" -eq 0 ]]; then
-            applied=$((applied + 1))
-            if declare -f update_review_state &>/dev/null; then
-                update_review_state ".repos[\"$repo_id\"].applied = true | .repos[\"$repo_id\"].apply_exit_code = 0" 2>/dev/null || true
+            if [[ "${REVIEW_APPLY_STATUS:-}" == pending_push ]]; then
+                pending=$((pending + 1))
+            else
+                applied=$((applied + 1))
             fi
         else
             failed=$((failed + 1))
@@ -24896,7 +24898,7 @@ dashboard_bulk_apply_safe() {
     enter_alt_screen
     REVIEW_RUN_ID="${saved_run_id:-$resolved_run_id}"
 
-    DASHBOARD_STATE[last_status_message]="Bulk apply safe: $applied applied, $failed failed"
+    DASHBOARD_STATE[last_status_message]="Bulk apply safe: $applied applied, $pending pending, $failed failed"
     DASHBOARD_STATE[refresh_needed]="true"
     return "$overall_rc"
 }
@@ -25804,6 +25806,12 @@ update_review_state() {
     state_file=$(get_review_state_file)
 
     acquire_state_lock || return 1
+
+    if [[ -L "$state_file" || ( -e "$state_file" && ! -f "$state_file" ) ]]; then
+        log_error "Review state is not a regular file: $state_file"
+        release_state_lock
+        return 1
+    fi
 
     local current
     if [[ -f "$state_file" ]]; then
@@ -28838,7 +28846,7 @@ cmd_review() {
         apply_code=$?
         # Planning and application share a checkpoint path. A preview or a
         # scoped apply must not consume pending work from a planning run.
-        if [[ "$apply_code" -eq 0 && "$REVIEW_DRY_RUN" != true && -z "$REVIEW_REPOS_PATTERN" ]] &&
+        if [[ "$apply_code" -eq 0 && "${REVIEW_APPLY_PENDING_COUNT:-0}" -eq 0 && "$REVIEW_DRY_RUN" != true && -z "$REVIEW_REPOS_PATTERN" ]] &&
            jq -e --arg run "$run_id" '.run_id == $run and .mode == "apply"' "$(get_checkpoint_file)" >/dev/null 2>&1; then
             clear_review_checkpoint
         fi
@@ -29077,14 +29085,15 @@ resolve_review_apply_run_id() {
 #------------------------------------------------------------------------------
 cmd_review_apply() {
     local run_id="${REVIEW_RUN_ID:-}"
-    local apply_results='[]' processed_count=0 failed_count=0
+    local apply_results='[]' processed_count=0 succeeded_count=0 failed_count=0 pending_count=0
+    REVIEW_APPLY_PENDING_COUNT=0
     emit_review_apply_result() {
         [[ "${JSON_OUTPUT:-false}" == true ]] || return 0
         local result_code="$1" reason="${2:-}" data_json error_json=null
         [[ -n "$reason" ]] && error_json="\"$(json_escape "$reason")\""
-        data_json=$(printf '{"mode":"apply","run_id":"%s","dry_run":%s,"summary":{"total":%d,"succeeded":%d,"failed":%d},"results":%s,"error":%s}' \
+        data_json=$(printf '{"mode":"apply","run_id":"%s","dry_run":%s,"summary":{"total":%d,"succeeded":%d,"failed":%d,"pending":%d},"results":%s,"error":%s}' \
             "$(json_escape "$run_id")" "${REVIEW_DRY_RUN:-false}" "$processed_count" \
-            "$((processed_count - failed_count))" "$failed_count" "$apply_results" "$error_json")
+            "$succeeded_count" "$failed_count" "$pending_count" "$apply_results" "$error_json")
         emit_structured "$(build_json_envelope review "$data_json" "{\"exit_code\":$result_code}")"
     }
     if [[ ! "$run_id" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]]; then
@@ -29156,6 +29165,8 @@ cmd_review_apply() {
     for repo_id in "${mapped_repos[@]}"; do
 
         local wt_path code=0 status row separator=""
+        REVIEW_APPLY_STATUS=failed
+        REVIEW_APPLY_REASON=""
         wt_path=$(run_with_input "$mapping_snapshot" jq -r --arg repo "$repo_id" '.[$repo].worktree_path // ""') || wt_path=""
         if [[ -z "$wt_path" || ! -d "$wt_path" ]]; then
             log_error "Missing or invalid worktree path for $repo_id (mapping.json)"
@@ -29166,15 +29177,19 @@ cmd_review_apply() {
         fi
         codes+=("$code")
         processed_count=$((processed_count + 1))
+        status="${REVIEW_APPLY_STATUS:-failed}"
         if [[ "$code" -eq 0 ]]; then
-            status=applied
-            [[ "${REVIEW_DRY_RUN:-false}" == true ]] && status=validated
+            if [[ "$status" == pending_push ]]; then
+                pending_count=$((pending_count + 1))
+                REVIEW_APPLY_PENDING_COUNT="$pending_count"
+            else
+                succeeded_count=$((succeeded_count + 1))
+            fi
         else
-            status=failed
             failed_count=$((failed_count + 1))
         fi
-        row=$(printf '{"repo":"%s","worktree_path":"%s","status":"%s","exit_code":%d}' \
-            "$(json_escape "$repo_id")" "$(json_escape "$wt_path")" "$status" "$code")
+        row=$(printf '{"repo":"%s","worktree_path":"%s","status":"%s","exit_code":%d,"reason":"%s"}' \
+            "$(json_escape "$repo_id")" "$(json_escape "$wt_path")" "$status" "$code" "$(json_escape "$REVIEW_APPLY_REASON")")
         [[ "$apply_results" != '[]' ]] && separator=,
         apply_results="${apply_results%]}$separator$row]"
     done
@@ -29728,6 +29743,52 @@ ensure_review_approval() {
 }
 
 #------------------------------------------------------------------------------
+# Persist application progress separately from successful planning. These
+# receipts describe completed effects; they never replace approval or gates.
+# Args: repo_id, plan_digest, candidate_head, status, exit_code, reason, published
+record_review_application_outcome() {
+    local repo_id="$1" digest="$2" head_sha="$3" status="$4" code="$5"
+    local reason="${6:-}" published="${7:-false}" record
+    REVIEW_APPLY_STATUS=failed
+    REVIEW_APPLY_REASON=state_write_failed
+    record=$(jq -cn --arg repo "$repo_id" --arg run "${REVIEW_RUN_ID:-}" \
+        --arg digest "$digest" --arg head "$head_sha" --arg status "$status" \
+        --argjson code "$code" --arg reason "$reason" --argjson published "$published" \
+        --arg now "$(date -u +%Y-%m-%dT%H:%M:%SZ)" '
+        {schema_version:1,repo:$repo,run_id:$run,plan_digest:$digest,candidate_head:$head,
+         status:$status,exit_code:$code,reason:$reason,publication_verified:$published,updated_at:$now}
+    ') || return 1
+    if ! update_review_state "$record as \$application |
+        .runs[\$application.run_id].applications[\$application.repo] = \$application |
+        .repos[\$application.repo].application = \$application |
+        .repos[\$application.repo].applied = (\$application.status == \"applied\") |
+        .repos[\$application.repo].apply_exit_code = \$application.exit_code |
+        if \$application.status == \"applied\" then
+            .runs[\$application.run_id].applied_plans[
+                \$application.repo + \"@\" + \$application.plan_digest + \"@\" + \$application.candidate_head] = \$application
+        else . end"; then
+        REVIEW_APPLY_STATUS=failed
+        REVIEW_APPLY_REASON=state_write_failed
+        log_error "Could not retain application status for $repo_id"
+        return 1
+    fi
+    REVIEW_APPLY_STATUS="$status"
+    REVIEW_APPLY_REASON="$reason"
+}
+
+# Used only to suppress duplicate analytics after a fully revalidated replay.
+review_application_was_recorded() {
+    local repo_id="$1" digest="$2" head_sha="$3"
+    jq -e -s --arg repo "$repo_id" --arg run "${REVIEW_RUN_ID:-}" \
+        --arg digest "$digest" --arg head "$head_sha" '
+        length == 1 and (.[0].runs[$run].applied_plans[$repo + "@" + $digest + "@" + $head] |
+            .schema_version == 1 and .repo == $repo and .run_id == $run and
+            .plan_digest == $digest and .candidate_head == $head and
+            .status == "applied" and .exit_code == 0)
+    ' "$(get_review_state_file)" >/dev/null 2>&1
+}
+
+#------------------------------------------------------------------------------
 # apply_review_plan_for_repo: Apply a single repo's review plan from its worktree
 #
 # Returns:
@@ -29737,6 +29798,8 @@ apply_review_plan_for_repo() {
     local repo_id="$1"
     local wt_path="$2"
     local plan_file="$wt_path/.ru/review-plan.json"
+    REVIEW_APPLY_STATUS=failed
+    REVIEW_APPLY_REASON=""
 
     if [[ ! -f "$plan_file" ]]; then
         log_error "Missing review plan for $repo_id: $plan_file"
@@ -29759,6 +29822,7 @@ apply_review_plan_for_repo() {
     fi
     if [[ "${REVIEW_DRY_RUN:-false}" == "true" ]]; then
         log_info "[dry-run] Validated review candidate for $repo_id; no gates, publication, or actions executed"
+        REVIEW_APPLY_STATUS=validated
         return 0
     fi
     if ! ensure_review_approval "$repo_id" "$wt_path" "$plan_file"; then
@@ -29768,22 +29832,35 @@ apply_review_plan_for_repo() {
         log_error "Unanswered questions prevent application for $repo_id"
         return "$(review_exit_code_for_error quality_gate_failed)"
     fi
-    local approved_digest
+    local approved_digest candidate_sha previously_recorded=false
     approved_digest=$(review_plan_digest "$plan_file") || return 4
+    candidate_sha=$(git -C "$wt_path" rev-parse HEAD) || return 4
+    review_application_was_recorded "$repo_id" "$approved_digest" "$candidate_sha" && previously_recorded=true
 
     local commits_count
     commits_count=$(jq -r '.git.commits // [] | length' "$plan_file" 2>/dev/null || echo "0")
     [[ "$commits_count" =~ ^[0-9]+$ ]] || commits_count=0
+
+    if [[ "$commits_count" -gt 0 && "${REVIEW_PUSH:-false}" == true ]] && ! repo_allows_push "$repo_id"; then
+        log_error "Push requested but forbidden by policy for $repo_id; candidate and actions remain pending"
+        record_review_application_outcome "$repo_id" "$approved_digest" "$candidate_sha" blocked_by_policy 2 push_forbidden || return 3
+        return 2
+    fi
+    # Refuse external effects when the host cannot retain progress. A later
+    # retry still revalidates the plan and the existing GitHub action ledger.
+    record_review_application_outcome "$repo_id" "$approved_digest" "$candidate_sha" applying 0 || return 3
 
     local gates_json gates_rc
     gates_json=$(run_quality_gates "$wt_path" "$plan_file")
     gates_rc=$?
     if ! update_plan_with_gates "$plan_file" "$gates_json"; then
         log_error "Failed to record review gate results for $repo_id"
+        record_review_application_outcome "$repo_id" "$approved_digest" "$candidate_sha" failed 2 gate_results_failed || return 3
         return "$(review_exit_code_for_error quality_gate_failed)"
     fi
 
     if [[ $gates_rc -ne 0 ]]; then
+        record_review_application_outcome "$repo_id" "$approved_digest" "$candidate_sha" failed 2 quality_gates_failed || return 3
         return "$(review_exit_code_for_error quality_gate_failed)"
     fi
 
@@ -29791,21 +29868,32 @@ apply_review_plan_for_repo() {
        [[ "$(review_plan_digest "$plan_file")" != "$approved_digest" ]] ||
        ! ensure_review_approval "$repo_id" "$wt_path" "$plan_file"; then
         log_error "Review plan changed during quality gates for $repo_id"
+        record_review_application_outcome "$repo_id" "$approved_digest" "$candidate_sha" failed 2 candidate_changed || return 3
         return "$(review_exit_code_for_error quality_gate_failed)"
     fi
 
     local pushed=false
     if [[ "$commits_count" -gt 0 ]]; then
         if [[ "${REVIEW_PUSH:-false}" != "true" ]]; then
-            log_info "Push disabled (use --push) - skipping merge/push for $repo_id"
+            if [[ "$previously_recorded" == true ]]; then
+                record_review_application_outcome "$repo_id" "$approved_digest" "$candidate_sha" applied 0 already_applied true || return 3
+                return 0
+            fi
+            log_info "Validated $repo_id; commits and dependent GitHub actions remain pending (use --apply --push)"
+            record_review_application_outcome "$repo_id" "$approved_digest" "$candidate_sha" pending_push 0 push_not_requested || return 3
+            return 0
         elif ! repo_allows_push "$repo_id"; then
-            log_warn "Push not allowed by policy for $repo_id - skipping merge/push"
+            log_error "Push policy changed for $repo_id; candidate and actions remain pending"
+            record_review_application_outcome "$repo_id" "$approved_digest" "$candidate_sha" blocked_by_policy 2 push_forbidden || return 3
+            return 2
         else
             if ! verify_push_safe "$repo_id" "$plan_file" "$wt_path"; then
+                record_review_application_outcome "$repo_id" "$approved_digest" "$candidate_sha" failed 2 publication_not_safe || return 3
                 return "$(review_exit_code_for_error quality_gate_failed)"
             fi
 
             if ! push_worktree_changes "$repo_id" "$wt_path"; then
+                record_review_application_outcome "$repo_id" "$approved_digest" "$candidate_sha" failed 2 publication_failed || return 3
                 return "$(review_exit_code_for_error merge_conflict)"
             fi
             pushed=true
@@ -29823,18 +29911,30 @@ apply_review_plan_for_repo() {
             if ! validate_review_identity "$repo_id" "$wt_path" "$plan_file" ||
                [[ "$(review_plan_digest "$plan_file")" != "$approved_digest" ]] ||
                ! ensure_review_approval "$repo_id" "$wt_path" "$plan_file"; then
+                record_review_application_outcome "$repo_id" "$approved_digest" "$candidate_sha" failed 2 candidate_changed "$pushed" || return 3
                 return "$(review_exit_code_for_error quality_gate_failed)"
             fi
             if ! execute_gh_actions "$repo_id" "$plan_file" "$approved_digest" "$wt_path"; then
+                record_review_application_outcome "$repo_id" "$approved_digest" "$candidate_sha" failed 1 github_actions_failed "$pushed" || return 3
                 return "$(review_exit_code_for_error session_failed)"
             fi
         fi
     fi
 
-    local duration_seconds
-    duration_seconds=$(jq -r '.metadata.duration_seconds // 0' "$plan_file" 2>/dev/null || echo 0)
-    record_decisions_from_plan "$repo_id" "$plan_file" || true
-    record_metrics_from_plan "$repo_id" "$plan_file" "$duration_seconds" || true
+    if ! validate_review_identity "$repo_id" "$wt_path" "$plan_file" ||
+       [[ "$(review_plan_digest "$plan_file")" != "$approved_digest" ]] ||
+       ! ensure_review_approval "$repo_id" "$wt_path" "$plan_file"; then
+        log_error "Review plan changed before application completed for $repo_id"
+        record_review_application_outcome "$repo_id" "$approved_digest" "$candidate_sha" failed 2 candidate_changed "$pushed" || return 3
+        return 2
+    fi
+    record_review_application_outcome "$repo_id" "$approved_digest" "$candidate_sha" applied 0 "" "$pushed" || return 3
+    if [[ "$previously_recorded" != true ]]; then
+        local duration_seconds
+        duration_seconds=$(jq -r '.metadata.duration_seconds // 0' "$plan_file" 2>/dev/null || echo 0)
+        record_decisions_from_plan "$repo_id" "$plan_file" || true
+        record_metrics_from_plan "$repo_id" "$plan_file" "$duration_seconds" || true
+    fi
 
     return 0
 }

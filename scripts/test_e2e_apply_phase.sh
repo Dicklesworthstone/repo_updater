@@ -646,6 +646,8 @@ exit 0
     "$E2E_RU_SCRIPT" review --apply --push --non-interactive > "$E2E_LOG_DIR/replay.stdout" 2> "$E2E_LOG_DIR/replay.stderr" || rc=$?
     assert_equals 0 "$rc" "Recomputed gates retain exact approval on replay"
     assert_equals 3 "$(wc -l < "$gh_calls" | tr -d ' ')" "Replay preserves action idempotence"
+    local metrics_file="$RU_STATE_DIR/metrics/$(date -u +%Y-%m).json"
+    assert_equals 1 "$(jq -r '.reviews.total' "$metrics_file")" "Replaying one applied plan does not count another review"
     # A later candidate commit revokes approval even if the plan is updated.
     git -C "$APPLY_WT" -c user.name=Apply -c user.email=apply@example.invalid commit -q --allow-empty -m Later
     write_real_review_plan '[{"op":"comment","target":"issue#43","body":"new candidate"}]'
@@ -654,6 +656,112 @@ exit 0
     assert_equals 4 "$rc" "Moved base/candidate requires a newly prepared review"
     assert_equals "$head_sha" "$(git -C "$E2E_TEMP_DIR/remote.git" rev-parse main)" "Revoked approval publishes nothing further"
     assert_equals 3 "$(wc -l < "$gh_calls" | tr -d ' ')" "Revoked approval executes no new action"
+    e2e_preserve_on_failure
+    e2e_cleanup
+}
+
+test_cli_unpublished_review_stays_pending() {
+    e2e_setup
+    setup_real_review_candidate
+    printf 'retained fix\n' > "$APPLY_WT/fix.txt"
+    git -C "$APPLY_WT" add fix.txt
+    git -C "$APPLY_WT" -c user.name=Apply -c user.email=apply@example.invalid commit -q -m Fix
+    local candidate digest calls="$E2E_TEMP_DIR/mutations" rc=0
+    candidate=$(git -C "$APPLY_WT" rev-parse HEAD)
+    write_real_review_plan '[{"op":"comment","target":"issue#42","body":"Published fix"},{"op":"close","target":"issue#42","reason":"completed"}]'
+    jq '.items=[{type:"issue",number:42,title:"Bug",priority:"normal",decision:"fix"}]' "$APPLY_PLAN" > "$APPLY_PLAN.items"
+    mv "$APPLY_PLAN.items" "$APPLY_PLAN"
+    approve_real_review_plan
+    digest=$(review_plan_digest "$APPLY_PLAN")
+    e2e_create_mock_gh_custom "
+case \"\$*\" in *'issue '*|*'pr '*) printf '%s\\n' \"\$*\" >> '$calls' ;; esac
+exit 0
+"
+    printf 'REVIEW_ALLOW_PUSH=false\nTEST_COMMAND=exit 0\nLINT_COMMAND=exit 0\n' > "$RU_CONFIG_DIR/review-policies.d/_default"
+    local result="$E2E_LOG_DIR/pending.stdout" state="$RU_STATE_DIR/review/review-state.json"
+    local metrics="$RU_STATE_DIR/metrics/$(date -u +%Y-%m).json"
+    local checkpoint="$RU_STATE_DIR/review/review-checkpoint.json"
+    mkdir -p "${checkpoint%/*}"
+    printf '%s\n' '{"run_id":"gate-test","mode":"apply","pending_repos":["owner/test-repo"],"repos_pending":1}' > "$checkpoint"
+    local saved_checkpoint
+    saved_checkpoint=$(cat "$checkpoint")
+
+    "$E2E_RU_SCRIPT" review --apply --non-interactive --json > "$result" 2> "$E2E_LOG_DIR/pending.stderr" || rc=$?
+    assert_equals 0 "$rc" "Intentional no-push still validates the retained candidate successfully"
+    assert_equals pending_push "$(jq -r '.data.results[0].status' "$result")" "Unpublished code is explicitly pending, never applied"
+    assert_equals 0 "$(jq -r '.data.summary.succeeded' "$result")" "Unapplied work is not counted as completed application"
+    assert_equals 1 "$(jq -r '.data.summary.pending' "$result")" "Pending application is counted separately"
+    assert_equals pending_push "$(jq -r '.repos["owner/test-repo"].application.status' "$state")" "Pending status survives process exit"
+    assert_equals "$digest" "$(jq -r '.repos["owner/test-repo"].application.plan_digest' "$state")" "Pending status binds the exact approved plan"
+    assert_equals "$candidate" "$(jq -r '.repos["owner/test-repo"].application.candidate_head' "$state")" "Pending status binds the actual retained commit"
+    assert_equals false "$(jq -r '.repos["owner/test-repo"].applied' "$state")" "Persistent applied flag remains false"
+    assert_equals "$saved_checkpoint" "$(cat "$checkpoint")" "A successful validation cannot consume pending application state"
+    assert_file_not_exists "$metrics" "Unpublished proposals do not increment resolution metrics"
+    assert_file_not_exists "$calls" "Dependent comments and closes wait for publication"
+    assert_equals "$APPLY_BASE" "$(git -C "$APPLY_MAIN" rev-parse HEAD)" "Original checkout remains untouched"
+    assert_equals "$APPLY_BASE" "$(git -C "$E2E_TEMP_DIR/remote.git" rev-parse main)" "Original receiver remains untouched"
+    assert_equals "$candidate" "$(git -C "$APPLY_WT" rev-parse HEAD)" "Candidate remains available for a later application"
+
+    rc=0
+    "$E2E_RU_SCRIPT" review --apply --push --non-interactive --json > "$result" 2> "$E2E_LOG_DIR/forbidden.stderr" || rc=$?
+    assert_equals 2 "$rc" "Explicit publication forbidden by policy is a real refusal"
+    assert_equals blocked_by_policy "$(jq -r '.data.results[0].status' "$result")" "Policy refusal explains why application is incomplete"
+    assert_equals 2 "$(jq -r '._meta.exit_code' "$result")" "Policy refusal reports the actual process code"
+    assert_equals 1 "$(jq -r '.data.summary.failed' "$result")" "Refused publication is counted as failed application"
+    assert_file_not_exists "$metrics" "Refused publication has no successful metrics"
+    assert_file_not_exists "$calls" "Refused publication does not post a fixed notice"
+    assert_equals "$saved_checkpoint" "$(cat "$checkpoint")" "Policy refusal retains the recovery checkpoint"
+
+    printf 'REVIEW_ALLOW_PUSH=true\nTEST_COMMAND=exit 0\nLINT_COMMAND=exit 0\n' > "$RU_CONFIG_DIR/review-policies.d/_default"
+    rc=0
+    "$E2E_RU_SCRIPT" review --apply --push --non-interactive --json > "$result" 2> "$E2E_LOG_DIR/published.stderr" || rc=$?
+    assert_equals 0 "$rc" "The same retained plan can be published after policy permits it"
+    assert_equals applied "$(jq -r '.data.results[0].status' "$result")" "Only completed application is reported as applied"
+    assert_equals "$candidate" "$(git -C "$E2E_TEMP_DIR/remote.git" rev-parse main)" "Actual receiver reaches the retained candidate"
+    assert_equals 2 "$(wc -l < "$calls" | tr -d ' ')" "Dependent actions execute after publication"
+    assert_equals true "$(jq -r '.repos["owner/test-repo"].applied' "$state")" "Persistent applied flag changes only after completion"
+    assert_equals 1 "$(jq -r '.reviews.total' "$metrics")" "One completed plan records one review"
+    assert_equals 1 "$(jq -r '.reviews.issues_resolved' "$metrics")" "A published fix records one resolution"
+    assert_file_not_exists "$checkpoint" "Completed unscoped application can clear its own checkpoint"
+    rc=0
+    "$E2E_RU_SCRIPT" review --apply --non-interactive --json > "$result" 2> "$E2E_LOG_DIR/validated-replay.stderr" || rc=$?
+    assert_equals 0 "$rc" "A published candidate still supports validation without another push"
+    assert_equals applied "$(jq -r '.data.results[0].status' "$result")" "Validation cannot regress a completed plan to pending"
+    assert_equals 0 "$(jq -r '.data.summary.pending' "$result")" "Completed validation does not create pending work"
+    assert_equals true "$(jq -r '.repos["owner/test-repo"].applied' "$state")" "Completed application remains durable after no-push replay"
+    assert_equals 2 "$(wc -l < "$calls" | tr -d ' ')" "No-push replay creates no new external actions"
+    assert_equals 1 "$(jq -r '.reviews.total' "$metrics")" "No-push replay preserves the original metrics"
+    rc=0
+    "$E2E_RU_SCRIPT" review --apply --push --non-interactive --json > "$result" 2> "$E2E_LOG_DIR/replayed.stderr" || rc=$?
+    assert_equals 0 "$rc" "Replay remains supported"
+    assert_equals 2 "$(wc -l < "$calls" | tr -d ' ')" "Replay does not duplicate external actions"
+    assert_equals 1 "$(jq -r '.reviews.total' "$metrics")" "Replay does not invent another review"
+    assert_equals 1 "$(jq -s 'length' "$RU_STATE_DIR/metrics/decisions.jsonl")" "Replay does not duplicate decision history"
+    e2e_preserve_on_failure
+    e2e_cleanup
+}
+
+test_cli_application_requires_writable_state_file() {
+    e2e_setup
+    setup_real_review_candidate
+    local calls="$E2E_TEMP_DIR/mutations" gate="$E2E_TEMP_DIR/gates" rc=0
+    local state="$RU_STATE_DIR/review/review-state.json"
+    write_real_review_plan '[{"op":"comment","target":"issue#42","body":"requires durable progress"}]'
+    approve_real_review_plan
+    mkdir -p "$state"
+    printf 'preserved\n' > "$state/user-data"
+    printf 'TEST_COMMAND=touch %s\nLINT_COMMAND=exit 0\n' "$gate" > "$RU_CONFIG_DIR/review-policies.d/_default"
+    e2e_create_mock_gh_custom "
+case \"\$*\" in *'issue '*|*'pr '*) printf '%s\\n' \"\$*\" >> '$calls' ;; esac
+exit 0
+"
+    "$E2E_RU_SCRIPT" review --apply --non-interactive --json > "$E2E_LOG_DIR/state.stdout" 2> "$E2E_LOG_DIR/state.stderr" || rc=$?
+    assert_equals 3 "$rc" "A directory cannot masquerade as a saved application receipt"
+    assert_equals state_write_failed "$(jq -r '.data.results[0].reason' "$E2E_LOG_DIR/state.stdout")" "Unwritable progress is an explicit application failure"
+    assert_file_not_exists "$gate" "Application refuses before gates when progress cannot be retained"
+    assert_file_not_exists "$calls" "Application refuses before external effects when progress cannot be retained"
+    assert_equals preserved "$(cat "$state/user-data")" "Refusal preserves the existing state destination"
+    assert_equals "$APPLY_BASE" "$(git -C "$E2E_TEMP_DIR/remote.git" rev-parse main)" "State refusal preserves the receiver"
     e2e_preserve_on_failure
     e2e_cleanup
 }
@@ -960,6 +1068,8 @@ run_test test_apply_dry_run
 run_test test_cli_apply_limits_actions_to_selected_repos
 run_test test_cli_identity_and_approval_refusals
 run_test test_cli_approved_publication_and_idempotence
+run_test test_cli_unpublished_review_stays_pending
+run_test test_cli_application_requires_writable_state_file
 run_test test_cli_interactive_approval_receipt
 run_test test_cli_original_mapping_cannot_be_repointed
 run_test test_cli_plan_change_during_actions_stops_remaining_actions
