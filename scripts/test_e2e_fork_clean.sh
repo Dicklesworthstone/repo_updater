@@ -37,6 +37,8 @@ setup_fork_env() {
     git clone --bare "$UPSTREAM_DIR" "$ORIGIN_DIR" --quiet 2>/dev/null
 
     git clone "$ORIGIN_DIR" "$LOCAL_DIR" --quiet 2>/dev/null
+    git -C "$LOCAL_DIR" remote set-url origin "https://github.com/test_owner/$repo_name.git"
+    git -C "$LOCAL_DIR" config "url.$ORIGIN_DIR.insteadOf" "https://github.com/test_owner/$repo_name.git"
     git -C "$LOCAL_DIR" remote add upstream "$UPSTREAM_DIR"
     git -C "$LOCAL_DIR" fetch upstream --quiet 2>/dev/null
     git -C "$LOCAL_DIR" symbolic-ref refs/remotes/upstream/HEAD refs/remotes/upstream/main 2>/dev/null || true
@@ -370,7 +372,7 @@ test_push_failure_is_not_success() {
     add_local_commit "$LOCAL_DIR" local-change
     local before_rev output rc=0
     before_rev=$(git -C "$LOCAL_DIR" rev-parse main)
-    git -C "$LOCAL_DIR" remote set-url origin "$E2E_TEMP_DIR/missing-origin.git"
+    git -C "$LOCAL_DIR" remote set-url --push origin "$E2E_TEMP_DIR/missing-origin.git"
     init_fork_config test_owner/pushfailrepo
     output=$("$E2E_RU_SCRIPT" fork-clean --push --no-fetch --json 2> "$E2E_LOG_DIR/push.stderr") || rc=$?
     assert_equals 1 "$rc" "Requested failed push makes command fail"
@@ -816,7 +818,7 @@ test_linked_checkout_keeps_its_original_identity() {
     upstream=$(git -C "$UPSTREAM_DIR" rev-parse refs/heads/main)
     git -C "$LOCAL_DIR" checkout --quiet -b feature
     git -C "$LOCAL_DIR" worktree add --quiet --detach "$linked" "$original"
-    init_fork_config test_owner/linkedrepo
+    init_fork_config 'test_owner/worktreerepo as linkedrepo'
 
     out=$("$E2E_RU_SCRIPT" fork-clean --reset --force --no-fetch --json 2> "$E2E_LOG_DIR/linked.stderr") || rc=$?
     assert_equals 0 "$rc" "Exact-root preflight supports linked worktrees"

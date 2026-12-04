@@ -22,7 +22,7 @@ source "$SCRIPT_DIR/test_e2e_framework.sh"
 # Args: $1=repo_name
 # Sets: UPSTREAM_DIR, ORIGIN_DIR, LOCAL_DIR in caller
 setup_fork_env() {
-    local repo_name="$1"
+    local repo_name="$1" repo_owner="${2:-test_owner}"
 
     UPSTREAM_DIR="$E2E_TEMP_DIR/remotes/${repo_name}_upstream.git"
     ORIGIN_DIR="$E2E_TEMP_DIR/remotes/${repo_name}_origin.git"
@@ -40,6 +40,8 @@ setup_fork_env() {
     git clone --bare "$UPSTREAM_DIR" "$ORIGIN_DIR" --quiet 2>/dev/null
 
     git clone "$ORIGIN_DIR" "$LOCAL_DIR" --quiet 2>/dev/null
+    git -C "$LOCAL_DIR" remote set-url origin "https://github.com/$repo_owner/$repo_name.git"
+    git -C "$LOCAL_DIR" config "url.$ORIGIN_DIR.insteadOf" "https://github.com/$repo_owner/$repo_name.git"
     git -C "$LOCAL_DIR" remote add upstream "$UPSTREAM_DIR"
     git -C "$LOCAL_DIR" fetch upstream --quiet 2>/dev/null
     git -C "$LOCAL_DIR" symbolic-ref refs/remotes/upstream/HEAD refs/remotes/upstream/main 2>/dev/null || true
@@ -188,11 +190,11 @@ test_repos_filter() {
     mkdir -p "$E2E_TEMP_DIR/remotes"
 
     local UPSTREAM_DIR ORIGIN_DIR LOCAL_DIR
-    setup_fork_env "targetrepo"
+    setup_fork_env "targetrepo" target_owner
     add_upstream_commit "$UPSTREAM_DIR" "target upstream"
 
     local UPSTREAM_DIR2 ORIGIN_DIR2 LOCAL_DIR2
-    setup_fork_env "skippedrep"
+    setup_fork_env "skippedrep" skip_owner
     add_upstream_commit "$UPSTREAM_DIR" "skipped upstream"
 
     rm -rf "$XDG_CONFIG_HOME/ru"
@@ -279,6 +281,7 @@ test_json_reports_each_repo() {
     local UPSTREAM_DIR ORIGIN_DIR LOCAL_DIR
     setup_fork_env "jsonrepo"
     add_upstream_commit "$UPSTREAM_DIR" "upstream for json"
+    git -C "$LOCAL_DIR" fetch --quiet upstream
     init_fork_config "test_owner/jsonrepo"
 
     local out exit_code=0
@@ -653,6 +656,111 @@ test_noncolliding_ignored_files_allow_sync() {
     e2e_cleanup
 }
 
+test_fork_commands_require_configured_origin() {
+    local command mode
+    for command in fork-sync fork-clean; do
+        for mode in wrong-origin missing-origin fetch-drift; do
+            e2e_setup
+            mkdir -p "$E2E_TEMP_DIR/remotes"
+            local UPSTREAM_DIR ORIGIN_DIR LOCAL_DIR
+            local name="${command}-${mode}"
+            setup_fork_env "$name"
+            add_local_commit "$LOCAL_DIR" 'local work that must remain on its branch'
+            add_upstream_commit "$UPSTREAM_DIR" 'upstream work before identity verification'
+            init_fork_config "test_owner/$name"
+            git -C "$LOCAL_DIR" remote set-url --push origin "$ORIGIN_DIR"
+            local marker="$E2E_TEMP_DIR/upstream-contact" upload_pack="$E2E_TEMP_DIR/upload-pack"
+            case "$mode" in
+                wrong-origin) git -C "$LOCAL_DIR" remote set-url origin https://github.com/other/unrelated.git ;;
+                missing-origin) git -C "$LOCAL_DIR" config --unset remote.origin.url ;;
+                fetch-drift)
+                    printf '%s\n' '#!/usr/bin/env bash' \
+                        'printf "contacted\n" > "$RU_FORK_TEST_TRANSPORT"' \
+                        'git -C "$RU_FORK_TEST_REPO" remote set-url origin https://github.com/other/unrelated.git || exit 1' \
+                        'exec git-upload-pack "$@"' > "$upload_pack"
+                    chmod +x "$upload_pack"
+                    git -C "$LOCAL_DIR" config remote.upstream.uploadpack "$upload_pack"
+                    ;;
+            esac
+            local head_before index_before fetch_before refs_before origin_before out rc=0
+            head_before=$(git -C "$LOCAL_DIR" rev-parse HEAD)
+            index_before=$(git hash-object "$LOCAL_DIR/.git/index")
+            fetch_before=$(git hash-object "$LOCAL_DIR/.git/FETCH_HEAD")
+            refs_before=$(git -C "$LOCAL_DIR" for-each-ref --format='%(refname) %(objectname)')
+            origin_before=$(git -C "$ORIGIN_DIR" rev-parse refs/heads/main)
+            local -a options=(--push --json)
+            if [[ "$command" == fork-sync ]]; then
+                options+=(--merge)
+            else
+                options+=(--reset --force)
+            fi
+            out=$(RU_FORK_TEST_REPO="$LOCAL_DIR" RU_FORK_TEST_TRANSPORT="$marker" \
+                "$E2E_RU_SCRIPT" "$command" "${options[@]}" 2> "$E2E_LOG_DIR/identity.stderr") || rc=$?
+            assert_equals 1 "$rc" "$command refuses $mode"
+            assert_success "$command reports the origin mismatch" jq -e \
+                '._meta.exit_code == 1 and (if .command == "fork-sync" then .data.failed == 1 and (.data.repos[0].message | contains("origin")) else .data.summary.failed == 1 and (.data.results[0].message | contains("origin")) end)' <<< "$out"
+            assert_equals "$head_before" "$(git -C "$LOCAL_DIR" rev-parse HEAD)" "$command/$mode preserves the original commit"
+            assert_equals "$index_before" "$(git hash-object "$LOCAL_DIR/.git/index")" "$command/$mode preserves the exact index"
+            assert_equals "$origin_before" "$(git -C "$ORIGIN_DIR" rev-parse refs/heads/main)" "$command/$mode never publishes to the unchanged push URL"
+            assert_equals '' "$(git -C "$LOCAL_DIR" for-each-ref --format='%(refname)' refs/heads/rescue/)" "$command/$mode creates no recovery branches for unauthorized work"
+            if [[ "$mode" == fetch-drift ]]; then
+                assert_file_exists "$marker" "$command actually reached the controlled upstream transport"
+                assert_equals https://github.com/other/unrelated.git "$(git -C "$LOCAL_DIR" config --get remote.origin.url)" "$command detects real origin drift during fetch"
+                assert_equals "$ORIGIN_DIR" "$(git -C "$LOCAL_DIR" remote get-url --push origin)" "$command origin drift control keeps the push destination unchanged"
+            else
+                assert_equals "$fetch_before" "$(git hash-object "$LOCAL_DIR/.git/FETCH_HEAD")" "$command/$mode refuses before FETCH_HEAD changes"
+                assert_equals "$refs_before" "$(git -C "$LOCAL_DIR" for-each-ref --format='%(refname) %(objectname)')" "$command/$mode refuses before any ref changes"
+            fi
+            e2e_cleanup
+        done
+    done
+}
+
+test_fork_dry_runs_preserve_fetch_state() {
+    local command mode
+    for command in fork-sync fork-clean; do
+        for mode in available unavailable; do
+            e2e_setup
+            mkdir -p "$E2E_TEMP_DIR/remotes"
+            local UPSTREAM_DIR ORIGIN_DIR LOCAL_DIR
+            local name="preview-${command}-${mode}"
+            setup_fork_env "$name"
+            add_upstream_commit "$UPSTREAM_DIR" 'cached upstream update'
+            git -C "$LOCAL_DIR" fetch --quiet upstream
+            add_upstream_commit "$UPSTREAM_DIR" 'new upstream update not fetched by a preview'
+            [[ "$command" != fork-clean ]] || add_local_commit "$LOCAL_DIR" 'local work retained during cleanup preview'
+            init_fork_config "test_owner/$name"
+            local marker="$E2E_TEMP_DIR/upstream-contact" upload_pack="$E2E_TEMP_DIR/upload-pack"
+            printf '%s\n' '#!/usr/bin/env bash' \
+                'printf "contacted\n" > "$RU_FORK_TEST_TRANSPORT"' \
+                '[[ "$RU_FORK_TEST_TRANSPORT_MODE" != unavailable ]] || exit 81' \
+                'exec git-upload-pack "$@"' > "$upload_pack"
+            chmod +x "$upload_pack"
+            git -C "$LOCAL_DIR" config remote.upstream.uploadpack "$upload_pack"
+            local head_before index_before fetch_before refs_before origin_before out rc=0
+            head_before=$(git -C "$LOCAL_DIR" rev-parse HEAD)
+            index_before=$(git hash-object "$LOCAL_DIR/.git/index")
+            fetch_before=$(git hash-object "$LOCAL_DIR/.git/FETCH_HEAD")
+            refs_before=$(git -C "$LOCAL_DIR" for-each-ref --format='%(refname) %(objectname)')
+            origin_before=$(git -C "$ORIGIN_DIR" rev-parse refs/heads/main)
+            local -a options=(--dry-run --push --json)
+            [[ "$command" != fork-clean ]] || options+=(--reset --force)
+            out=$(RU_FORK_TEST_TRANSPORT="$marker" RU_FORK_TEST_TRANSPORT_MODE="$mode" \
+                "$E2E_RU_SCRIPT" "$command" "${options[@]}" 2> "$E2E_LOG_DIR/preview.stderr") || rc=$?
+            assert_equals 0 "$rc" "$command preview does not require $mode transport"
+            assert_success "$command/$mode returns a valid preview result" jq -e '._meta.exit_code == 0 and .data.dry_run == true' <<< "$out"
+            assert_file_contains "$E2E_LOG_DIR/preview.stderr" 'cached upstream refs' "$command/$mode explains its cached comparison"
+            assert_file_not_exists "$marker" "$command/$mode does not contact upstream"
+            assert_equals "$head_before" "$(git -C "$LOCAL_DIR" rev-parse HEAD)" "$command/$mode preview preserves HEAD"
+            assert_equals "$index_before" "$(git hash-object "$LOCAL_DIR/.git/index")" "$command/$mode preview preserves the exact index"
+            assert_equals "$fetch_before" "$(git hash-object "$LOCAL_DIR/.git/FETCH_HEAD")" "$command/$mode preview preserves exact FETCH_HEAD bytes"
+            assert_equals "$refs_before" "$(git -C "$LOCAL_DIR" for-each-ref --format='%(refname) %(objectname)')" "$command/$mode preview preserves every tracking and local ref"
+            assert_equals "$origin_before" "$(git -C "$ORIGIN_DIR" rev-parse refs/heads/main)" "$command/$mode preview preserves the receiver"
+            e2e_cleanup
+        done
+    done
+}
+
 #==============================================================================
 # Run Tests
 #==============================================================================
@@ -679,6 +787,8 @@ run_test test_checkout_hook_changes_are_preserved_without_sync
 run_test test_ignored_obstructions_are_preserved
 run_test test_branch_switch_preserves_ignored_work
 run_test test_noncolliding_ignored_files_allow_sync
+run_test test_fork_commands_require_configured_origin
+run_test test_fork_dry_runs_preserve_fetch_state
 
 print_results
 exit "$(get_exit_code)"

@@ -682,6 +682,15 @@ ru sync owner/repo1 owner/repo2 https://github.com/owner/repo3
 | `--agent=TYPE` | Agent type: `claude` (default), `codex`, `gemini`, `antigravity` |
 | `--timeout=SEC` | Per-repo timeout in seconds (default: 900) |
 
+### Fork Previews and Checkout Selection
+
+`fork-sync` and `fork-clean` verify the configured repository origin before
+fetching and retain that check through checkout changes and publication. They
+also refuse operations that would overwrite ignored local files. Their
+`--dry-run` previews use cached upstream refs: they do not fetch, change tracking
+refs, or write `FETCH_HEAD`. Fetch upstream explicitly before previewing when
+you need a comparison against newly published commits.
+
 ### Retrying Fork Cleanup Publication
 
 When `ru fork-clean --push` finishes local cleanup but a receiver rejects the
