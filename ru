@@ -1342,8 +1342,9 @@ dep_update_npm_lock_snapshot() {
         _dep_update_evidence_error npm "$name" manager_validation_failed "npm rejected the locked dependency graph"
         return 3
     fi
-    if ! state=$(printf '%s\n' "$inputs" "$native" | jq -cne --arg root "$repo" --argjson request "$request" '
-        input as $inputs | input as $native |
+    if ! state=$(printf '%s\n' "$inputs" "$native" | jq -cse --arg root "$repo" --argjson request "$request" '
+        if length == 2 then . else error("Expected one npm ls result") end |
+        .[0] as $inputs | .[1] as $native |
         def scopes: ["dependencies","devDependencies","optionalDependencies","peerDependencies"];
         def declarations($m): reduce scopes[] as $scope ({}; .[$scope] = ($m[$scope] // {}));
         def relative($path): if ($path | type) == "string" and ($path | startswith($root + "/"))
@@ -2680,7 +2681,8 @@ _dep_scan_error() {
 # errors. Lock-backed projects query every external direct locked name;
 # a missing or failed query invalidates the scan, including a partial result.
 _dep_scan_npm_locked() {
-    local repo="$1" workspaces="$2" graph names name output latest older selector versions='{}'
+    local repo="$1" workspaces="$2" graph names name output latest comparison selector
+    local -a comparisons=()
     repo=$(cd "$repo" && pwd -P) || return 3
     if ! command -v npm >/dev/null; then
         _dep_scan_error npm missing_tool "npm is not installed"
@@ -2715,18 +2717,19 @@ _dep_scan_npm_locked() {
             _dep_scan_error npm command_failed "npm could not compare locked versions of $name"
             return 3
         fi
-        if ! older=$(run_with_input "$output" jq -ces --arg name "$name" '
+        if ! comparison=$(run_with_input "$output" jq -ces --arg name "$name" --arg latest "$latest" '
             if length == 1 and (.[0] | type == "array" and all(.[];
                 .name == $name and (.version | type == "string")))
-            then [.[0][].version] | unique else error("Invalid native npm version comparison") end'); then
+            then {name:$name,latest:$latest,older:([.[0][].version] | unique)}
+            else error("Invalid native npm version comparison") end'); then
             _dep_scan_error npm invalid_output "npm returned an invalid version comparison for $name"
             return 3
         fi
-        versions=$(run_with_input "$versions" jq -c --arg name "$name" --arg version "$latest" --argjson older "$older" \
-            '. + {($name):{latest:$version,older:$older}}') || return 3
+        comparisons+=("$comparison")
     done < <(printf '%s\n' "$names")
-    run_with_input "$graph" jq -c --argjson versions "$versions" \
-        '{manager:"npm",status:"ok",outdated:[.dependencies[] |
+    printf '%s\n' "$graph" "${comparisons[@]}" | jq -cn '
+        input as $graph | (reduce inputs as $p ({}; .[$p.name] = $p)) as $versions |
+        {manager:"npm",status:"ok",outdated:[$graph.dependencies[] |
             select(.current as $current | $versions[.name].older | index($current) != null) |
             . + {latest:$versions[.name].latest}]}'
 }

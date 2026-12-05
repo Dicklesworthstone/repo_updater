@@ -801,9 +801,18 @@ REGISTRY
         # release. The checkout and its authoritative lock are still unchanged.
         mkdir -p "$repo/node_modules" || return 1
         cp -R "$root/package-1.1.0" "$repo/node_modules/alpha" || return 1
-        local stale_plan
+        local stale_plan malformed malformed_rc=0
         stale_plan=$(check_outdated_deps "$repo" npm) || return 1
         assert_equals "$plan" "$stale_plan" 'An installed newer copy cannot hide a pending lock update'
+        malformed=$(
+            npm() {
+                command npm "$@" || return "$?"
+                if [[ "$1" == ls ]]; then printf '{"error":"incomplete inventory"}\n'; fi
+            }
+            check_outdated_deps "$repo" npm
+        ) || malformed_rc=$?
+        assert_equals 3 "$malformed_rc" 'A second native inventory result makes the scan incomplete'
+        tx_json_assert "$malformed" '.failed_managers==1 and .total_outdated==0' 'Ambiguous native output cannot authorize an update'
     fi
     printf '%s\n' "$plan" > "$root/plan.json"
     printf -v command 'bash %q' "$root/project-test.sh"
