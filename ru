@@ -24523,38 +24523,52 @@ print_wrapped_block() {
     done < <(wrap_text "$text" "$width")
 }
 
-# Show a patch summary for the worktree
-show_patch_summary() {
-    local wt_path="$1"
-    local cols="$2"
-    local plan_file="${3:-}"
+# Read committed objects from the verified review worktree. Both ends are
+# full object IDs, so a branch move during display cannot change the patch.
+show_review_candidate_diff() {
+    local repo_id="$1" wt_path="$2" format="$3" expected_head="${4:-}"
+    local snapshot base head
+    snapshot=$(review_mapped_candidate "$repo_id" "$wt_path") || return 1
+    base=$(run_with_input "$snapshot" jq -er '.base_sha') || return 1
+    head=$(run_with_input "$snapshot" jq -er '.candidate_head') || return 1
+    if [[ -n "$expected_head" && "$expected_head" != "$head" ]]; then
+        log_error "Candidate moved before patch display for $repo_id"
+        return 1
+    fi
+    printf '  Committed candidate: %s..%s\n' "$base" "$head" || return 1
+    if [[ "$head" == "$base" ]]; then
+        printf '  No candidate commits.\n'
+        return
+    fi
 
+    local -a diff_options=(--no-color --no-ext-diff --no-textconv --ignore-submodules=none)
+    if [[ "$format" == stat ]]; then
+        git --no-pager -C "$wt_path" diff "${diff_options[@]}" --stat --stat-count=6 "$base" "$head" --
+    else
+        # Include intermediate changes even if a later commit reverts them.
+        # Filter terminal controls in commit subjects and source lines.
+        git --no-pager -C "$wt_path" log --reverse --topo-order --format='commit %H %s' \
+            --patch -m "${diff_options[@]}" "$base..$head" -- |
+            LC_ALL=C tr '\000-\010\013-\037\177' '?'
+    fi
+}
+
+# Show the dashboard summary for the mapped candidate, including during planning.
+show_patch_summary() {
+    local wt_path="$1" cols="$2" plan_file="${3:-}" repo_id="$4"
     local width=$((cols - 6))
     [[ $width -lt 20 ]] && width=20
 
     printf '\n  %sPATCH SUMMARY%s\n' "${DASH_BOLD}" "${DASH_RESET}"
-
-    if [[ -z "$wt_path" || ! -d "$wt_path/.git" ]]; then
-        printf '  %sNo worktree available%s\n' "${DASH_DIM}" "${DASH_RESET}"
+    local diffstat
+    if [[ -z "$wt_path" ]] || ! diffstat=$(show_review_candidate_diff "$repo_id" "$wt_path" stat 2>/dev/null); then
+        printf '  %sNo verified candidate worktree available%s\n' "${DASH_DIM}" "${DASH_RESET}"
         return 0
     fi
-
-    local diffstat shortstat
-    diffstat=$(git -C "$wt_path" diff --stat --no-color 2>/dev/null || echo "")
-    shortstat=$(git -C "$wt_path" diff --shortstat --no-color 2>/dev/null || echo "")
-
-    if [[ -z "$diffstat" ]]; then
-        printf '  %sNo uncommitted changes%s\n' "${DASH_DIM}" "${DASH_RESET}"
-    else
-        printf '  Changed files:\n'
-        while IFS= read -r line; do
-            printf '    %s\n' "$(truncate_string "$line" "$width")"
-        done < <(printf '%s\n' "$(echo "$diffstat" | head -n 6)")
-
-        if [[ -n "$shortstat" ]]; then
-            printf '  Diff: %s\n' "$shortstat"
-        fi
-    fi
+    local line
+    while IFS= read -r line; do
+        printf '  %s\n' "$(truncate_string "$line" "$width")"
+    done < <(printf '%s\n' "$diffstat")
 
     if [[ -n "$plan_file" && -f "$plan_file" ]] && command -v jq &>/dev/null; then
         local tests_ran tests_ok gates_ok gates_warn tests_status
@@ -24697,9 +24711,9 @@ open_drilldown() {
             c_label="Option 3"
         fi
 
-        show_patch_summary "$wt_path" "$cols" "$plan_file"
+        show_patch_summary "$wt_path" "$cols" "$plan_file" "$repo_id"
 
-        printf '\n  [a] Quick fix  [b] Alt fix  [c] %s  [v] View session  [ESC] Back\n' "$c_label"
+        printf '\n  [a] Quick fix  [b] Alt fix  [c] %s  [f] Full patch  [v] View session  [ESC] Back\n' "$c_label"
 
         local key
         key=$(read_keypress)
@@ -24729,6 +24743,17 @@ open_drilldown() {
                     send_question_answer "$question_json" "skip" skipped
                 fi
                 return $?
+                ;;
+            f)
+                # Use the normal terminal so even an arbitrarily long patch is
+                # available in scrollback when the dashboard resumes.
+                exit_alt_screen
+                if [[ -z "$wt_path" ]] || ! show_review_candidate_diff "$repo_id" "$wt_path" patch; then
+                    printf 'No verified candidate patch available.\n'
+                fi
+                printf '\nPress any key to return...\n'
+                read_keypress >/dev/null || true
+                enter_alt_screen
                 ;;
             v)
                 view_session_output "$log_file"
@@ -30157,10 +30182,9 @@ push_worktree_changes() {
 }
 
 #------------------------------------------------------------------------------
-# validate_review_identity: Bind an apply plan to the saved run and real Git state.
-# Schema validation alone cannot establish that an artifact describes this repo.
-validate_review_identity() {
-    local repo_id="$1" wt_path="$2" plan_file="$3"
+# Bind an isolated Git worktree and its current HEAD to the recorded review base.
+review_mapped_candidate() {
+    local repo_id="$1" wt_path="$2"
     local run_dir mapping wt_real main_real configured_real spec
     run_dir=$(get_worktrees_dir)
     if ! run_dir=$(cd "$run_dir" && pwd -P) ||
@@ -30201,9 +30225,8 @@ validate_review_identity() {
         log_error "Publication targets changed since review preparation for $repo_id"
         return 1
     fi
-    local wt_branch base_ref base_ref_full base_sha head_sha main_sha actual_commits
+    local wt_branch base_ref_full base_sha head_sha main_sha
     wt_branch=$(git -C "$wt_real" symbolic-ref --short HEAD 2>/dev/null) || return 1
-    base_ref=$(run_with_input "$mapping" jq -r '.base_ref // empty')
     base_ref_full=$(run_with_input "$mapping" jq -r '.base_ref_full // empty')
     base_sha=$(run_with_input "$mapping" jq -r '.base_sha // empty')
     if [[ ! "$base_sha" =~ ^([0-9a-f]{40}|[0-9a-f]{64})$ ]] ||
@@ -30222,15 +30245,26 @@ validate_review_identity() {
         log_error "Base ref changed since review preparation for $repo_id"
         return 1
     fi
-    actual_commits=$(git -C "$wt_real" rev-list --reverse --topo-order "$base_sha..$head_sha") || return 1
+    if ! run_with_input "$mapping" jq -ce --arg repo "$repo_id" --arg run "${REVIEW_RUN_ID:-}" \
+        --arg path "$wt_real" --arg main "$main_real" --arg branch "$wt_branch" --arg head "$head_sha" '
+        select(.repo == $repo and .run_id == $run and .worktree_path == $path and
+               .main_repo_path == $main and .branch == $branch) | . + {candidate_head:$head}'; then
+        log_error "Review mapping does not match the selected checkout for $repo_id"
+        return 1
+    fi
+}
+
+# Schema validation alone cannot establish that a plan describes this candidate.
+validate_review_identity() {
+    local repo_id="$1" wt_path="$2" plan_file="$3" snapshot base_sha head_sha actual_commits
+    snapshot=$(review_mapped_candidate "$repo_id" "$wt_path") || return 1
+    base_sha=$(run_with_input "$snapshot" jq -er '.base_sha') || return 1
+    head_sha=$(run_with_input "$snapshot" jq -er '.candidate_head') || return 1
+    actual_commits=$(git -C "$wt_path" rev-list --reverse --topo-order "$base_sha..$head_sha") || return 1
     actual_commits=$(printf '%s\n' "$actual_commits" | jq -Rsc 'split("\n") | map(select(length > 0))') || return 1
-    if ! jq -e --argjson mapping "$mapping" --arg repo "$repo_id" \
-        --arg run "${REVIEW_RUN_ID:-}" --arg path "$wt_real" --arg main "$main_real" \
-        --arg branch "$wt_branch" --arg base "$base_ref" --arg sha "$base_sha" \
-        --argjson commits "$actual_commits" '
-        $mapping.repo == $repo and $mapping.run_id == $run and
-        $mapping.worktree_path == $path and $mapping.main_repo_path == $main and
-        $mapping.branch == $branch and
+    if ! jq -e --argjson m "$snapshot" --argjson commits "$actual_commits" '
+        $m.repo as $repo | $m.run_id as $run | $m.worktree_path as $path |
+        $m.branch as $branch | $m.base_ref as $base | $m.base_sha as $sha |
         .repo == $repo and .run_id == $run and .worktree_path == $path and
         ((.git // {}) as $git |
             (if ($commits | length) > 0 then
@@ -30244,7 +30278,7 @@ validate_review_identity() {
         log_error "Review plan identity or candidate commits do not match $repo_id"
         return 1
     fi
-    if repo_is_dirty_excluding_ru "$wt_real"; then
+    if repo_is_dirty_excluding_ru "$wt_path"; then
         log_error "Candidate has uncommitted changes for $repo_id"
         return 1
     fi
@@ -30297,12 +30331,14 @@ ensure_review_approval() {
     summarize_review_plan "$plan_file" >&2 || return 1
     log_info "Exact reviewed plan (gate reports will be recomputed):"
     jq -S 'del(.git.tests, .git.lint, .git.secrets, .git.quality_gates_ok, .git.quality_gates_warning)' "$plan_file" >&2 || return 1
+    show_review_candidate_diff "$repo_id" "$wt_path" patch "$head_sha" >&2 || return 1
     if ! gum_confirm "Approve this plan for $repo_id at $head_sha?" false; then
         log_error "Review plan approval declined for $repo_id"
         return 1
     fi
     # A concurrent edit during the prompt must not acquire approval accidentally.
-    if [[ "$(review_plan_digest "$plan_file")" != "$digest" || "$(git -C "$wt_path" rev-parse HEAD)" != "$head_sha" ]]; then
+    if ! validate_review_identity "$repo_id" "$wt_path" "$plan_file" ||
+       [[ "$(review_plan_digest "$plan_file")" != "$digest" || "$(git -C "$wt_path" rev-parse HEAD)" != "$head_sha" ]]; then
         log_error "Review candidate changed while awaiting approval for $repo_id"
         return 1
     fi

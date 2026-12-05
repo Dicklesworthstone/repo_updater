@@ -1333,6 +1333,10 @@ try:
   assert wait_for("SUMMARY", 15), "dashboard did not render SUMMARY"
   os.write(master_fd, action_key.encode())
   assert wait_for("Approve this plan", 15), "shared ensure_review_approval prompt did not appear"
+  before_prompt = bytes(buf).split(b"Approve this plan", 1)[0]
+  assert b"+candidate fix" in before_prompt, "first candidate hunk missing before approval"
+  if action_key == "b":
+      assert b"+exit 0" in before_prompt, "second candidate hunk missing before bulk approval"
   os.write(master_fd, (approval_reply + "\n").encode())
   assert wait_for(expected_status, 20), f"expected status {expected_status!r} did not appear"
   os.write(master_fd, b"q")

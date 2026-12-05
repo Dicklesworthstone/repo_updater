@@ -462,13 +462,18 @@ test_cli_interactive_approval_receipt() {
     fi
     e2e_setup
     setup_real_review_candidate
+    printf 'first committed source line\n' > "$APPLY_WT/feature.txt"
+    git -C "$APPLY_WT" add feature.txt
+    git -C "$APPLY_WT" -c user.name=Apply -c user.email=apply@example.invalid commit -q -m 'First change'
+    printf 'final committed source line\n' > "$APPLY_WT/feature.txt"
+    git -C "$APPLY_WT" -c user.name=Apply -c user.email=apply@example.invalid commit -qam 'Second change'
     write_real_review_plan '[{"op":"comment","target":"issue#42","body":"human approved action"}]'
     local gh_calls="$E2E_TEMP_DIR/gh-mutations" rc=0
     e2e_create_mock_gh_custom "
 case \"\$*\" in *'api '*|*'issue '*|*'pr '*) printf '%s\\n' \"\$*\" >> '$gh_calls' ;; esac
 exit 0
 "
-    printf 'TEST_COMMAND=exit 0\nLINT_COMMAND=exit 0\n' > "$RU_CONFIG_DIR/review-policies.d/_default"
+    printf 'REVIEW_ALLOW_PUSH=true\nTEST_COMMAND=exit 0\nLINT_COMMAND=exit 0\n' > "$RU_CONFIG_DIR/review-policies.d/_default"
     # Use real terminal stdin/stderr and redirected structured stdout. Answer
     # after the prompt appears: Gum may discard input queued before startup.
     # The restricted PATH keeps the bash running this suite: on macOS
@@ -494,7 +499,7 @@ with open(result_path, "wb") as structured, open(transcript_path, "wb") as trans
     child, terminal = pty.fork()
     if child == 0:
         os.dup2(structured.fileno(), 1)
-        os.execv(runtime, [runtime, "review", "--apply", "--json"])
+        os.execv(runtime, [runtime, "review", "--apply", "--push", "--json"])
     # A fresh PTY otherwise reports 0x0; Gum cannot render its prompt there.
     fcntl.ioctl(terminal, termios.TIOCSWINSZ, struct.pack("HHHH", 40, 160, 0, 0))
     deadline = time.monotonic() + 75
@@ -519,6 +524,12 @@ with open(result_path, "wb") as structured, open(transcript_path, "wb") as trans
                     os.write(terminal, b"\x1b[1;1R")
                 plain = re.sub(rb"\x1b\[[0-?]*[ -/]*[@-~]", b"", observed)
                 if not approved and b"Approve this plan for " in plain:
+                    before_prompt = plain.split(b"Approve this plan for ", 1)[0]
+                    if (b"+first committed source line" not in before_prompt or
+                            b"+final committed source line" not in before_prompt):
+                        os.killpg(child, signal.SIGTERM)
+                        os.waitpid(child, 0)
+                        sys.exit("Missing committed source hunks before approval")
                     os.write(terminal, b"y\n")
                     approved = True
         waited, status = os.waitpid(child, os.WNOHANG)
@@ -540,6 +551,7 @@ PY
     assert_file_exists "$APPLY_WT/.ru/review-approval.json" "Runtime writes the durable approval receipt"
     assert_equals "$(review_plan_digest "$APPLY_PLAN")" "$(jq -r '.plan_digest' "$APPLY_WT/.ru/review-approval.json")" "Receipt binds exact reviewed content"
     assert_equals "$(git -C "$APPLY_WT" rev-parse HEAD)" "$(jq -r '.candidate_head' "$APPLY_WT/.ru/review-approval.json")" "Receipt binds actual candidate HEAD"
+    assert_equals "$(git -C "$APPLY_WT" rev-parse HEAD)" "$(git -C "$E2E_TEMP_DIR/remote.git" rev-parse main)" "Published the candidate displayed in the terminal"
     assert_file_exists "$gh_calls" "Approved interactive plan reaches the controlled endpoint"
     assert_equals 0 "$(jq -r '._meta.exit_code' "$E2E_LOG_DIR/interactive-result.json")" "Interactive JSON remains parseable with human output on terminal stderr"
     e2e_preserve_on_failure

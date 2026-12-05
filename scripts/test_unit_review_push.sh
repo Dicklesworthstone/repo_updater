@@ -143,6 +143,25 @@ _prepare_review_checkout_fixture() {
     _write_bound_push_plan "$wt_path" "$wt_branch" "$base_sha"
 }
 
+test_committed_patch_uses_review_mapping() {
+    local env_root
+    env_root=$(create_test_env)
+    _prepare_review_checkout_fixture "$env_root" patch || return 1
+    local wt_path="$RU_STATE_DIR/worktrees/$REVIEW_RUN_ID/owner_repo"
+    local mapping="$RU_STATE_DIR/worktrees/$REVIEW_RUN_ID/mapping.json"
+    local summary patch
+    printf 'uncommitted draft\n' >> "$wt_path/file.txt"
+    summary=$(show_patch_summary "$wt_path" 100 "$wt_path/.ru/review-plan.json" owner/repo)
+    assert_contains "$summary" "file.txt" "Committed stats are visible for a linked worktree"
+    patch=$(show_review_candidate_diff owner/repo "$wt_path" patch) || return 1
+    assert_contains "$patch" "+reviewed change" "Patch includes the committed candidate"
+    assert_not_contains "$patch" "uncommitted draft" "Uncommitted edits are outside the displayed range"
+
+    jq '.["owner/repo"].base_sha = .["owner/repo"].branch' "$mapping" > "$mapping.changed"
+    mv "$mapping.changed" "$mapping"
+    assert_exit_code 1 "Patch inspection refuses a changed review mapping" show_review_candidate_diff owner/repo "$wt_path" patch
+}
+
 test_review_publication_restores_exact_checkout() {
     local mode
     for mode in detached branch; do
@@ -446,6 +465,7 @@ test_push_worktree_changes_rejects_wrong_commit_order_then_accepts_correct_plan(
 run_test test_verify_push_safe_rejects_unanswered_questions
 run_test test_push_worktree_changes_ff_only_and_records_state
 run_test test_push_worktree_changes_rejects_wrong_commit_order_then_accepts_correct_plan
+run_test test_committed_patch_uses_review_mapping
 run_test test_review_publication_restores_exact_checkout
 run_test test_review_rejected_push_restores_detached_checkout_and_retries
 run_test test_review_checkout_hook_failure_restores_detached_checkout
