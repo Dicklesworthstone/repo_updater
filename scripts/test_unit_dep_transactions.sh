@@ -115,13 +115,14 @@ TMUX
 #!/usr/bin/env bash
 set -uo pipefail
 printf '%s | %s\n' "$PWD" "$*" >> "$TX_ROOT/npm.calls"
-if [[ "${1:-}" == outdated && -n "${TX_SCAN_PLAN:-}" ]]; then
-    jq '[.results[].outdated[] | {key:.name,value:{current:.current,wanted:.wanted,latest:.latest,type:.type}}] | from_entries' "$TX_SCAN_PLAN" || exit 2
+if [[ "${1:-}" == view && -n "${TX_SCAN_PLAN:-}" ]]; then
+    # The native ls and query calls still read the real Git fixture lock.
+    jq -e --arg name "${@: -2:1}" '[.results[].outdated[] | select(.name==$name)][0].latest // error("unknown package")' "$TX_SCAN_PLAN" || exit 2
     case "$TX_MODE" in
         scanner-remote) git -C "$TX_ROOT/project" remote set-url origin https://github.com/other/project.git || exit 2 ;;
         scanner-ref) git -C "$TX_ROOT/project" switch -q release || exit 2 ;;
     esac
-    exit 1
+    exit 0
 fi
 if [[ "${TX_NATIVE_NPM:-false}" == true || "${1:-}" != ci ]]; then
     exec "$TX_REAL_NPM" "$@"
@@ -425,7 +426,7 @@ test_dep_cli_selected_checkout_identity() {
         assert_equals "$index_before" "$(git -C "$repo" hash-object .git/index)" "$mode preserves the original index"
         assert_equals 0 "$(cat "$root/agent.count")" "$mode starts no provider"
         case "$mode" in
-            scanner-*) assert_file_contains "$root/npm.calls" 'outdated --json' "$mode revalidates after the controlled scan" ;;
+            scanner-*) assert_file_contains "$root/npm.calls" 'view --json' "$mode revalidates after the controlled scan" ;;
             *)
                 assert_file_not_exists "$root/npm.calls" "$mode is refused before package-manager discovery"
                 assert_equals "$config_before" "$(git -C "$repo" hash-object .git/config)" "$mode preserves the user's Git configuration"
@@ -756,7 +757,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 versions[version] = {"name": "alpha", "version": version, "dist": {
                     "tarball": base + "/alpha/-/" + pack["filename"],
                     "integrity": pack["integrity"], "shasum": pack["shasum"]}}
-            payload = json.dumps({"name": "alpha", "dist-tags": {"latest": "1.1.0"}, "versions": versions}).encode()
+            latest = "1.0.0" if (root / "old-latest").exists() else "1.1.0"
+            payload = json.dumps({"name": "alpha", "dist-tags": {"latest": latest}, "versions": versions}).encode()
             mime = "application/json"
         elif self.path.startswith("/alpha/-/") and self.path.rsplit("/", 1)[-1] in {p["filename"] for p in packs.values()}:
             payload = (root / "registry" / self.path.rsplit("/", 1)[-1]).read_bytes()
@@ -791,7 +793,18 @@ REGISTRY
     git -C "$repo" commit -qm 'Native npm baseline lock' || return 1
     git -C "$root/receiver.git" fetch -q "$repo" refs/heads/main:refs/heads/main || return 1
     before=$(git -C "$repo" rev-parse HEAD) || return 1
-    plan=$(tx_plan '["alpha"]') || return 1
+    assert_dir_not_exists "$repo/node_modules" 'Standalone discovery starts from a clean lock-only checkout'
+    plan=$(check_outdated_deps "$repo" npm) || return 1
+    tx_json_assert "$plan" '.total_outdated==1 and .results[0].outdated==[{name:"alpha",project:".",current:"1.0.0",latest:"1.1.0"}]' 'Discovery uses the locked version and the registry latest'
+    if [[ "$mode" == native-success ]]; then
+        # Simulate an existing installation which already contains the new
+        # release. The checkout and its authoritative lock are still unchanged.
+        mkdir -p "$repo/node_modules" || return 1
+        cp -R "$root/package-1.1.0" "$repo/node_modules/alpha" || return 1
+        local stale_plan
+        stale_plan=$(check_outdated_deps "$repo" npm) || return 1
+        assert_equals "$plan" "$stale_plan" 'An installed newer copy cannot hide a pending lock update'
+    fi
     printf '%s\n' "$plan" > "$root/plan.json"
     printf -v command 'bash %q' "$root/project-test.sh"
     result=$(run_dep_update_transactions "$repo" "$plan" "$command" 60 codex false 1) 2> "$root/transaction.stderr" || rc=$?
@@ -807,6 +820,15 @@ REGISTRY
         assert_file_contains "$root/registry.requests" '/alpha/-/alpha-1.1.0.tgz' 'Native host installation really downloads the new packed payload'
         assert_file_contains "$root/tested" "$after" 'Native npm loaded-package test binds the actual accepted commit'
         assert_equals 1.1.0 "$(jq -r '.version' "$attempt/node_modules/alpha/package.json")" 'Native installed package bytes contain the requested version'
+        local scan_rc=0 subsequent
+        touch "$root/old-latest" || return 1
+        subsequent=$(NPM_CONFIG_CACHE="$root/old-tag-cache" check_outdated_deps "$repo" npm) || scan_rc=$?
+        assert_equals 1 "$scan_rc" 'A registry tag behind the new lock does not propose a downgrade'
+        tx_json_assert "$subsequent" '.status=="ok" and .failed_managers==0 and .total_outdated==0' 'Older latest is a complete current scan'
+        scan_rc=0
+        subsequent=$(NPM_CONFIG_REGISTRY="$TX_REGISTRY/missing/" NPM_CONFIG_CACHE="$root/missing-cache" check_outdated_deps "$repo" npm) || scan_rc=$?
+        assert_equals 3 "$scan_rc" 'A registry lookup failure is an incomplete scan'
+        tx_json_assert "$subsequent" '.status=="error" and .failed_managers==1 and .results[0].error_code=="command_failed"' 'An inaccessible registry cannot yield all dependencies current'
     else
         assert_not_equals 0 "$rc" 'Native forged-lock installation cannot report success'
         tx_json_assert "$result" '.deps_updated==0 and .dependencies[0].status=="unverified" and .dependencies[0].error_code=="installed_version_unverified"' 'Forged native package receives an explicit installed-version refusal'

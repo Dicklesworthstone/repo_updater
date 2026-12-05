@@ -375,7 +375,14 @@ create_ai_cli_fixture() {
     printf 'baseline CLI bytes\n' > "$repo_path/base.txt"
     if [[ "$command" == dep-update ]]; then
         printf '%s\n' '{"name":"fixture","dependencies":{"example-package":"1.0.0"}}' > "$repo_path/package.json"
-        printf '%s\n' '{"name":"fixture","lockfileVersion":3,"requires":true,"packages":{"":{"name":"fixture","dependencies":{"example-package":"1.0.0"}},"node_modules/example-package":{"version":"1.0.0"}}}' > "$repo_path/package-lock.json"
+        if [[ "${2:-}" == manifest-only ]]; then
+            # Exercise the installed-tree preview supported by projects without
+            # a lock, using enough direct requests to exceed the pipe buffer.
+            jq -cn '{name:"fixture",dependencies:(reduce range(2000) as $i ({};
+                .["package-" + ($i|tostring)] = "1.0.0"))}' > "$repo_path/package.json" || return 1
+        else
+            printf '%s\n' '{"name":"fixture","lockfileVersion":3,"requires":true,"packages":{"":{"name":"fixture","dependencies":{"example-package":"1.0.0"}},"node_modules/example-package":{"version":"1.0.0"}}}' > "$repo_path/package-lock.json"
+        fi
         if [[ "${2:-}" == large-lock ]]; then
             # Each snapshot exceeds Linux's per-argument limit. Preserve both
             # graphs through candidate promotion and the top-level CLI envelope.
@@ -486,7 +493,15 @@ case "${1:-}" in
         printf '%s\n' '{"example-package":{"current":"1.0.0","wanted":"1.0.1","latest":"1.0.1","type":"dependencies"}}'
         exit 1 ;;
     ls)
-        jq -c '{name:.name,dependencies:{"example-package":{version:.packages["node_modules/example-package"].version}}}' "$lock" ;;
+        jq -c --arg root "$PWD" '{name:.name,path:$root,dependencies:{"example-package":{
+            version:.packages["node_modules/example-package"].version,path:($root+"/node_modules/example-package")}}}' "$lock" ;;
+    view)
+        [[ "${@: -2:1}" == example-package ]] || exit 2
+        printf '%s\n' '"1.0.1"' ;;
+    query)
+        [[ "${2:-}" == '[name="example-package"]:semver(1.0.1, [version], lt)' ]] || exit 2
+        jq -c '[.packages["node_modules/example-package"] | select(.version=="1.0.0") |
+            {name:"example-package",version}]' "$lock" ;;
     ci)
         version=$(jq -r '.packages["node_modules/example-package"].version' "$lock") || exit 2
         mkdir -p node_modules/example-package || exit 2
@@ -1023,7 +1038,7 @@ test_ai_sync_cli_retry_deadline_stops_owned_publication() {
 test_ai_cli_dry_run_is_read_only() {
     local command env_root repo_path before index_before rc result
     for command in ai-sync dep-update; do
-        env_root=$(create_ai_cli_fixture "$command") || return 1
+        env_root=$(create_ai_cli_fixture "$command" manifest-only) || return 1
         repo_path="$env_root/projects/repo"
         before=$(git -C "$repo_path" rev-parse HEAD)
         index_before=$(git hash-object "$repo_path/.git/index")
@@ -1104,8 +1119,8 @@ test_dep_update_cli_refuses_original_ignored_shrinkwrap() {
             cp "$repo/package-lock.json" "$repo/npm-shrinkwrap.json" || return 1
             run_ai_cli_fixture "$env_root" dep-update session_work false --no-push || rc=$?
             assert_file_not_exists "$env_root/ntm.args" "A clean original checkout with an ignored active lock cannot launch an agent"
-            assert_success "Preflight reports the untracked active lock" jq -e \
-                '.data.results[0].dependencies[0].error_code=="unsupported_update"' "$env_root/cli.stdout"
+            assert_success "Discovery refuses the untracked active lock before building an update plan" jq -e \
+                '.data.results[0] | .status=="failed" and .scan.status=="error" and .scan.results[0].error_code=="unsupported_scan"' "$env_root/cli.stdout"
         else
             NTM_MOCK_SHADOW_ORIGINAL="$repo" run_ai_cli_fixture "$env_root" dep-update session_work false --no-push || rc=$?
             assert_file_exists "$env_root/ntm.state.tested" "The candidate passed its host test before promotion"

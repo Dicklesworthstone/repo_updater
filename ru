@@ -1271,35 +1271,38 @@ _dep_update_npm_lock_path() {
 # Let npm expand workspace patterns, then bind every importer to a regular
 # manifest inside this checkout. All update inputs must survive the isolated
 # Git clone, including every workspace manifest and package-manager config.
-_dep_update_npm_workspace_inputs() {
+_dep_update_npm_lock_inputs() {
     local repo="$1" tracked="${2:-true}" lock inventory declared projects project path file selection manifest hash
-    local manifests='{}' hashes='{}' locked
+    local manifests='{}' hashes='{}' locked workspaces="${3:-true}"
     lock=$(_dep_update_npm_lock_path "$repo") || return 1
     _dep_update_evidence_file "$repo" package.json "$tracked" || return 1
     _dep_update_evidence_file "$repo" "$lock" "$tracked" || return 1
     locked=$(jq -cse 'if length == 1 and (.[0] | type == "object" and
-        (.lockfileVersion == 2 or .lockfileVersion == 3) and (.packages | type == "object"))
+        (.lockfileVersion == 2 or .lockfileVersion == 3) and (.packages[""] | type == "object"))
         then .[0] else error("Unsupported npm workspace lock") end' "$repo/$lock") || return 1
-    if ! run_with_input "$locked" jq -e --slurpfile manifest "$repo/package.json" '
+    if ! run_with_input "$locked" jq -e --slurpfile manifest "$repo/package.json" --argjson workspaces "$workspaces" '
         ($manifest | length) == 1 and ($manifest[0] | type == "object") and
-        $manifest[0].workspaces != null and .packages[""].workspaces == $manifest[0].workspaces
+        ($manifest[0].workspaces != null) == $workspaces and .packages[""].workspaces == $manifest[0].workspaces
     ' >/dev/null; then return 1; fi
-    inventory=$(cd "$repo" && npm query .workspace --package-lock-only --ignore-scripts --workspaces=false --global=false) || return 1
-    # The virtual lock graph can omit an ignored or newly added workspace.
-    # Compare npm's filesystem expansion so the clone and source use the same set.
-    declared=$(cd "$repo" && npm pkg get name --json --workspaces --include-workspace-root=false --global=false) || return 1
-    projects=$(printf '%s\n' "$inventory" "$declared" | jq -ers --arg root "$repo" '
-        def path: type == "string" and length > 0 and (test("[[:cntrl:]]") | not) and
-            (split("/") | all(.[]; . != "" and . != "." and . != ".." and . != "node_modules"));
-        if length == 2 and (.[1] | type == "object") and
-            all(.[1] | to_entries[]; .key == .value) and
-            ([.[0][].name] | sort) == (.[1] | keys | sort) and
-            (.[0] | type == "array" and length > 0 and all(.[];
-            (.location | path) and .path == ($root + "/" + .location) and .realpath == .path and
-            (.name | type == "string" and length > 0)) and
-            (map(.location) | length == (unique | length)) and (map(.name) | length == (unique | length)))
-        then ["."] + (.[0] | map(.location) | sort) | .[]
-        else error("Invalid npm workspace inventory") end') || return 1
+    projects=.
+    if [[ "$workspaces" == true ]]; then
+        inventory=$(cd "$repo" && npm query .workspace --package-lock-only --ignore-scripts --workspaces=false --global=false) || return 1
+        # The virtual lock graph can omit an ignored or newly added workspace.
+        # Compare npm's filesystem expansion so the clone and source use the same set.
+        declared=$(cd "$repo" && npm pkg get name --json --workspaces --include-workspace-root=false --global=false) || return 1
+        projects=$(printf '%s\n' "$inventory" "$declared" | jq -ers --arg root "$repo" '
+            def path: type == "string" and length > 0 and (test("[[:cntrl:]]") | not) and
+                (split("/") | all(.[]; . != "" and . != "." and . != ".." and . != "node_modules"));
+            if length == 2 and (.[1] | type == "object") and
+                all(.[1] | to_entries[]; .key == .value) and
+                ([.[0][].name] | sort) == (.[1] | keys | sort) and
+                (.[0] | type == "array" and length > 0 and all(.[];
+                (.location | path) and .path == ($root + "/" + .location) and .realpath == .path and
+                (.name | type == "string" and length > 0)) and
+                (map(.location) | length == (unique | length)) and (map(.name) | length == (unique | length)))
+            then ["."] + (.[0] | map(.location) | sort) | .[]
+            else error("Invalid npm workspace inventory") end') || return 1
+    fi
     while IFS= read -r project; do
         path="$repo/$project"; file="$project/package.json"
         [[ "$project" != . ]] || { path="$repo"; file=package.json; }
@@ -1325,16 +1328,18 @@ _dep_update_npm_workspace_inputs() {
         'input as $manifests | input as $hashes | {manifests:$manifests,file_hashes:$hashes,lockfile_path:$lock,lock:input}'
 }
 
-dep_update_npm_workspace_snapshot() {
-    local repo="$1" request="$2" name inputs native after state
+dep_update_npm_lock_snapshot() {
+    local repo="$1" request="$2" workspaces="${3:-true}" name inputs native after state
+    local -a selection=(--workspaces=false)
+    [[ "$workspaces" != true ]] || selection=(--workspaces --include-workspace-root)
     name=$(run_with_input "$request" jq -r '.name // ""') || return 3
-    if ! inputs=$(_dep_update_npm_workspace_inputs "$repo"); then
-        _dep_update_evidence_error npm "$name" unsupported_update "npm workspaces require tracked member manifests, configuration and one shared root lock"
+    if ! inputs=$(_dep_update_npm_lock_inputs "$repo" true "$workspaces"); then
+        _dep_update_evidence_error npm "$name" unsupported_update "npm requires tracked manifests, configuration and a matching root lock"
         return 3
     fi
     if ! native=$(cd "$repo" && npm ls --package-lock-only --depth=0 --json --long --ignore-scripts \
-        --include=dev --include=optional --include=peer --workspaces --include-workspace-root --global=false); then
-        _dep_update_evidence_error npm "$name" manager_validation_failed "npm rejected the locked workspace dependency graph"
+        --include=dev --include=optional --include=peer "${selection[@]}" --global=false); then
+        _dep_update_evidence_error npm "$name" manager_validation_failed "npm rejected the locked dependency graph"
         return 3
     fi
     if ! state=$(printf '%s\n' "$inputs" "$native" | jq -cne --arg root "$repo" --argjson request "$request" '
@@ -1354,7 +1359,7 @@ dep_update_npm_workspace_snapshot() {
             (if $m.key == "." then "" else $m.key end) as $location |
             (if $m.key == "." then $native else $native.dependencies[$m.value.name] end) as $member |
             if declarations($m.value) != declarations($lock.packages[$location]) or
-                ($member | type) != "object" or $member.name != $m.value.name or
+                ($member | type) != "object" or ($m.value.name != null and $member.name != $m.value.name) or
                 ($m.key != "." and $lock.packages["node_modules/" + $m.value.name].resolved != $m.key)
             then error("Workspace manifest differs from its lock or native member") else . end |
             (declarations($m.value) | [.[] | keys[]] | unique[]) as $dep |
@@ -1400,7 +1405,7 @@ dep_update_npm_workspace_snapshot() {
         _dep_update_evidence_error npm "$name" unsupported_update "Cannot bind this dependency to one npm workspace importer and its native lock resolution"
         return 3
     fi
-    if ! after=$(_dep_update_npm_workspace_inputs "$repo") || [[ "$inputs" != "$after" ]]; then
+    if ! after=$(_dep_update_npm_lock_inputs "$repo" true "$workspaces") || [[ "$inputs" != "$after" ]]; then
         _dep_update_evidence_error npm "$name" validation_mutated_files "Native npm inspection changed the verified workspace inputs"
         return 3
     fi
@@ -2104,7 +2109,7 @@ dep_update_snapshot() {
         yarn) dep_update_yarn_snapshot "$repo" "$request"; return $? ;;
         npm)
             if jq -e '.workspaces != null' "$repo/package.json" >/dev/null; then
-                dep_update_npm_workspace_snapshot "$repo" "$request"
+                dep_update_npm_lock_snapshot "$repo" "$request"
                 return "$?"
             fi
             if ! lock_path=$(_dep_update_npm_lock_path "$repo"); then
@@ -2511,7 +2516,7 @@ dep_update_verify_installed() {
                     _dep_update_evidence_error npm "$name" installed_version_mismatch "The npm workspace package does not contain its locked name and version"
                     return 3
                 fi
-                if ! installed_inputs=$(_dep_update_npm_workspace_inputs "$repo") ||
+                if ! installed_inputs=$(_dep_update_npm_lock_inputs "$repo") ||
                    ! printf '%s\n' "$snapshot" "$installed_inputs" | jq -ne 'input as $before | input as $after | $before.file_hashes == $after.file_hashes' >/dev/null ||
                    ! workspace_native=$(cd "$repo" && npm ls --depth=0 --json --long --ignore-scripts \
                         --include=dev --include=optional --include=peer --workspaces --include-workspace-root --global=false) ||
@@ -2672,17 +2677,17 @@ _dep_scan_error() {
 }
 
 # npm outdated inspects installed packages and silently omits some registry
-# errors. Workspace updates instead query every external direct locked name;
+# errors. Lock-backed projects query every external direct locked name;
 # a missing or failed query invalidates the scan, including a partial result.
-_dep_scan_npm_workspaces() {
-    local repo="$1" graph names name output latest older selector versions='{}'
+_dep_scan_npm_locked() {
+    local repo="$1" workspaces="$2" graph names name output latest older selector versions='{}'
     repo=$(cd "$repo" && pwd -P) || return 3
     if ! command -v npm >/dev/null; then
         _dep_scan_error npm missing_tool "npm is not installed"
         return 3
     fi
-    if ! graph=$(dep_update_npm_workspace_snapshot "$repo" null); then
-        _dep_scan_error npm unsupported_scan "Cannot inspect the tracked npm workspace manifests and shared lock"
+    if ! graph=$(dep_update_npm_lock_snapshot "$repo" null "$workspaces"); then
+        _dep_scan_error npm unsupported_scan "Cannot verify the npm manifests against the tracked lock"
         return 3
     fi
     names=$(run_with_input "$graph" jq -er '[.dependencies[].name] | unique | .[]' ) || {
@@ -3016,9 +3021,15 @@ _check_outdated_for_manager() {
                 return 3
             fi
             if jq -e '.workspaces != null' "$repo_path/package.json" >/dev/null; then
-                _dep_scan_npm_workspaces "$repo_path"
+                _dep_scan_npm_locked "$repo_path" true
                 return "$?"
             fi
+            if [[ -e "$repo_path/package-lock.json" || -L "$repo_path/package-lock.json" ||
+                  -e "$repo_path/npm-shrinkwrap.json" || -L "$repo_path/npm-shrinkwrap.json" ]]; then
+                _dep_scan_npm_locked "$repo_path" false
+                return "$?"
+            fi
+            # Keep installed-tree previews available for manifest-only projects.
             tool=npm
             scan_command=(npm outdated --json)
             # Workspace duplicates may be arrays; an uninstalled package may
@@ -5241,7 +5252,7 @@ dep_update_repo_matches() {
         if jq -e '.workspaces != null' "$path/package.json" >/dev/null; then
             [[ "$inspection_deadline" =~ ^[0-9]+$ && -d "$inspection_dir" ]] || return 1
             run_inherited_ai_deadline "$inspection_deadline" "$inspection_dir/npm-layout.json" "$inspection_dir/npm-layout.stderr" \
-                _dep_update_npm_workspace_inputs "$path" || return "$?"
+                _dep_update_npm_lock_inputs "$path" || return "$?"
         fi
     fi
     [[ "$(git -C "$path" rev-parse --verify HEAD)" == "$head" ]] || return 1
@@ -5618,7 +5629,7 @@ run_dep_update_transactions() {
         elif jq -e '.workspaces != null' "$repo/package.json" >/dev/null; then
             operation_exit=0
             run_inherited_ai_deadline "$deadline" "$evidence/npm-inputs.json" "$evidence/npm-inputs.stderr" \
-                _dep_update_npm_workspace_inputs "$repo" || operation_exit=$?
+                _dep_update_npm_lock_inputs "$repo" || operation_exit=$?
             if [[ "$operation_exit" -ne 0 ]]; then
                 error='The original npm workspace inputs must be tracked and reproducible in the isolated clone'
                 error_code=unsupported_update

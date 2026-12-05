@@ -57,7 +57,7 @@ extract_function() {
 
 source <(extract_function "detect_package_managers" "$PROJECT_DIR/ru")
 for scan_function in _resolve_node_manager _dep_scan_pnpm _dep_scan_yarn_classic _dep_scan_error _dep_scan_pip_pins _check_outdated_for_manager check_outdated_deps \
-    _dep_scan_npm_workspaces _dep_update_npm_lock_path _dep_update_npm_workspace_inputs dep_update_npm_workspace_snapshot _dep_update_evidence_error \
+    _dep_scan_npm_locked _dep_update_npm_lock_path _dep_update_npm_lock_inputs dep_update_npm_lock_snapshot _dep_update_evidence_error \
     cmd_dep_update _dep_update_skipped_json _dep_update_timeout_json supervise_ai_deadline _filter_outdated_deps _filter_major_updates \
     validate_ai_session_result detect_test_command detect_dep_update_test_command run_test_gate \
     dep_update_pip_code _dep_update_evidence_file; do
