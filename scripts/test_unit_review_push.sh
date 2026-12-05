@@ -150,11 +150,16 @@ test_committed_patch_uses_review_mapping() {
     local wt_path="$RU_STATE_DIR/worktrees/$REVIEW_RUN_ID/owner_repo"
     local mapping="$RU_STATE_DIR/worktrees/$REVIEW_RUN_ID/mapping.json"
     local summary patch
+    # A binary-only follow-up must be inspectable along with the source change.
+    printf 'first\000second\n' > "$wt_path/example.bin" || return 1
+    git -C "$wt_path" add example.bin || return 1
+    git -C "$wt_path" -c user.name=Review -c user.email=review@example.invalid commit -qm 'Binary candidate' || return 1
     printf 'uncommitted draft\n' >> "$wt_path/file.txt"
     summary=$(show_patch_summary "$wt_path" 100 "$wt_path/.ru/review-plan.json" owner/repo)
     assert_contains "$summary" "file.txt" "Committed stats are visible for a linked worktree"
     patch=$(show_review_candidate_diff owner/repo "$wt_path" patch) || return 1
-    assert_contains "$patch" "+reviewed change" "Patch includes the committed candidate"
+    assert_contains "$patch" "+reviewed change" "Patch includes the earlier committed candidate"
+    assert_contains "$patch" "GIT binary patch" "Full inspection contains the committed binary patch"
     assert_not_contains "$patch" "uncommitted draft" "Uncommitted edits are outside the displayed range"
 
     jq '.["owner/repo"].base_sha = .["owner/repo"].branch' "$mapping" > "$mapping.changed"

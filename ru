@@ -24678,7 +24678,7 @@ show_review_candidate_diff() {
         # Include intermediate changes even if a later commit reverts them.
         # Filter terminal controls in commit subjects and source lines.
         git --no-pager -C "$wt_path" log --reverse --topo-order --format='commit %H %s' \
-            --patch -m "${diff_options[@]}" "$base..$head" -- |
+            --patch --binary -m "${diff_options[@]}" "$base..$head" -- |
             LC_ALL=C tr '\000-\010\013-\037\177' '?'
     fi
 }
@@ -24843,7 +24843,7 @@ open_drilldown() {
 
         show_patch_summary "$wt_path" "$cols" "$plan_file" "$repo_id"
 
-        printf '\n  [a] Quick fix  [b] Alt fix  [c] %s  [f] Full patch  [v] View session  [ESC] Back\n' "$c_label"
+        printf '\n  [a] Quick fix  [b] Alt fix  [c] %s  [p] Full patch  [v] View session  [ESC] Back\n' "$c_label"
 
         local key
         key=$(read_keypress)
@@ -24874,7 +24874,7 @@ open_drilldown() {
                 fi
                 return $?
                 ;;
-            f)
+            p|P|f)
                 # Use the normal terminal so even an arbitrarily long patch is
                 # available in scrollback when the dashboard resumes.
                 exit_alt_screen
@@ -30359,17 +30359,17 @@ review_mapped_candidate() {
     wt_branch=$(git -C "$wt_real" symbolic-ref --short HEAD 2>/dev/null) || return 1
     base_ref_full=$(run_with_input "$mapping" jq -r '.base_ref_full // empty')
     base_sha=$(run_with_input "$mapping" jq -r '.base_sha // empty')
+    head_sha=$(git -C "$wt_real" rev-parse --verify HEAD) || return 1
     if [[ ! "$base_sha" =~ ^([0-9a-f]{40}|[0-9a-f]{64})$ ]] ||
        { [[ "$base_ref_full" != "$base_sha" ]] &&
          { ! git check-ref-format "$base_ref_full" >/dev/null 2>&1 ||
            [[ "$base_ref_full" != refs/heads/* && "$base_ref_full" != refs/tags/* ]]; }; } ||
        ! git -C "$wt_real" cat-file -e "${base_sha}^{commit}" 2>/dev/null ||
        [[ "$(git -C "$wt_real" rev-parse "${base_sha}^{commit}" 2>/dev/null)" != "$base_sha" ]] ||
-       ! git -C "$wt_real" merge-base --is-ancestor "$base_sha" HEAD; then
+       ! git -C "$wt_real" merge-base --is-ancestor "$base_sha" "$head_sha"; then
         log_error "Invalid or stale review base for $repo_id"
         return 1
     fi
-    head_sha=$(git -C "$wt_real" rev-parse HEAD) || return 1
     main_sha=$(git -C "$main_real" rev-parse --verify "${base_ref_full}^{commit}" 2>/dev/null) || return 1
     if [[ "$main_sha" != "$base_sha" && ( "$base_ref_full" != refs/heads/* || "$main_sha" != "$head_sha" ) ]]; then
         log_error "Base ref changed since review preparation for $repo_id"
