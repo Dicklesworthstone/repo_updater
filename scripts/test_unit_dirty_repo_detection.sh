@@ -415,6 +415,66 @@ test_conflicting_destinations_do_not_select_a_winner() {
     assert_equals '' "$result" "Neither conflicting identity is authorized for AI work"
 }
 
+test_physical_aliases_make_discovery_incomplete() {
+    local repo output rc=0
+    repo=$(create_test_repo "test-owner/aliased" staged)
+    ln -s "$repo" "$TEST_PROJECTS_DIR/alias" || return 1
+    add_repo_to_config 'test-owner/aliased'
+    add_repo_to_config 'test-owner/aliased as alias'
+    output=$(run_dirty_repos --selections) || rc=$?
+    assert_equals 3 "$rc" "Physical aliases of one worktree cannot schedule two providers" || return 1
+    assert_equals '' "$output" "No partial selection escapes an ambiguous scan"
+}
+
+# Change a real checkout at the tmux ownership probe, after discovery and
+# work capture, just before the worker would launch the selected provider.
+test_ai_sync_rechecks_selection_at_spawn() {
+    local mode repo output rc evidence marker
+    for mode in unchanged origin branch replacement; do
+        repo=$(create_test_repo "test-owner/$mode" staged) || return 1
+        add_repo_to_config "test-owner/$mode"
+        marker="$TEST_TEMP/$mode.spawn"
+        rc=0
+        output=$(
+            source "$TEST_TEMP/test_env.sh"
+            export RU_CONFIG_DIR="$TEST_CONFIG_DIR" PROJECTS_DIR="$TEST_PROJECTS_DIR" LAYOUT=flat
+            export TMPDIR="$TEST_TEMP" JSON_OUTPUT=true
+            ARGS=(--no-push --agent=codex "--include=$mode")
+            codex() { return 0; }
+            tmux() {
+                if [[ ! -e "$TEST_TEMP/$mode.probed" ]]; then
+                    case "$mode" in
+                        origin) git -C "$repo" remote set-url origin https://github.com/other/project.git || return 2 ;;
+                        branch) git -C "$repo" checkout -qb switched || return 2 ;;
+                        replacement)
+                            mv "$repo" "$TEST_TEMP/saved-checkout" || return 2
+                            cp -R "$TEST_TEMP/saved-checkout" "$repo" || return 2
+                            ;;
+                    esac
+                    touch "$TEST_TEMP/$mode.probed" || return 2
+                fi
+                return 1
+            }
+            ntm() {
+                if [[ "$1" == spawn ]]; then touch "$marker"; return 2; fi
+                return 0
+            }
+            cmd_ai_sync
+        ) || rc=$?
+        assert_equals 1 "$rc" "Controlled $mode session returns its failure" || return 1
+        [[ -f "$TEST_TEMP/$mode.probed" ]] || return 1
+        if [[ "$mode" == unchanged ]]; then
+            [[ -f "$marker" ]] || { echo "Unchanged checkout did not reach provider startup" >&2; return 1; }
+        else
+            [[ ! -e "$marker" ]] || { echo "$mode drift reached provider startup" >&2; return 1; }
+            evidence=$(printf '%s\n' "$output" | jq -er '.repos[0].evidence_dir') || return 1
+            grep -Fq 'Selected checkout, origin or ref changed' "$evidence/workflow.stderr" || return 1
+        fi
+        # Each iteration gets its own configured fleet, including after drift.
+        : > "$TEST_CONFIG_DIR/repos.d/test.txt"
+    done
+}
+
 test_git_status_failure_is_not_clean() {
     local repo result rc args real_git
     repo=$(create_test_repo "test-owner/unreadable" staged)
@@ -557,6 +617,8 @@ TESTS=(
     test_mismatched_origin_is_an_incomplete_scan
     test_configured_pin_must_match
     test_conflicting_destinations_do_not_select_a_winner
+    test_physical_aliases_make_discovery_incomplete
+    test_ai_sync_rechecks_selection_at_spawn
     test_git_status_failure_is_not_clean
 
     # Return value

@@ -2954,12 +2954,15 @@ An idle or disappearing session does not prove that work succeeded. Each result 
 
 After a rejected or interrupted push, run `ru ai-sync --retry-push=EVIDENCE_DIR`
 using the original result's `evidence_dir`. RU rechecks the saved branch, exact
-commit, original file contents and publication destination, then retries the
-push with a fresh `--timeout` budget. Recovery requires the recorded clean
-checkout, and changed work or a changed receiver stops the attempt. The command
+commit, original file contents, configured origin and publication destination,
+then retries the push with a fresh `--timeout` budget. Recovery requires the
+same clean checkout. Replacing it with another clone or changing its fetch
+origin stops recovery even when the push URL still points to the same receiver. The command
 also accepts `--dry-run` and `--json`. Each retry retains its own diagnostics
 inside the original evidence directory. This recovery is available for runs
-that saved `publication-recovery.json` before their first publication attempt.
+that saved a version 2 `publication-recovery.json` before their first publication
+attempt. Version 1 receipts lack checkout identity. For those runs, verify the
+saved commit, branch and receiver manually before publishing.
 
 Before starting the agent, ru retains the original index and raw dirty files. AI sync asks the agent to commit existing work without editing it, so ru checks that the final Git tree matches the original working snapshot, including additions, deletions, renames and file modes. A single commit of the working version is valid for partially staged files; the original staged version remains recovery evidence. Discarded, rewritten, subsequently reverted or additional unrequested changes fail validation, retain useful local commits and snapshots, and block host publication. Dependency updates retain the same recovery snapshots but use an editing policy, which does not claim original-content preservation.
 

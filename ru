@@ -3427,12 +3427,54 @@ validate_configured_checkout() {
     fi
 }
 
+# Carry the discovered checkout through the provider and publication phases.
+# The Git directory distinguishes linked worktrees; device/inode also catches
+# replacing a checkout in place with another clone of the same origin.
+ai_sync_checkout_selection() {
+    local path="$1" url="$2" requested_ref="$3" root git_dir ref nodes origin effective identity
+    [[ "$path" == /* ]] || path="$(pwd -P)/$path"
+    if [[ -n "$url" ]]; then
+        validate_configured_checkout "$path" "$url" "$requested_ref" || return 1
+        root=$(cd -- "$path" && pwd -P) || return 1
+    else
+        # Direct session callers can supply a worktree without a configured spec.
+        git_routing_environment_safe || return 1
+        root=$(agent_sweep_repo_root "$path") || return 1
+    fi
+    git_dir=$(agent_sweep_repo_git_dir "$root") || return 1
+    ref=$(git -C "$root" symbolic-ref --quiet HEAD) ||
+        ref=$(git -C "$root" rev-parse --verify HEAD) || return 1
+    nodes=$(_prune_identity_keys "$root" "$git_dir") || return 1
+    origin=$(git -C "$root" config --get-all remote.origin.url) || return 1
+    effective=$(git -C "$root" remote get-url --all origin) || return 1
+    identity=$(printf '%s\0' "$origin" "$effective" | git -C "$root" hash-object --stdin) || return 1
+    jq -cn --arg path "$path" --arg repo "$root" --arg git_dir "$git_dir" --arg url "$url" \
+        --arg pin "$requested_ref" --arg ref "$ref" --arg origin "$identity" \
+        --arg worktree_id "${nodes%$'\n'*}" --arg git_dir_id "${nodes#*$'\n'}" \
+        '{path:$path,repo:$repo,git_dir:$git_dir,expected_url:$url,requested_ref:$pin,ref:$ref,
+          origin_digest:$origin,worktree_id:$worktree_id,git_dir_id:$git_dir_id}'
+}
+
+ai_sync_selection_matches() {
+    local repo="$1" selection="$2" path url requested_ref current
+    path=$(run_with_input "$selection" jq -er '.path | strings | select(length > 0)') || return 1
+    url=$(run_with_input "$selection" jq -er '.expected_url | strings') || return 1
+    requested_ref=$(run_with_input "$selection" jq -er '.requested_ref | strings') || return 1
+    if [[ ! "$repo" -ef "$path" ]] ||
+       ! current=$(ai_sync_checkout_selection "$path" "$url" "$requested_ref") ||
+       ! run_with_input "$selection" jq -e --argjson current "$current" '. == $current' >/dev/null; then
+        log_error "Selected checkout, origin or ref changed: $path"
+        return 1
+    fi
+}
+
 # Get list of repos with uncommitted changes.
 # Usage: get_dirty_repos [--no-untracked] [--json]
 # Output: Newline-separated repo paths to stdout (or JSON array with --json)
 # Returns: 0 if any dirty repos found, 1 if all clean, 3 if scan is incomplete
 # Example: get_dirty_repos --json → [{"path":"/data/projects/foo","status":"dirty"}]
 get_dirty_repos() {
+    local selections=false
     local include_untracked="true"
     local json_output="false"
 
@@ -3445,6 +3487,10 @@ get_dirty_repos() {
                 ;;
             --json)
                 json_output="true"
+                shift
+                ;;
+            --selections)
+                selections=true
                 shift
                 ;;
             *)
@@ -3463,8 +3509,9 @@ get_dirty_repos() {
         log_error "Configured repository destinations conflict; dirty-repository scan is incomplete"
         return 3
     fi
-    local -a dirty_repos=()
-    local spec url branch custom_name local_path repo_id
+    local -a dirty_repos=() checkout_selections=()
+    local -A seen_roots=() seen_git_dirs=()
+    local spec url branch custom_name local_path repo_id git_dir nodes root_key git_key selection
 
     # Iterate through all configured repos
     for spec in ${configured_repos[@]+"${configured_repos[@]}"}; do
@@ -3487,7 +3534,22 @@ get_dirty_repos() {
             log_warn "get_dirty_repos: Not a git repo: $local_path"
             continue
         fi
-        validate_configured_checkout "$local_path" "$url" "$branch" || return 3
+        if [[ "$selections" == true ]]; then
+            selection=$(ai_sync_checkout_selection "$local_path" "$url" "$branch") || return 3
+            nodes=$(run_with_input "$selection" jq -er '.worktree_id, .git_dir_id') || return 3
+        else
+            validate_configured_checkout "$local_path" "$url" "$branch" || return 3
+            git_dir=$(agent_sweep_repo_git_dir "$local_path") || return 3
+            nodes=$(_prune_identity_keys "$local_path" "$git_dir") || return 3
+        fi
+        root_key=${nodes%$'\n'*}
+        git_key=${nodes#*$'\n'}
+        if [[ -n "${seen_roots[$root_key]:-}" || -n "${seen_git_dirs[$git_key]:-}" ]]; then
+            log_error "Multiple configured destinations select the same checkout: $local_path"
+            return 3
+        fi
+        seen_roots[$root_key]=1
+        seen_git_dirs[$git_key]=1
 
         # Check for dirty status using git plumbing
         local status_output
@@ -3505,13 +3567,22 @@ get_dirty_repos() {
             fi
         fi
 
+        if [[ "$selections" == true ]]; then
+            ai_sync_selection_matches "$local_path" "$selection" || return 3
+        fi
         if [[ -n "$status_output" ]]; then
             dirty_repos+=("$local_path")
+            if [[ "$selections" == true ]]; then checkout_selections+=("$selection"); fi
         fi
     done
 
-    # Output results
-    if [[ "$json_output" == "true" ]]; then
+    # Emit complete records only after the entire scan succeeds.
+    if [[ "$selections" == true ]]; then
+        local record
+        for record in ${checkout_selections[@]+"${checkout_selections[@]}"}; do
+            printf '%s\n' "$record"
+        done
+    elif [[ "$json_output" == "true" ]]; then
         if [[ ${#dirty_repos[@]} -eq 0 ]]; then
             echo "[]"
         else
@@ -3673,10 +3744,32 @@ capture_ai_session_work() {
     [[ "$status" == success ]]
 }
 
+# Both the first push and a recovery attempt run in an isolated deadline
+# worker. Keep its lock through receiver confirmation, including cancellation.
+acquire_ai_publication_lock() {
+    local repo="$1" git_dir lock lock_owner lock_cleanup
+    git_dir=$(agent_sweep_repo_git_dir "$repo") || return 1
+    lock="$git_dir/ru-ai-publication.lock"
+    [[ ! -L "$lock" && ! -L "$lock/owner" ]] || return 1
+    if [[ -f "$lock/owner" ]] && IFS= read -r lock_owner < "$lock/owner" &&
+       [[ "$lock_owner" =~ ^[1-9][0-9]*$ ]] && ! kill -0 "$lock_owner" 2>/dev/null; then
+        dir_lock_release "$lock" || return 1
+    fi
+    if ! dir_lock_acquire "$lock" 0; then
+        log_error "Another publisher owns this checkout"
+        return 1
+    fi
+    printf -v lock_cleanup 'dir_lock_release %q' "$lock"
+    # Capture the lock path before these locals leave scope.
+    # shellcheck disable=SC2064
+    trap "$lock_cleanup" EXIT
+}
+
 # Publish verified AI work through the same frozen receiver transport as sweeps.
 publish_ai_session_work() {
     local repo_path="$1" expected_head="$2" target="$3" target_ref remote destination remote_tip old_sha
-    local receivers='[]' receiver output exit_code
+    local selection="${4:-null}" receivers='[]' receiver output exit_code
+    if [[ "$selection" != null ]]; then ai_sync_selection_matches "$repo_path" "$selection" || return 1; fi
     target_ref=$(run_with_input "$target" jq -r '.ref') || return 1
     remote=$(run_with_input "$target" jq -r '.remote') || return 1
     [[ "$(get_commit_publication_target "$repo_path")" == "$target" ]] || return 1
@@ -3698,6 +3791,7 @@ publish_ai_session_work() {
     while IFS= read -r receiver; do
         destination=$(run_with_input "$receiver" jq -r '.url') || return 1
         old_sha=$(run_with_input "$receiver" jq -r '.sha') || return 1
+        if [[ "$selection" != null ]]; then ai_sync_selection_matches "$repo_path" "$selection" || return 1; fi
         if output=$(run_commit_publication_transport "$repo_path" "$remote" "$destination" push "$target_ref" "$expected_head" "$old_sha" 2>&1); then
             exit_code=0
         else
@@ -3715,14 +3809,15 @@ publish_ai_session_work() {
 # Retain publication intent before the first network mutation. This survives a
 # rejected push or a killed watchdog after the agent completed its local work.
 save_ai_sync_publication() {
-    local repo="$1" evidence="$2" work="$3" target="$4" git_dir receipt
+    local repo="$1" evidence="$2" work="$3" target="$4" selection="$5" git_dir receipt
     git_routing_environment_safe || return 1
     git_dir=$(agent_sweep_repo_git_dir "$repo") || return 1
-    receipt=$(printf '%s\n' "$work" "$target" | jq -cne --arg repo "$repo" --arg git_dir "$git_dir" '
+    ai_sync_selection_matches "$repo" "$selection" || return 1
+    receipt=$(printf '%s\n' "$work" "$target" | jq -cne --arg repo "$repo" --arg git_dir "$git_dir" --argjson checkout "$selection" '
         input as $work | input as $target |
         select($work.status == "success" and $work.requested_content_policy == "preserve" and
             $work.requested_content_verified == true and $work.requested_tree == $work.after_tree) |
-        {schema:1,repo:$repo,git_dir:$git_dir,work:$work,target:$target}') || return 1
+        {schema:2,repo:$repo,git_dir:$git_dir,work:$work,target:$target,checkout:$checkout}') || return 1
     [[ ! -e "$evidence/publication-recovery.json" && ! -L "$evidence/publication-recovery.json" ]] || return 1
     write_json_atomic "$evidence/publication-recovery.json" "$receipt"
 }
@@ -3730,30 +3825,21 @@ save_ai_sync_publication() {
 # This runs only inside the isolated deadline worker. Keep the lock owner at
 # that worker's PID so cancellation can reap it before a later retry.
 retry_ai_sync_publication_work() {
-    local receipt="$1" attempt="$2" dry_run="$3" repo head ref before requested tree target git_dir work lock changes lock_owner lock_cleanup
+    local receipt="$1" attempt="$2" dry_run="$3" repo head ref before requested tree target git_dir work changes selection
     repo=$(run_with_input "$receipt" jq -r '.repo') || return 1
     head=$(run_with_input "$receipt" jq -r '.work.after_head') || return 1
     ref=$(run_with_input "$receipt" jq -r '.work.after_ref') || return 1
     before=$(run_with_input "$receipt" jq -r '.work.before_head') || return 1
     requested=$(run_with_input "$receipt" jq -c '.work.requested_content') || return 1
     tree=$(run_with_input "$receipt" jq -r '.work.requested_tree') || return 1
+    selection=$(run_with_input "$receipt" jq -ce '.checkout') || return 1
     target=$(run_with_input "$receipt" jq -c '.target') || return 1
     git_routing_environment_safe || return 1
     [[ "$(agent_sweep_repo_root "$repo")" == "$repo" ]] || return 1
     git_dir=$(agent_sweep_repo_git_dir "$repo") || return 1
     [[ "$git_dir" == "$(run_with_input "$receipt" jq -r '.git_dir')" ]] || return 1
-    lock="$git_dir/ru-ai-publication.lock"
-    [[ ! -L "$lock" && ! -L "$lock/owner" ]] || return 1
-    if [[ -f "$lock/owner" ]] && IFS= read -r lock_owner < "$lock/owner" &&
-       [[ "$lock_owner" =~ ^[1-9][0-9]*$ ]] && ! kill -0 "$lock_owner" 2>/dev/null; then
-        dir_lock_release "$lock" || return 1
-    fi
-    if ! dir_lock_acquire "$lock" 0; then
-        log_error "Another publication retry owns this checkout"
-        return 1
-    fi
-    printf -v lock_cleanup 'dir_lock_release %q' "$lock"
-    trap "$lock_cleanup" EXIT
+    ai_sync_selection_matches "$repo" "$selection" || return 1
+    acquire_ai_publication_lock "$repo" || return 1
     dep_update_repo_matches "$repo" "$head" "$ref" || return 1
     agent_sweep_operation_in_progress "$git_dir" && return 1
     git -C "$repo" ls-files -v | LC_ALL=C awk '/^[a-zS] / { hidden=1 } END { exit hidden+0 }' || return 1
@@ -3766,9 +3852,10 @@ retry_ai_sync_publication_work() {
     work=$(capture_ai_session_work "$repo" "$before" "$ref" "$attempt" "$requested" preserve "$tree") || return 1
     printf '%s\n' "$work" > "$attempt/work.json" || return 1
     run_with_input "$work" jq -e --arg head "$head" '.status == "success" and .after_head == $head and .requested_content_verified' >/dev/null || return 1
+    ai_sync_selection_matches "$repo" "$selection" || return 1
     [[ "$dry_run" != true ]] || return 0
-    publish_ai_session_work "$repo" "$head" "$target" > "$attempt/publication.stdout" 2> "$attempt/publication.stderr" || return 1
-    dep_update_repo_matches "$repo" "$head" "$ref"
+    publish_ai_session_work "$repo" "$head" "$target" "$selection" > "$attempt/publication.stdout" 2> "$attempt/publication.stderr" || return 1
+    dep_update_repo_matches "$repo" "$head" "$ref" && ai_sync_selection_matches "$repo" "$selection"
 }
 
 # Retry one recorded AI sync publication without rediscovery or agent startup.
@@ -3787,7 +3874,9 @@ retry_ai_sync_publication() {
          ! receipt=$(jq -cse '
             def oid: type == "string" and test("^[0-9a-f]{40}([0-9a-f]{24})?$");
             select(length == 1) | .[0] |
-            select(.schema == 1 and (.repo | type == "string" and startswith("/")) and
+            select(.schema == 2 and (.checkout | type == "object") and .checkout.repo == .repo and
+                .checkout.git_dir == .git_dir and .checkout.ref == .work.after_ref and
+                (.repo | type == "string" and startswith("/")) and
                 (.git_dir | type == "string" and startswith("/")) and
                 .work.status == "success" and .work.requested_content_policy == "preserve" and
                 .work.requested_content_verified == true and .work.requested_tree == .work.after_tree and
@@ -3796,7 +3885,7 @@ retry_ai_sync_publication() {
                 .work.before_ref == .work.after_ref and (.work.requested_content | type == "array") and
                 (.target | type == "object") and (.target.urls | type == "array" and length > 0))
          ' "$evidence/publication-recovery.json"); then
-        error="No valid completed AI sync publication intent exists in the supplied evidence directory"
+        error="No valid checkout-bound AI sync publication intent exists in the supplied evidence directory. Older receipts require manual verification of the commit and receiver."
         receipt=null
     else
         evidence=$(cd "$evidence" && pwd -P) || return 3
@@ -4113,6 +4202,12 @@ run_ai_session_workflow() {
             '. + {status:"unverified",error_code:"unsafe_git_environment",error:"Inherited Git routing overrides prevent repository ownership verification"}' > "$artifact_dir/dependency.json" || return 2
         return 1
     fi
+    if [[ "$session_checkout_selection" == null && "$requested_content_policy" == preserve && "$no_push" == false ]]; then
+        session_checkout_selection=$(ai_sync_checkout_selection "$repo_path" "" "") || return 4
+    fi
+    if [[ "$session_checkout_selection" != null ]]; then
+        ai_sync_selection_matches "$repo_path" "$session_checkout_selection" || return 4
+    fi
     before_head=$(git -C "$repo_path" rev-parse --verify HEAD) || return 2
     printf '%s\n' "$before_head" > "$artifact_dir/before.head"
     before_ref=$(git -C "$repo_path" symbolic-ref --quiet HEAD) || return 2
@@ -4172,6 +4267,9 @@ run_ai_session_workflow() {
     [[ "$existing_exit" -eq 1 ]] || { log_error "Unique NTM session name is already occupied or could not be checked"; return 4; }
     local -a spawn_args=(spawn "$repo_name" "--label=$session_label" "$agent_flag" --no-user --safety)
     local spawn_exit=0
+    if [[ "$session_checkout_selection" != null ]]; then
+        ai_sync_selection_matches "$repo_path" "$session_checkout_selection" || return 4
+    fi
     printf 'spawn\n' > "$artifact_dir/phase"
     printf '%s\n' "$session_name" > "$artifact_dir/session.started"
     log_info "Spawning $agent_type in $repo_path: $session_name"
@@ -4189,8 +4287,12 @@ run_ai_session_workflow() {
         elif [[ "$ready_exit" -eq 0 ]] && jq -es 'length == 1 and .[0].success == true' "$artifact_dir/ready.stdout" >/dev/null; then
             printf 'send\n' > "$artifact_dir/phase"
             local send_exit=0
-            ntm --robot-send="$session_name" --type="$agent_type" --msg-file=- < "$artifact_dir/prompt.txt" \
-                > "$artifact_dir/send.stdout" 2> "$artifact_dir/send.stderr" || send_exit=$?
+            if [[ "$session_checkout_selection" != null ]] && ! ai_sync_selection_matches "$repo_path" "$session_checkout_selection"; then
+                send_exit=4
+            else
+                ntm --robot-send="$session_name" --type="$agent_type" --msg-file=- < "$artifact_dir/prompt.txt" \
+                    > "$artifact_dir/send.stdout" 2> "$artifact_dir/send.stderr" || send_exit=$?
+            fi
             if [[ "$send_exit" -eq 0 ]] && jq -es 'length == 1 and .[0].success == true' "$artifact_dir/send.stdout" >/dev/null; then
                 printf 'transition\n' > "$artifact_dir/phase"
                 ntm --robot-wait="$session_name" --condition=idle --wait-timeout="${timeout_seconds}s" --exit-on-error --transition \
@@ -4215,6 +4317,9 @@ run_ai_session_workflow() {
         '{required:$required,command:$command,status:(if $required then "not_started" else "not_requested" end)}') || return 2
     [[ "$no_push" == true ]] || publication_status=blocked
     printf 'inspection\n' > "$artifact_dir/phase"
+    if [[ "$session_checkout_selection" != null ]]; then
+        ai_sync_selection_matches "$repo_path" "$session_checkout_selection" || return 4
+    fi
     if [[ "$cleanup_status" != confirmed ]]; then
         work_json=$(jq -cen --arg before "$before_head" --arg before_ref "$before_ref" '{status:"failed",verified:false,error:"Owned-session cleanup is uncertain",before_head:$before,after_head:"",before_ref:$before_ref,after_ref:"",commits:[],remaining_paths:[],remaining_paths_verified:false}') || return 2
         work_exit=1
@@ -4297,14 +4402,16 @@ run_ai_session_workflow() {
         fi
         if [[ "$status" == success && "$no_push" == false ]]; then
             if [[ "$requested_content_policy" == preserve && "$dependency_request" == null ]] &&
-               ! save_ai_sync_publication "$repo_path" "$artifact_dir" "$work_json" "$publication_target"; then
+               ! save_ai_sync_publication "$repo_path" "$artifact_dir" "$work_json" "$publication_target" "$session_checkout_selection"; then
                 log_error "Could not retain verified AI sync publication intent"
                 return 2
             fi
             printf 'publication\n' > "$artifact_dir/phase"
             printf 'started\n' > "$artifact_dir/publication.started"
             publication_status=failed
-            if publish_ai_session_work "$repo_path" "$(run_with_input "$work_json" jq -r '.after_head')" "$publication_target" > "$artifact_dir/publication.stdout" 2> "$artifact_dir/publication.stderr"; then
+            if { acquire_ai_publication_lock "$repo_path" &&
+                 publish_ai_session_work "$repo_path" "$(run_with_input "$work_json" jq -r '.after_head')" "$publication_target" "$session_checkout_selection"; } \
+                    > "$artifact_dir/publication.stdout" 2> "$artifact_dir/publication.stderr"; then
                 publication_status=success
                 printf 'confirmed\n' > "$artifact_dir/publication.confirmed"
             else status=failed; result_exit=1; error='Requested publication failed; verified local commits are retained'; fi
@@ -4352,7 +4459,7 @@ spawn_ai_session() {
     local no_push=true
     local requested_content_policy=edit
     local session_test_command="" session_tests_requested=false
-    local session_dependency_request=null
+    local session_dependency_request=null session_checkout_selection=null
     local repo_name="" repo_parent="" artifact_dir="" session_label="" session_name="" resolved_repo=""
 
     # Parse arguments
@@ -4385,6 +4492,10 @@ spawn_ai_session() {
             --test-command=*)
                 session_test_command="${1#*=}"
                 session_tests_requested=true
+                shift
+                ;;
+            --checkout-selection=*)
+                session_checkout_selection="${1#*=}"
                 shift
                 ;;
             --dependency-request=*)
@@ -4971,7 +5082,7 @@ cmd_ai_sync() {
     [[ "$include_untracked" == "false" ]] && dirty_args="--no-untracked"
 
     local dirty_repos_rc=0
-    dirty_repos_output=$(get_dirty_repos $dirty_args) || dirty_repos_rc=$?
+    dirty_repos_output=$(get_dirty_repos --selections $dirty_args) || dirty_repos_rc=$?
     if [[ "$dirty_repos_rc" -gt 1 ]]; then
         log_error "Could not complete the dirty-repository scan; ai-sync was not started"
         return 3
@@ -4983,9 +5094,12 @@ cmd_ai_sync() {
 
     # Convert to array
     local -a dirty_repos=()
-    local repo_dir_name repo_owner_name
-    while IFS= read -r repo_path; do
-        [[ -z "$repo_path" ]] && continue
+    local -A selected_checkouts=()
+    local repo_dir_name repo_owner_name repo_path selection relative_prefix=""
+    [[ "$PROJECTS_DIR" == /* ]] || relative_prefix="$(pwd -P)/"
+    while IFS= read -r selection; do
+        repo_path=$(run_with_input "$selection" jq -er '.path | strings | select(length > 0)') || return 3
+        repo_path=${repo_path#"$relative_prefix"}
         repo_dir_name="${repo_path##*/}"
         repo_owner_name="${repo_path%/*}"
         repo_owner_name="${repo_owner_name##*/}/$repo_dir_name"
@@ -5006,6 +5120,7 @@ cmd_ai_sync() {
         fi
 
         dirty_repos+=("$repo_path")
+        selected_checkouts["$repo_path"]="$selection"
     done < <(printf '%s\n' "$dirty_repos_output")
 
     if [[ ${#dirty_repos[@]} -eq 0 ]]; then
@@ -5068,7 +5183,8 @@ cmd_ai_sync() {
 
         # The transport and work result must agree with the actual exit code.
         local session_result exit_code=0 status=failed
-        local -a session_args=("--timeout=$timeout_seconds" "--agent=$agent_type" --preserve-requested-content)
+        local -a session_args=("--timeout=$timeout_seconds" "--agent=$agent_type" --preserve-requested-content
+            "--checkout-selection=${selected_checkouts[$repo_path]}")
         if [[ "$no_push" == true ]]; then session_args+=(--no-push); else session_args+=(--push); fi
         session_result=$(spawn_ai_session "$repo_path" "$prompt_file" "${session_args[@]}") || exit_code=$?
         if validate_ai_session_result "$session_result" "$exit_code" "$repo_path"; then

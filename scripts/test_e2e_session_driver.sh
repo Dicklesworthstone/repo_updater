@@ -901,6 +901,23 @@ test_ai_cli_host_publication_success_and_refusal() {
     done
 }
 
+test_ai_sync_first_push_respects_publication_lock() {
+    local env_root repo before lock rc=0 evidence
+    env_root=$(create_ai_cli_fixture ai-sync) || return 1
+    repo="$env_root/projects/repo"
+    before=$(git -C "$repo" rev-parse HEAD) || return 1
+    lock="$repo/.git/ru-ai-publication.lock"
+    mkdir "$lock" || return 1
+    printf '%s\n' "$$" > "$lock/owner" || return 1
+    run_ai_cli_fixture "$env_root" ai-sync session_work false || rc=$?
+    assert_equals 1 "$rc" "First publication honors a live recovery lock"
+    evidence=$(jq -er '.data.repos[0].evidence_dir' "$env_root/cli.stdout") || return 1
+    assert_file_exists "$evidence/publication-recovery.json" "Lock contention retains completed work for retry"
+    assert_file_not_exists "$env_root/receiver.git/received-updates" "Contending first push never reaches the receiver"
+    assert_equals "$before" "$(git -C "$env_root/receiver.git" rev-parse main)" "Receiver branch remains at its original revision"
+    assert_equals "$$" "$(cat "$lock/owner")" "The first publisher leaves the live lock intact"
+}
+
 test_ai_sync_cli_retry_preserves_verified_work_and_destination() {
     local env_root repo before after evidence rc=0 calls updates preserved lock lock_owner
     env_root=$(create_ai_cli_fixture ai-sync) || return 1
@@ -915,6 +932,13 @@ test_ai_sync_cli_retry_preserves_verified_work_and_destination() {
     calls=$(git hash-object "$env_root/ntm.args") || return 1
     updates=$(git hash-object "$env_root/receiver.git/received-updates") || return 1
     preserved=$(git hash-object "$evidence/publication-recovery.json") || return 1
+
+    mkdir "$env_root/legacy-evidence" || return 1
+    jq 'del(.checkout) | .schema = 1' "$evidence/publication-recovery.json" > "$env_root/legacy-evidence/publication-recovery.json" || return 1
+    rc=0
+    run_ai_cli_fixture "$env_root" ai-sync session_work false "--retry-push=$env_root/legacy-evidence" || rc=$?
+    assert_equals 1 "$rc" "A legacy receipt cannot prove the identity of the checkout"
+    assert_equals "$updates" "$(git hash-object "$env_root/receiver.git/received-updates")" "An unbound legacy receipt never reaches the receiver"
 
     rc=0
     run_ai_cli_fixture "$env_root" ai-sync session_work false "--retry-push=$evidence" --dry-run || rc=$?
@@ -950,11 +974,21 @@ test_ai_sync_cli_retry_preserves_verified_work_and_destination() {
     assert_equals "$updates" "$(git hash-object "$env_root/receiver.git/received-updates")" "Dirty refusal never reaches the receiver"
     cp "$env_root/base.saved" "$repo/base.txt" || return 1
 
-    git -C "$repo" remote set-url origin "$env_root/changed-receiver.git" || return 1
+    # Changing only the fetch identity keeps the original push transport valid.
+    git -C "$repo" remote set-url --push origin "$env_root/receiver.git" || return 1
+    git -C "$repo" remote set-url origin https://github.com/other/repo.git || return 1
+    rc=0
+    run_ai_cli_fixture "$env_root" ai-sync session_work false "--retry-push=$evidence" || rc=$?
+    assert_equals 1 "$rc" "A changed origin cannot inherit authorization through an unchanged push URL"
+    assert_equals "$before" "$(git -C "$env_root/receiver.git" rev-parse main)" "Origin drift cannot publish the saved revision"
+    assert_equals "$updates" "$(git hash-object "$env_root/receiver.git/received-updates")" "The receiver hook never ran for the changed origin"
+    git -C "$repo" remote set-url origin https://github.com/owner/repo.git || return 1
+
+    git -C "$repo" remote set-url --push origin "$env_root/changed-receiver.git" || return 1
     rc=0
     run_ai_cli_fixture "$env_root" ai-sync session_work false "--retry-push=$evidence" || rc=$?
     assert_equals 1 "$rc" "A changed publication destination cannot inherit prior authorization"
-    git -C "$repo" remote set-url origin "$env_root/receiver.git" || return 1
+    git -C "$repo" remote set-url --push origin "$env_root/receiver.git" || return 1
 
     git -C "$repo" switch -q -c later-work || return 1
     git -C "$repo" commit -qm 'Later unrelated work' --allow-empty || return 1
@@ -1295,6 +1329,7 @@ run_test test_dep_update_cli_common_results
 run_test test_dep_update_cli_native_pnpm
 run_test test_dep_update_cli_pnpm_refuses_ignored_inputs
 run_test test_ai_cli_host_publication_success_and_refusal
+run_test test_ai_sync_first_push_respects_publication_lock
 run_test test_ai_sync_cli_retry_preserves_verified_work_and_destination
 run_test test_ai_sync_cli_retry_interrupts_owned_publication
 run_test test_ai_sync_cli_retry_deadline_stops_owned_publication
