@@ -1313,7 +1313,7 @@ proc = subprocess.Popen(
 os.close(slave_fd)
 
 buf = bytearray()
-def wait_for(needle, timeout=15):
+def wait_for(needle, timeout=15, start=0):
     deadline = time.time() + timeout
     while time.time() < deadline:
         r, _, _ = select.select([master_fd], [], [], 0.1)
@@ -1325,13 +1325,24 @@ def wait_for(needle, timeout=15):
                 buf.extend(chunk)
             except OSError:
                 break
-        if needle.encode() in buf:
+        if buf.find(needle.encode(), start) != -1:
             return True
     return False
 
 try:
   assert wait_for("SUMMARY", 15), "dashboard did not render SUMMARY"
   os.write(master_fd, action_key.encode())
+  if action_key == "f":
+      assert wait_for("Choose [1-3]"), "expected repository picker for two saved plans"
+      os.write(master_fd, b"1\n")
+      assert wait_for("Press any key to return"), "patch view did not open"
+      assert b"+candidate fix" in buf, "selected linked worktree's patch is missing"
+      assert b"Approve this plan" not in buf, "inspection must not grant or request approval"
+      resume_offset = len(buf)
+      os.write(master_fd, b"x")
+      assert wait_for("SUMMARY", start=resume_offset), "dashboard did not resume after inspection"
+      os.write(master_fd, b"q")
+      sys.exit(proc.wait(timeout=15))
   if approval_reply == "excluded":
       assert wait_for(expected_status), f"expected selection result {expected_status!r}"
       assert b"Approve this plan" not in buf, "out-of-scope repository prompted for approval"
@@ -1361,6 +1372,21 @@ finally:
   with open(out_log, "wb") as f:
       f.write(buf)
 PYEND
+
+    # Even with zero pending questions the operator can inspect a completed
+    # candidate among multiple mapped plans without applying it. The second
+    # mapping points to an unavailable checkout with a retained plan artifact.
+    local stale_path="$E2E_TEMP_DIR/old-checkout" inspect_rc=0
+    mkdir -p "$stale_path/.ru"
+    cp "$wt_path/.ru/review-plan.json" "$stale_path/.ru/"
+    cp "$mapping_file" "$E2E_TEMP_DIR/original-mapping.json"
+    jq --arg path "$stale_path" '.["owner/zzz-old"] = {worktree_path:$path}' "$mapping_file" > "$mapping_file.tmp"
+    mv "$mapping_file.tmp" "$mapping_file"
+    python3 "$pty_apply" "$E2E_RU_SCRIPT" "$RU_STATE_DIR" f "" "" "$E2E_LOG_DIR/inspect.txt" || inspect_rc=$?
+    mv "$E2E_TEMP_DIR/original-mapping.json" "$mapping_file"
+    assert_equals 0 "$inspect_rc" "dashboard inspects the selected plan with no pending questions"
+    assert_file_not_exists "$wt_path/.ru/review-approval.json" "read-only inspection creates no approval receipt"
+    assert_equals "$base_head" "$(git -C "$bare_path" rev-parse refs/heads/main)" "read-only inspection leaves the receiver unchanged"
 
     local excluded_rc=0
     python3 "$pty_apply" "$E2E_RU_SCRIPT" "$RU_STATE_DIR" a excluded "no completed review plans ready" \

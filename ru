@@ -24444,17 +24444,17 @@ dashboard_prompt_choice() {
     fi
 
     if [[ "$GUM_AVAILABLE" == "true" ]]; then
-        exit_alt_screen
+        exit_alt_screen >&2
         local chosen
         chosen=$(gum choose --cursor="> " --header "$prompt" "${options[@]}" 2>/dev/null || true)
-        enter_alt_screen
+        enter_alt_screen >&2
         DASHBOARD_STATE[refresh_needed]="true"
         echo "$chosen"
         [[ -n "$chosen" ]]
         return $?
     fi
 
-    exit_alt_screen
+    exit_alt_screen >&2
     printf '%s\n' "$prompt" >&2
     local i=1
     local opt
@@ -24465,7 +24465,7 @@ dashboard_prompt_choice() {
     local choice=""
     printf 'Choose [1-%d]: ' "${#options[@]}" >&2
     IFS= read -r choice
-    enter_alt_screen
+    enter_alt_screen >&2
     DASHBOARD_STATE[refresh_needed]="true"
     if [[ "$choice" =~ ^[0-9]+$ ]] && [[ "$choice" -ge 1 && "$choice" -le "${#options[@]}" ]]; then
         echo "${options[$((choice - 1))]}"
@@ -24512,7 +24512,7 @@ render_help_overlay() {
     printf '%s%sHelp%s\n\n' "$DASH_BOLD" "$DASH_CYAN" "$DASH_RESET"
     printf 'Navigation: j/k or arrows, Tab switch panel, / search\n'
     printf 'Quick: [1-9] answer, Enter expand, d drill, s skip, S skip all\n'
-    printf 'Actions: z snooze, t template, a apply, b bulk apply safe\n'
+    printf 'Actions: f inspect a completed patch, z snooze, t template, a apply, b bulk apply safe\n'
     printf 'Control: p pause, r resume, h help, q quit, Esc cancel\n'
     printf '\nPress any key to return...\n'
     read_keypress
@@ -24698,6 +24698,17 @@ show_review_candidate_diff() {
             --patch --binary -m "${diff_options[@]}" "$base..$head" -- |
             LC_ALL=C tr '\000-\010\013-\037\177' '?'
     fi
+}
+
+dashboard_view_candidate_patch() {
+    # Show the full patch in normal terminal scrollback, even on small screens.
+    exit_alt_screen
+    if [[ -z "$2" ]] || ! show_review_candidate_diff "$1" "$2" patch; then
+        printf 'No verified candidate patch available.\n'
+    fi
+    printf '\nPress any key to return...\n'
+    read_keypress >/dev/null || true
+    enter_alt_screen
 }
 
 # Show the dashboard summary for the mapped candidate, including during planning.
@@ -24892,15 +24903,7 @@ open_drilldown() {
                 return $?
                 ;;
             p|P|f)
-                # Use the normal terminal so even an arbitrarily long patch is
-                # available in scrollback when the dashboard resumes.
-                exit_alt_screen
-                if [[ -z "$wt_path" ]] || ! show_review_candidate_diff "$repo_id" "$wt_path" patch; then
-                    printf 'No verified candidate patch available.\n'
-                fi
-                printf '\nPress any key to return...\n'
-                read_keypress >/dev/null || true
-                enter_alt_screen
+                dashboard_view_candidate_patch "$repo_id" "$wt_path"
                 ;;
             v)
                 view_session_output "$log_file"
@@ -25250,7 +25253,7 @@ render_footer() {
     draw_hline "$cols"
     printf '\n'
 
-    local shortcuts="[1-9] Answer [a] Apply [b] Bulk [p] Pause [r] Resume [d] Drill [s] Skip [z] Snooze [h] Help [q] Quit"
+    local shortcuts="[1-9] Answer [f] Full patch [a] Apply [b] Bulk [p] Pause [r] Resume [d] Drill [s] Skip [z] Snooze [h] Help [q] Quit"
     printf ' %s%s\n' "$shortcuts" "${DASH_RESET}"
 }
 
@@ -25342,6 +25345,7 @@ handle_dashboard_keypress() {
 
         # Actions
         d) echo "drill:$selected" ;;
+        f) echo "patch" ;;
         s) echo "skip:$selected" ;;
         S) echo "skip_all" ;;
         z) echo "snooze:$selected" ;;
@@ -25467,11 +25471,15 @@ dashboard_record_exit_code() {
     fi
 }
 
-dashboard_apply_selected() {
-    local run_id="$1"
+dashboard_selected_plan_action() {
+    local run_id="$1" action="$2" label="Apply" prompt="Select repository plan to apply"
+    if [[ "$action" == patch ]]; then
+        label="Full patch"
+        prompt="Select repository patch to inspect"
+    fi
     local resolved_run_id=""
     if ! resolved_run_id=$(dashboard_resolve_run_id "$run_id"); then
-        DASHBOARD_STATE[last_status_message]="Apply: no review run worktrees found"
+        DASHBOARD_STATE[last_status_message]="$label: no review run worktrees found"
         DASHBOARD_STATE[refresh_needed]="true"
         return 0
     fi
@@ -25480,7 +25488,7 @@ dashboard_apply_selected() {
     local selected repo_line="" selection_rc=0
     selected=$(dashboard_list_applicable_repos "$resolved_run_id") || selection_rc=$?
     if [[ "$selection_rc" -ne 0 ]]; then
-        DASHBOARD_STATE[last_status_message]="Apply failed: could not read selected repositories"
+        DASHBOARD_STATE[last_status_message]="$label failed: could not read selected repositories"
         dashboard_record_exit_code "$selection_rc"
         DASHBOARD_STATE[refresh_needed]="true"
         return "$selection_rc"
@@ -25490,7 +25498,7 @@ dashboard_apply_selected() {
     done < <(printf '%s\n' "$selected")
 
     if [[ ${#repos[@]} -eq 0 ]]; then
-        DASHBOARD_STATE[last_status_message]="Apply: no completed review plans ready"
+        DASHBOARD_STATE[last_status_message]="$label: no completed review plans ready"
         DASHBOARD_STATE[refresh_needed]="true"
         return 0
     fi
@@ -25499,9 +25507,9 @@ dashboard_apply_selected() {
     if [[ ${#repos[@]} -eq 1 ]]; then
         target_repo="${repos[0]}"
     else
-        target_repo=$(dashboard_prompt_choice "Select repository plan to apply" "${repos[@]}" "Cancel")
+        target_repo=$(dashboard_prompt_choice "$prompt" "${repos[@]}" "Cancel")
         if [[ -z "$target_repo" || "$target_repo" == "Cancel" ]]; then
-            DASHBOARD_STATE[last_status_message]="Apply cancelled"
+            DASHBOARD_STATE[last_status_message]="$label cancelled"
             DASHBOARD_STATE[refresh_needed]="true"
             return 0
         fi
@@ -25512,10 +25520,16 @@ dashboard_apply_selected() {
     local wt_path=""
     wt_path=$(jq -r --arg repo "$target_repo" ".[\$repo].worktree_path // \"\"" "$mapping_file" 2>/dev/null || echo "")
     if [[ -z "$wt_path" || ! -d "$wt_path" ]]; then
-        DASHBOARD_STATE[last_status_message]="Apply failed: worktree missing for $target_repo"
+        DASHBOARD_STATE[last_status_message]="$label failed: worktree missing for $target_repo"
         dashboard_record_exit_code 4
         DASHBOARD_STATE[refresh_needed]="true"
         return 4
+    fi
+
+    if [[ "$action" == patch ]]; then
+        REVIEW_RUN_ID="$resolved_run_id" dashboard_view_candidate_patch "$target_repo" "$wt_path"
+        DASHBOARD_STATE[refresh_needed]="true"
+        return 0
     fi
 
     # Leave alternate screen so real approval prompt and quality gate diagnostics are visible
@@ -25862,8 +25876,8 @@ run_dashboard() {
                     fi
                     DASHBOARD_STATE[refresh_needed]="true"
                     ;;
-                apply)
-                    dashboard_apply_selected "$run_id" || true
+                apply|patch)
+                    dashboard_selected_plan_action "$run_id" "$action" || true
                     ;;
                 bulk_apply)
                     dashboard_bulk_apply_safe "$run_id" || true

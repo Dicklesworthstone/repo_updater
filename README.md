@@ -2074,7 +2074,11 @@ merges before running gates or any GitHub action.
 
 `REVIEW_REQUIRE_APPROVAL=true` is enforced for application, including GitHub
 actions without code changes. Interactive `ru review --apply` displays the
-plan and asks for approval; the decision is saved in
+plan and the Git patch for each candidate commit before asking for approval.
+In `ru review --apply --dashboard`, press **f** to inspect a completed plan's
+patch independently, including when the question queue is empty. The **f**,
+**a** (apply), and **b** (bulk apply) actions honor repository selectors.
+The approval decision is saved in
 `.ru/review-approval.json` and bound to the plan content and candidate HEAD.
 Changing either requires fresh approval. `--push` does not grant approval.
 Approval fingerprints require `sha256sum` or `shasum` and use SHA-256.
