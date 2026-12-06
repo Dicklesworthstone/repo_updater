@@ -1015,23 +1015,33 @@ test_ai_sync_cli_retry_preserves_verified_work_and_destination() {
     assert_equals "$preserved" "$(git hash-object "$evidence/publication-recovery.json")" "Recovery preserves the original intent and records attempts separately"
 }
 
-assert_ai_sync_cli_retry_stops_owned_publication() {
-    local stop_mode="$1" env_root repo before after evidence rc=0 pid barrier deadline reached started elapsed
+assert_ai_sync_cli_stops_owned_publication() {
+    local stop_mode="$1" phase="${2:-retry}" env_root repo before after evidence rc=0 pid barrier deadline reached started elapsed
     local timeout=30 expected_exit=5 expected_status=interrupted
     if [[ "$stop_mode" == timeout ]]; then timeout=30; expected_exit=1; expected_status=timeout; fi
     env_root=$(create_ai_cli_fixture ai-sync) || return 1
     repo="$env_root/projects/repo"
     before=$(git -C "$repo" rev-parse HEAD) || return 1
-    run_ai_cli_fixture "$env_root" ai-sync session_work true || rc=$?
-    assert_equals 1 "$rc" "$stop_mode retry starts from a real rejected publication"
-    after=$(git -C "$repo" rev-parse HEAD) || return 1
-    evidence=$(jq -er '.data.repos[0].evidence_dir' "$env_root/cli.stdout") || return 1
+    local -a publication_args=()
+    if [[ "$phase" == retry ]]; then
+        run_ai_cli_fixture "$env_root" ai-sync session_work true || rc=$?
+        assert_equals 1 "$rc" "$stop_mode retry starts from a real rejected publication"
+        after=$(git -C "$repo" rev-parse HEAD) || return 1
+        evidence=$(jq -er '.data.repos[0].evidence_dir' "$env_root/cli.stdout") || return 1
+        publication_args=("--retry-push=$evidence")
+    else
+        git -C "$repo" worktree add -qb later "$env_root/projects/later" || return 1
+        printf 'Later work\n' > "$env_root/projects/later/pending.txt"
+        printf 'owner/repo@later as later\n' >> "$env_root/config/ru/repos.d/public.txt"
+    fi
     barrier="$env_root/push-barrier"
     started=$SECONDS
     env PATH="$env_root/controlled-bin:$E2E_ORIGINAL_PATH" CI=true RU_CHECK_UPDATES=false \
         RU_CONFIG_DIR="$env_root/config/ru" RU_STATE_DIR="$env_root/state/ru" \
         RU_PROJECTS_DIR="$env_root/projects" NTM_MOCK_PUSH_BARRIER="$barrier" \
-        bash "$E2E_RU_SCRIPT" ai-sync "--retry-push=$evidence" --timeout="$timeout" --json \
+        NTM_MOCK_SCENARIO=session_work NTM_MOCK_REPO="$repo" NTM_MOCK_STATE_FILE="$env_root/ntm.state" \
+        NTM_MOCK_LAST_PROMPT="$env_root/ntm.prompt" NTM_MOCK_ARGS_LOG="$env_root/ntm.args" NTM_MOCK_WORK_FILE=planned.txt \
+        bash "$E2E_RU_SCRIPT" ai-sync "${publication_args[@]}" --agent=codex --timeout="$timeout" --json \
         > "$env_root/retry.stdout" 2> "$env_root/retry.stderr" &
     pid=$!
     deadline=$((SECONDS + 15)); reached=false
@@ -1043,6 +1053,15 @@ assert_ai_sync_cli_retry_stops_owned_publication() {
     if [[ "$stop_mode" == interrupt ]]; then kill -TERM "$pid" 2>/dev/null || true; fi
     rc=0; wait "$pid" || rc=$?
     elapsed=$((SECONDS - started))
+    if [[ "$phase" == initial ]]; then
+        after=$(git -C "$repo" rev-parse HEAD) || return 1
+        assert_not_equals "$before" "$after" "Interrupted first publication retains the candidate commit"
+        evidence=$(jq -er '.data.repos[0].evidence_dir' "$env_root/retry.stdout") || return 1
+        assert_file_exists "$evidence/publication-recovery.json" "Interrupted first publication retains retry evidence"
+        assert_success "Interruption stops the fleet and reports its in-flight publication" jq -e \
+            '.data.total == 1 and .data.repos[0].publication.status == "uncertain"' "$env_root/retry.stdout"
+        assert_equals "$before" "$(git -C "$env_root/projects/later" rev-parse HEAD)" "The next dirty worktree was not committed"
+    fi
     assert_equals "$expected_exit" "$rc" "CLI $stop_mode returns the actual incomplete exit status"
     assert_success "CLI $stop_mode retains its typed structured result" jq -e -s \
         --arg status "$expected_status" --argjson code "$expected_exit" \
@@ -1062,11 +1081,15 @@ assert_ai_sync_cli_retry_stops_owned_publication() {
 }
 
 test_ai_sync_cli_retry_interrupts_owned_publication() {
-    assert_ai_sync_cli_retry_stops_owned_publication interrupt
+    assert_ai_sync_cli_stops_owned_publication interrupt
 }
 
 test_ai_sync_cli_retry_deadline_stops_owned_publication() {
-    assert_ai_sync_cli_retry_stops_owned_publication timeout
+    assert_ai_sync_cli_stops_owned_publication timeout
+}
+
+test_ai_sync_cli_interrupts_initial_publication() {
+    assert_ai_sync_cli_stops_owned_publication interrupt initial
 }
 
 test_ai_cli_dry_run_is_read_only() {
@@ -1331,6 +1354,7 @@ run_test test_dep_update_cli_pnpm_refuses_ignored_inputs
 run_test test_ai_cli_host_publication_success_and_refusal
 run_test test_ai_sync_first_push_respects_publication_lock
 run_test test_ai_sync_cli_retry_preserves_verified_work_and_destination
+run_test test_ai_sync_cli_interrupts_initial_publication
 run_test test_ai_sync_cli_retry_interrupts_owned_publication
 run_test test_ai_sync_cli_retry_deadline_stops_owned_publication
 run_test test_ai_cli_dry_run_is_read_only

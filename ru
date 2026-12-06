@@ -3866,7 +3866,6 @@ retry_ai_sync_publication_work() {
 retry_ai_sync_publication() {
     local evidence="$1" timeout="$2" dry_run="$3" started=$SECONDS receipt=null attempt="" work=null
     local status=failed code=1 operation_exit=0 error="" result publication=blocked
-    local previous_int previous_term retry_pid interrupted=false
     if ! command -v jq >/dev/null; then
         log_error "Publication recovery requires jq"
         return 3
@@ -3895,20 +3894,8 @@ retry_ai_sync_publication() {
         if ! attempt=$(mktemp -d "$evidence/publication-retry.XXXXXX"); then
             error="Could not retain publication retry diagnostics"
         else
-            previous_int=$(trap -p INT)
-            previous_term=$(trap -p TERM)
-            supervise_ai_deadline "$((started + timeout))" "$attempt/operation.stdout" "$attempt/operation.stderr" \
-                retry_ai_sync_publication_work "$receipt" "$attempt" "$dry_run" <&0 &
-            retry_pid=$!
-            trap 'interrupted=true; kill -TERM "$retry_pid" 2>/dev/null || true' INT TERM
-            wait "$retry_pid" || operation_exit=$?
-            if [[ "$interrupted" == true ]]; then
-                wait "$retry_pid" 2>/dev/null || true
-                operation_exit=143
-            fi
-            trap - INT TERM
-            [[ -z "$previous_int" ]] || eval "$previous_int"
-            [[ -z "$previous_term" ]] || eval "$previous_term"
+            run_interruptible_ai_deadline "$((started + timeout))" "$attempt/operation.stdout" "$attempt/operation.stderr" \
+                retry_ai_sync_publication_work "$receipt" "$attempt" "$dry_run" || operation_exit=$?
             if [[ -f "$attempt/work.json" ]]; then work=$(jq -c . "$attempt/work.json") || work=null; fi
             if [[ "$operation_exit" -eq 0 ]]; then
                 status=success; code=0; publication=success
@@ -4032,6 +4019,7 @@ validate_ai_session_result() {
                     $r.cleanup.status == "confirmed" and $r.publication.no_push == true
                  else true end) and
                 (if $r.publication.no_push then $r.publication.status == "not_requested" else $r.publication.status == "success" end)
+             elif $r.status == "interrupted" then $actual_exit == 5
              else $actual_exit != 0 and ($r.status == "failed" or $r.status == "timeout") end))
     ' >/dev/null
 }
@@ -4099,6 +4087,27 @@ run_inherited_ai_deadline() (
     supervise_ai_deadline "$@"
 )
 
+# Run from the shell that owns the CLI signal handlers. Forward cancellation
+# to the supervisor and wait for it to drain the entire worker process group.
+run_interruptible_ai_deadline() {
+    local supervisor="" cancelled=false rc=0 previous_int previous_term
+    previous_int=$(trap -p INT)
+    previous_term=$(trap -p TERM)
+    trap 'cancelled=true; if [[ -n "$supervisor" ]]; then kill -TERM "$supervisor" 2>/dev/null || true; fi' INT TERM
+    supervise_ai_deadline "$@" <&0 &
+    supervisor=$!
+    if [[ "$cancelled" == true ]]; then kill -TERM "$supervisor" 2>/dev/null || true; fi
+    wait "$supervisor" || rc=$?
+    if [[ "$cancelled" == true ]]; then
+        while kill -0 "$supervisor" 2>/dev/null; do wait "$supervisor" 2>/dev/null || true; done
+        rc=143
+    fi
+    trap - INT TERM
+    [[ -z "$previous_int" ]] || eval "$previous_int"
+    [[ -z "$previous_term" ]] || eval "$previous_term"
+    return "$rc"
+}
+
 # The asynchronous caller backgrounds this brace-body function directly, so
 # its PID owns the cancellation traps. Synchronous callers retain isolation
 # through run_inherited_ai_deadline's subshell.
@@ -4110,17 +4119,18 @@ supervise_ai_deadline() {
         : > "$error_file"
         return 124
     fi
+    local stop_exit=0
+    trap 'stop_exit=130' INT
+    trap 'stop_exit=143' TERM
     set -m
     # Reuse this absolute deadline for network operations too. A nested timeout
     # would create another process group outside this supervisor's ownership.
     ( set +m; local ai_session_worker_active=true; "$@" ) > "$output_file" 2> "$error_file" &
-    local ai_deadline_worker_pid="${!:-}" worker_exit=0 stop_exit=0 grace_deadline
+    local ai_deadline_worker_pid="${!:-}" worker_exit=0 grace_deadline
     # The asynchronous function PID is the supervisor, so its caller can
     # forward cancellation directly and wait until all owned work is drained.
     set +m
     [[ "$ai_deadline_worker_pid" =~ ^[1-9][0-9]*$ ]] || return 3
-    trap 'stop_exit=130' INT
-    trap 'stop_exit=143' TERM
     while kill -0 "$ai_deadline_worker_pid" 2>/dev/null; do
         if [[ "$stop_exit" -ne 0 ]]; then break; fi
         if (( SECONDS >= deadline )); then stop_exit=124; break; fi
@@ -4169,6 +4179,10 @@ incomplete_ai_session_result() {
     elif [[ -f "$artifact_dir/test.started" ]]; then
         tests_json=$(run_with_input "$tests_json" jq -c '.status="incomplete"') || return 2
     fi
+    local result_exit=1
+    if [[ "$operation_exit" == 130 || "$operation_exit" == 143 ]]; then
+        status=interrupted; result_exit=5; error='AI workflow interrupted'
+    fi
     [[ "$operation_exit" -ne 124 ]] || { status=timeout; transport=timeout; error='Whole-operation AI deadline expired'; }
     [[ "$no_push" != true ]] || publication=not_requested
     [[ ! -f "$artifact_dir/publication.started" ]] || publication=uncertain
@@ -4189,9 +4203,9 @@ incomplete_ai_session_result() {
     [[ "$cleanup_status" == confirmed || "$cleanup_status" == not_started ]] || error+='; owned-session cleanup remains uncertain'
     printf '%s\n' "$work" "$tests_json" "$dependency_json" | jq -cen --arg session "$session_name" --arg repo "$repo_path" --arg agent "$agent_type" --arg status "$status" --arg transport "$transport" \
         --arg error "$error" --arg evidence "$artifact_dir" --arg phase "$phase" --arg cleanup "$cleanup_status" --arg publication "$publication" \
-        --argjson operation_exit "$operation_exit" --argjson cleanup_exit "$cleanup_exit" --argjson no_push "$no_push" \
+        --argjson result_exit "$result_exit" --argjson operation_exit "$operation_exit" --argjson cleanup_exit "$cleanup_exit" --argjson no_push "$no_push" \
         --argjson seconds "$timeout_seconds" --argjson duration "$((SECONDS - ai_operation_entry))" \
-        'input as $work | input as $tests | input as $dependency | {schema_version:1,session:$session,repo:$repo,agent:$agent,status:$status,error:$error,exit_code:1,duration_seconds:$duration,transport:{status:$transport,exit_code:$operation_exit},work:$work,tests:$tests,dependency:$dependency,publication:{no_push:$no_push,status:$publication},cleanup:{status:$cleanup,exit_code:$cleanup_exit,budget_seconds:2},deadline:{seconds:$seconds,expired:($operation_exit==124),phase:$phase},evidence_dir:$evidence}'
+        'input as $work | input as $tests | input as $dependency | {schema_version:1,session:$session,repo:$repo,agent:$agent,status:$status,error:$error,exit_code:$result_exit,duration_seconds:$duration,transport:{status:$transport,exit_code:$operation_exit},work:$work,tests:$tests,dependency:$dependency,publication:{no_push:$no_push,status:$publication},cleanup:{status:$cleanup,exit_code:$cleanup_exit,budget_seconds:2},deadline:{seconds:$seconds,expired:($operation_exit==124),phase:$phase},evidence_dir:$evidence}'
 }
 
 run_ai_session_workflow() {
@@ -4625,7 +4639,7 @@ spawn_ai_session() {
     fi
 
     local operation_deadline=$((ai_operation_entry + timeout_seconds)) operation_exit=0 cleanup_exit=0 cleanup_status=not_started
-    run_inherited_ai_deadline "$operation_deadline" "$artifact_dir/result.stdout" "$artifact_dir/workflow.stderr" run_ai_session_workflow \
+    run_interruptible_ai_deadline "$operation_deadline" "$artifact_dir/result.stdout" "$artifact_dir/workflow.stderr" run_ai_session_workflow \
         2> "$artifact_dir/watchdog.stderr" || operation_exit=$?
     if [[ "$operation_exit" == 124 || "$operation_exit" == 130 || "$operation_exit" == 143 ]] ||
        ! jq -es 'length == 1 and .[0].schema_version == 1' "$artifact_dir/result.stdout" >/dev/null; then
@@ -4640,7 +4654,10 @@ spawn_ai_session() {
             fi
         fi
         incomplete_ai_session_result "$operation_exit" "$cleanup_status" "$cleanup_exit" > "$artifact_dir/final.json" || return 2
-        operation_exit=1
+        case "$operation_exit" in
+            130|143) operation_exit=5 ;;
+            *) operation_exit=1 ;;
+        esac
     else
         cp "$artifact_dir/result.stdout" "$artifact_dir/final.json" || return 2
     fi
@@ -5158,7 +5175,7 @@ cmd_ai_sync() {
     fi
 
     # Process each dirty repo
-    local succeeded=0
+    local exit_code=0 succeeded=0
     local failed=0
     local -a results=()
 
@@ -5185,11 +5202,18 @@ cmd_ai_sync() {
         fi
 
         # The transport and work result must agree with the actual exit code.
-        local session_result exit_code=0 status=failed
+        exit_code=0
+        local session_result status=failed
         local -a session_args=("--timeout=$timeout_seconds" "--agent=$agent_type" --preserve-requested-content
             "--checkout-selection=${selected_checkouts[$repo_path]}")
         if [[ "$no_push" == true ]]; then session_args+=(--no-push); else session_args+=(--push); fi
-        session_result=$(spawn_ai_session "$repo_path" "$prompt_file" "${session_args[@]}") || exit_code=$?
+        # Keep spawn in the dispatcher's shell so its signal handler can drain
+        # the supervised worker before the command reports an interruption.
+        local session_output
+        session_output=$(mktemp_file) || return 3
+        spawn_ai_session "$repo_path" "$prompt_file" "${session_args[@]}" > "$session_output" || exit_code=$?
+        session_result=$(<"$session_output")
+        rm -f -- "$session_output"
         if validate_ai_session_result "$session_result" "$exit_code" "$repo_path"; then
             status=$(run_with_input "$session_result" jq -r '.status') || status=failed
         else
@@ -5206,6 +5230,7 @@ cmd_ai_sync() {
             log_error "Failed: $repo_name ($status)"
             ((failed++))
             results+=("$session_result")
+            [[ "$exit_code" != 5 ]] || break
         fi
     done
 
@@ -5225,6 +5250,7 @@ cmd_ai_sync() {
     fi
 
     # Exit code based on results
+    [[ "$exit_code" != 5 ]] || return 5
     if [[ $failed -gt 0 ]]; then
         return 1
     fi
@@ -5582,7 +5608,6 @@ retry_dep_update_publication_work() {
 retry_dep_update_publication() {
     local evidence="$1" timeout="$2" dry_run="$3" started=$SECONDS receipt=null attempt=""
     local status=failed code=1 operation_exit=0 error="" result publication=blocked
-    local previous_int previous_term retry_pid interrupted=false
     if ! command -v jq >/dev/null; then
         log_error "Dependency publication recovery requires jq"
         return 3
@@ -5598,20 +5623,8 @@ retry_dep_update_publication() {
     elif ! attempt=$(mktemp -d "$evidence/publication-retry.XXXXXX"); then
         error="Could not retain dependency publication retry diagnostics"
     else
-        previous_int=$(trap -p INT)
-        previous_term=$(trap -p TERM)
-        supervise_ai_deadline "$((started + timeout))" "$attempt/operation.stdout" "$attempt/operation.stderr" \
-            retry_dep_update_publication_work "$receipt" "$attempt" "$dry_run" <&0 &
-        retry_pid=$!
-        trap 'interrupted=true; kill -TERM "$retry_pid" 2>/dev/null || true' INT TERM
-        wait "$retry_pid" || operation_exit=$?
-        if [[ "$interrupted" == true ]]; then
-            wait "$retry_pid" 2>/dev/null || true
-            operation_exit=143
-        fi
-        trap - INT TERM
-        [[ -z "$previous_int" ]] || eval "$previous_int"
-        [[ -z "$previous_term" ]] || eval "$previous_term"
+        run_interruptible_ai_deadline "$((started + timeout))" "$attempt/operation.stdout" "$attempt/operation.stderr" \
+            retry_dep_update_publication_work "$receipt" "$attempt" "$dry_run" || operation_exit=$?
         if [[ "$operation_exit" -eq 0 ]]; then
             status=success; code=0; publication=success
             if [[ "$dry_run" == true ]]; then status=pending; publication=not_requested; fi
