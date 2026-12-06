@@ -662,7 +662,7 @@ test_sync_native_clone_transports() {
         git config --file "$config" --add "url.$remote.insteadOf" "$url"
     done
     mkdir -p "$no_gh"
-    for tool in bash git jq env dirname basename mkdir mktemp date cat cksum sort cut wc head tail tr grep sed awk mv cp rm rmdir sleep timeout id chmod touch uname; do
+    for tool in bash git jq env dirname basename mkdir mktemp date cat cksum sort cut wc head tail tr grep sed awk mv cp rm rmdir sleep timeout id chmod touch uname stat; do
         local exe
         exe=$(type -P "$tool") && ln -s "$exe" "$no_gh/$tool"
     done
@@ -696,6 +696,57 @@ MOCK_GH
     done
     assert_equals 1 "$(wc -l < "$E2E_LOG_DIR/gh_calls.log" | tr -d ' ')" "Explicit non-GitHub transports bypass gh"
     e2e_preserve_on_failure
+    e2e_cleanup
+}
+
+test_custom_ports_select_distinct_services() {
+    sync_test_setup
+    create_test_remote one tool 1
+    create_test_remote two tool 2
+    local a=ssh://git@forge.example:2222/team/tool b=https://forge.example:8443/team/tool
+    local first="${REMOTE_REGISTRY[one/tool]}" second="${REMOTE_REGISTRY[two/tool]}"
+    local -x GIT_CONFIG_GLOBAL="$E2E_TEMP_DIR/port-gitconfig" GIT_ALLOW_PROTOCOL=file RU_LAYOUT=full
+    git config --file "$GIT_CONFIG_GLOBAL" "url.$first.insteadOf" "$a"
+    git config --file "$GIT_CONFIG_GLOBAL" "url.$second.insteadOf" "$b"
+    configure_ru_repos "$a" "$b"
+    local list="$XDG_CONFIG_HOME/ru/repos.d/public.txt" clone="$RU_PROJECTS_DIR/forge.example/team/tool"
+    local report rc=0 old_sha
+    run_ru_sync -j2 --json
+    assert_equals 2 "$RU_EXIT_CODE" "Different services at the same legacy full-layout path are a collision"
+    assert_equals forge.example:8443/team/tool "$(jq -r '.data.repos[] | select(.status=="collision") | .name' <<< "$RU_STDOUT")" "Sync identifies the conflicting service port"
+    old_sha=$(git -C "$first" rev-parse HEAD)
+    assert_equals "$old_sha" "$(git -C "$clone" rev-parse HEAD)" "First selected service owns the existing full-layout path"
+    report=$("$RU_SCRIPT" status --no-fetch --json 2>/dev/null) || rc=$?
+    assert_equals 2 "$rc" "Status also exposes the destination collision"
+    assert_equals "$a" "$(jq -r '.data.repos[] | select(.status=="collision") | .selected_spec' <<< "$report")" "Status names the selected remote"
+
+    printf '%s\n' "$b" > "$list"
+    add_commit_to_remote one/tool 'work available only on the other service'
+    run_ru_sync --restart --json
+    assert_equals 2 "$RU_EXIT_CODE" "Sync refuses the wrong-port checkout"
+    assert_equals mismatch "$(jq -r '.data.repos[0].status' <<< "$RU_STDOUT")" "Wrong-port refusal is a remote mismatch"
+    assert_equals "$old_sha" "$(git -C "$clone" rev-parse HEAD)" "Wrong-port sync did not advance the checkout"
+    rc=0
+    report=$("$RU_SCRIPT" status --fetch --json 2>/dev/null) || rc=$?
+    assert_equals 1 "$rc" "Status refuses a fetch from the wrong service"
+    assert_equals true "$(jq -r '.data.repos[0].mismatch' <<< "$report")" "Status marks the port mismatch"
+    printf '%s\n' ssh://git@forge.example:2200/team/tool > "$list"
+    report=$("$RU_SCRIPT" status --no-fetch --json 2>/dev/null) || return 1
+    assert_equals true "$(jq -r '.data.repos[0].mismatch' <<< "$report")" "Two SSH ports on one host also select different services"
+
+    printf '%s\n' "$a as first" "$b as second" > "$E2E_TEMP_DIR/ports.txt"
+    : > "$list"
+    "$RU_SCRIPT" import --public "$E2E_TEMP_DIR/ports.txt" >/dev/null 2>&1 || return 1
+    assert_file_contains "$list" "$a as first" "Import preserves the native SSH user, port and transport"
+    run_ru_sync --restart -j2 --json
+    assert_equals 0 "$RU_EXIT_CODE" "Distinct checkout names permit both services"
+    assert_equals "$(git -C "$first" rev-parse HEAD)" "$(git -C "$RU_PROJECTS_DIR/first" rev-parse HEAD)" "First clone uses the SSH service's actual commits"
+    assert_equals "$(git -C "$second" rev-parse HEAD)" "$(git -C "$RU_PROJECTS_DIR/second" rev-parse HEAD)" "Second clone uses the HTTPS service's actual commits"
+
+    git -C "$clone" remote set-url origin ssh://git@forge.example:22/team/tool
+    printf '%s\n' https://forge.example:443/team/tool http://forge.example:80/team/tool git@forge.example:team/tool.git > "$list"
+    report=$("$RU_SCRIPT" status --no-fetch --json 2>/dev/null) || return 1
+    assert_equals '[[false,"forge.example/team/tool"]]' "$(jq -c '[.data.repos[] | [.mismatch,.repo]]' <<< "$report")" "Default SSH, HTTPS, HTTP and scp aliases select one checkout"
     e2e_cleanup
 }
 
@@ -2168,6 +2219,7 @@ run_test test_sync_protects_checkout_before_switching_pins
 run_test test_sync_pinned_tag_is_stable
 run_test test_sync_pinned_tag_requires_origin_identity
 run_test test_sync_native_clone_transports
+run_test test_custom_ports_select_distinct_services
 run_test test_sync_can_change_a_detached_pin
 run_test test_sync_branch_pin_uses_requested_origin
 run_test test_sync_matching_branch_pin_needs_no_tracking_change

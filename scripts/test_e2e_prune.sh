@@ -849,6 +849,11 @@ test_prune_keeps_clone_of_configured_repo_at_old_path() {
     prune_git -C "$RU_PROJECTS_DIR/tool-old-https" remote add origin "https://user@GitHub.com/owner/tool.git/"
     create_orphan_repo "tool-old-sshurl"
     prune_git -C "$RU_PROJECTS_DIR/tool-old-sshurl" remote add origin "ssh://git@github.com:22/owner/tool"
+    printf '%s\n' "ssh://git@forge.example:2222/owner/project" >> "$XDG_CONFIG_HOME/ru/repos.d/public.txt"
+    create_orphan_repo "project-old"
+    prune_git -C "$RU_PROJECTS_DIR/project-old" remote add origin "git+ssh://git@forge.example:2222/owner/project.git"
+    create_orphan_repo "different-service"
+    prune_git -C "$RU_PROJECTS_DIR/different-service" remote add origin "ssh://git@forge.example:2200/owner/project.git"
     # A different repo with a similar name is a plain orphan
     create_orphan_repo "toolkit"
     prune_git -C "$RU_PROJECTS_DIR/toolkit" remote add origin "git@github.com:owner/toolkit.git"
@@ -864,6 +869,8 @@ test_prune_keeps_clone_of_configured_repo_at_old_path() {
         assert_dir_exists "$RU_PROJECTS_DIR/$name/.git" "$name kept by --archive"
     done
     assert_dir_not_exists "$RU_PROJECTS_DIR/toolkit" "Unrelated orphan archived"
+    assert_dir_exists "$RU_PROJECTS_DIR/project-old/.git" "Old clone at the configured custom port is kept"
+    assert_dir_not_exists "$RU_PROJECTS_DIR/different-service" "A different service port is an independent repository"
 
     output=$(prune_delete)
     exit_code=$?

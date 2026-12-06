@@ -13112,7 +13112,8 @@ _is_path_under_base() {
 # Parse all GitHub URL formats and extract components
 # Supports: https://github.com/owner/repo, git@github.com:owner/repo.git,
 #           github.com/owner/repo, owner/repo (assumes github.com)
-# Args: url host_var owner_var repo_var (variable names)
+# Args: url host_var owner_var repo_var [endpoint_var]. The host is the layout
+# component. The endpoint also includes a non-default transport port.
 parse_repo_url() {
     local url="$1"
     local host_var="$2"
@@ -13128,7 +13129,7 @@ parse_repo_url() {
     url="${url%.git}"
     url="${url%/}"
 
-    local matched="false"
+    local matched="false" _default_port=443
 
     # SSH scp-like format: git@host:owner/repo (repo must not contain /)
     if [[ "$url" =~ ^git@([^:]+):([^/]+)/([^/]+)$ ]]; then
@@ -13138,12 +13139,14 @@ parse_repo_url() {
         matched="true"
     # SSH URL format: ssh://git@host/owner/repo (optional user part)
     elif [[ "$url" =~ ^ssh://([^@/]+@)?([^/]+)/([^/]+)/([^/]+)$ ]]; then
+        _default_port=22
         _out_host="${BASH_REMATCH[2]}"
         _out_owner="${BASH_REMATCH[3]}"
         _out_repo="${BASH_REMATCH[4]}"
         matched="true"
     # HTTPS format: https://host/owner/repo (optional user@ for auth)
     elif [[ "$url" =~ ^https?://([^@/]+@)?([^/]+)/([^/]+)/([^/]+)$ ]]; then
+        [[ "$url" != http://* ]] || _default_port=80
         _out_host="${BASH_REMATCH[2]}"
         _out_owner="${BASH_REMATCH[3]}"
         _out_repo="${BASH_REMATCH[4]}"
@@ -13164,14 +13167,26 @@ parse_repo_url() {
 
     # Validate parsed components for path safety
     if [[ "$matched" == "true" ]]; then
-        # Strip optional :port from host (avoid filesystem-unfriendly ':' in full layout)
-        _out_host="${_out_host%%:*}"
-        if ! _is_safe_path_segment "$_out_owner" || ! _is_safe_path_segment "$_out_repo"; then
+        local _layout_host="${_out_host%%:*}" _authority_re='^([^:@]+)(:([0-9]+))?$'
+        [[ "$_out_host" != \[* ]] || _authority_re='^(\[[^]]+\])(:([0-9]+))?$'
+        [[ "$_out_host" =~ $_authority_re ]] || return 1
+        _out_host="${BASH_REMATCH[1]}"
+        local _port="${BASH_REMATCH[3]:-}" _endpoint="$_out_host"
+        if [[ -n "$_port" ]]; then
+            [[ "$_port" =~ ^0*([0-9]{1,5})$ ]] || return 1
+            _port=$((10#${BASH_REMATCH[1]}))
+            (( _port > 0 && _port <= 65535 )) || return 1
+            [[ "$_port" == "$_default_port" ]] || _endpoint+=":$_port"
+        fi
+        if ! _is_safe_path_segment "$_out_host" || ! _is_safe_path_segment "$_out_owner" || ! _is_safe_path_segment "$_out_repo"; then
             return 1
         fi
-        _set_out_var "$host_var" "$_out_host" || return 1
+        _set_out_var "$host_var" "$_layout_host" || return 1
         _set_out_var "$owner_var" "$_out_owner" || return 1
         _set_out_var "$repo_var" "$_out_repo" || return 1
+        if [[ -n "${5:-}" ]]; then
+            _set_out_var "$5" "$_endpoint" || return 1
+        fi
         return 0
     fi
 
@@ -13182,14 +13197,14 @@ parse_repo_url() {
 # Normalize URL to canonical HTTPS form
 normalize_url() {
     local url="$1"
-    local host owner repo
+    local host owner repo endpoint
 
-    if ! parse_repo_url "$url" host owner repo; then
+    if ! parse_repo_url "$url" host owner repo endpoint; then
         echo ""
         return 1
     fi
 
-    echo "https://${host}/${owner}/${repo}"
+    echo "https://${endpoint}/${owner}/${repo}"
 }
 
 # Convert URL to local filesystem path based on layout setting
@@ -13416,7 +13431,7 @@ resolve_repo_spec() {
 
     # Use unique prefixes to avoid shadowing caller variables and
     # avoid conflicts with variables used in parse_repo_spec and parse_repo_url
-    local spec_url spec_branch spec_custom spec_group spec_host spec_owner spec_repo
+    local spec_url spec_branch spec_custom spec_group spec_host spec_owner spec_repo spec_endpoint
     parse_repo_spec "$spec" spec_url spec_branch spec_custom spec_group
 
     # Validate branch name to prevent option-injection into git checkout/switch
@@ -13433,7 +13448,7 @@ resolve_repo_spec() {
     # the line has an unrecognized or repeated modifier (e.g. 'in a in b') or
     # an inline comment, and must not turn into a directory name with spaces.
     [[ "$spec_url" =~ [[:space:]] ]] && return 1
-    if ! parse_repo_url "$spec_url" spec_host spec_owner spec_repo; then
+    if ! parse_repo_url "$spec_url" spec_host spec_owner spec_repo spec_endpoint; then
         return 1
     fi
 
@@ -13463,10 +13478,10 @@ resolve_repo_spec() {
 
     # Build canonical repo ID for display/reporting
     local _rrs_repo_id=""
-    if [[ "$spec_host" == "github.com" ]]; then
+    if [[ "$spec_endpoint" == "github.com" ]]; then
         _rrs_repo_id="${spec_owner}/${spec_repo}"
     else
-        _rrs_repo_id="${spec_host}/${spec_owner}/${spec_repo}"
+        _rrs_repo_id="${spec_endpoint}/${spec_owner}/${spec_repo}"
     fi
 
     _set_out_var "$url_var" "$spec_url" || return 1
@@ -16789,8 +16804,8 @@ cmd_import() {
             fi
 
             # Parse the URL
-            local host="" owner="" repo=""
-            if ! parse_repo_url "$import_url" host owner repo 2>/dev/null; then
+            local host="" owner="" repo="" endpoint=""
+            if ! parse_repo_url "$import_url" host owner repo endpoint 2>/dev/null; then
                 ((skipped_invalid++))
                 invalid_repos+=("$line")
                 continue
@@ -16798,7 +16813,23 @@ cmd_import() {
 
             # Normalize to canonical form (preserve branch/custom name)
             local normalized output_spec
-            normalized=$(normalize_url "$import_url")
+            normalized="https://$endpoint/$owner/$repo"
+            if [[ "$endpoint" != "$host" ]]; then
+                # Ports select a particular service. Keep the transport needed
+                # to reach it, without writing an HTTP password to the list.
+                case "$import_url" in
+                    ssh://*)
+                        local ssh_authority="${import_url#ssh://}" ssh_user=""
+                        ssh_authority="${ssh_authority%%/*}"
+                        if [[ "$ssh_authority" == *@* ]]; then
+                            ssh_user="${ssh_authority%@*}"
+                            ssh_user="${ssh_user%%:*}@"
+                        fi
+                        normalized="ssh://$ssh_user$endpoint/$owner/$repo"
+                        ;;
+                    http://*) normalized="http://$endpoint/$owner/$repo" ;;
+                esac
+            fi
             output_spec="$normalized"
             [[ -n "$import_ref" ]] && output_spec+="@$import_ref"
             [[ -n "$import_group" ]] && output_spec+=" in $import_group"
@@ -16806,7 +16837,7 @@ cmd_import() {
 
             # Check path conflicts before duplicate identities so a request
             # cannot hide an incompatible checkout already using its path.
-            local canonical_id="${host}/${owner}/${repo}"
+            local canonical_id="${endpoint}/${owner}/${repo}"
             local selection_key="$import_id|$import_name|$import_ref"
             if [[ -n "${conflicting_paths[$import_path]:-}" ||
                   ( -n "${existing_path_ids[$import_path]:-}" &&
@@ -16831,7 +16862,7 @@ cmd_import() {
             elif [[ -n "${listed_private[$canonical_id]:-}" ]]; then
                 # Reported by the GitHub listing this repo came from
                 is_private="${listed_private[$canonical_id]}"
-            elif [[ "$can_detect_visibility" == "true" && "$host" == "github.com" ]]; then
+            elif [[ "$can_detect_visibility" == "true" && "$endpoint" == "github.com" ]]; then
                 # Use GitHub API to detect visibility (only works for github.com)
                 local api_response
                 if api_response=$(gh api "repos/$owner/$repo" --jq '.private' 2>/dev/null); then
@@ -16845,7 +16876,7 @@ cmd_import() {
                     error_repos+=("$line|API lookup failed")
                     continue
                 fi
-            elif [[ "$host" != "github.com" ]]; then
+            elif [[ "$endpoint" != "github.com" ]]; then
                 # Non-GitHub host: default to public (can't auto-detect visibility)
                 is_private="false"
             fi
@@ -17802,7 +17833,7 @@ _prune_identity_keys() {
 }
 
 # Print a comparison key "host/path" for a git remote URL, in lower case and
-# without scheme, user, port, trailing slashes or '.git', so the https, ssh://
+# without scheme, user, default port, trailing slashes or '.git', so the https, ssh://
 # and scp-like (git@host:owner/repo) spellings of one repo compare equal.
 # Prints nothing for a URL that names no host (a local path, file://).
 _prune_url_key() {
@@ -17813,10 +17844,17 @@ _prune_url_key() {
     if [[ "$u" =~ ^[A-Za-z][A-Za-z0-9+.-]*:// ]]; then
         [[ "${u,,}" == file://* ]] && return 0
         rest="${u#*://}"
+        local scheme="${u%%://*}" owner repo endpoint
+        scheme="${scheme,,}"
+        case "$scheme" in git+ssh|ssh+git) scheme=ssh ;; esac
+        if parse_repo_url "$scheme://$rest" host owner repo endpoint; then
+            printf '%s/%s/%s\n' "${endpoint,,}" "${owner,,}" "${repo,,}"
+            return 0
+        fi
         host="${rest%%/*}"
         [[ "$rest" == */* ]] && path="${rest#*/}"
         host="${host##*@}"
-        host="${host%%:*}"
+        [[ "$scheme" != git ]] || host="${host%:9418}"
     elif [[ "$u" =~ ^([^/@:]+@)?([^/:]+):(.+)$ ]]; then
         host="${BASH_REMATCH[2]}"
         path="${BASH_REMATCH[3]}"
@@ -18233,9 +18271,9 @@ cmd_prune() {
             local url branch custom_name local_path repo_id
             if resolve_repo_spec "$spec" "$PROJECTS_DIR" "$LAYOUT" url branch custom_name local_path repo_id; then
                 echo "$local_path" >> "$configured_paths"
-                local url_host url_owner url_repo url_key
-                if parse_repo_url "$url" url_host url_owner url_repo; then
-                    url_key="${url_host,,}/${url_owner,,}/${url_repo,,}"
+                local url_host url_owner url_repo url_endpoint url_key
+                if parse_repo_url "$url" url_host url_owner url_repo url_endpoint; then
+                    url_key="${url_endpoint,,}/${url_owner,,}/${url_repo,,}"
                     [[ -z "${configured_by_url[$url_key]:-}" ]] && configured_by_url["$url_key"]="$repo_id (configured at $local_path)"
                 fi
             else

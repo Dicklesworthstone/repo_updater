@@ -910,6 +910,12 @@ owner/repo
 
 ### Path Collision Detection
 
+Non-default SSH, HTTP, and HTTPS ports identify distinct Git services. For
+example, `ssh://git@forge.example:2222/team/tool` and
+`https://forge.example:8443/team/tool` retain their port numbers in sync and
+status reports. Existing directory layouts use the host name. Give each service
+a distinct `as` name to clone both when they would share a directory.
+
 When using `flat` layout, different owners may have repositories with the same name. ru automatically detects these collisions:
 
 ```
