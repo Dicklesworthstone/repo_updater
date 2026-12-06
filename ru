@@ -2701,7 +2701,7 @@ _dep_scan_npm_locked() {
         return 3
     }
     while IFS= read -r name; do
-        if ! output=$(cd "$repo" && npm view --json --workspaces=false --global=false -- "$name" version); then
+        if ! output=$(cd "$repo" && npm view --json --workspaces=false --global=false --tag=latest -- "$name" version); then
             _dep_scan_error npm command_failed "npm could not query the configured registry for $name"
             return 3
         fi

@@ -758,7 +758,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     "tarball": base + "/alpha/-/" + pack["filename"],
                     "integrity": pack["integrity"], "shasum": pack["shasum"]}}
             latest = "1.0.0" if (root / "old-latest").exists() else "1.1.0"
-            payload = json.dumps({"name": "alpha", "dist-tags": {"latest": latest}, "versions": versions}).encode()
+            payload = json.dumps({"name": "alpha", "dist-tags": {"latest": latest, "previous": "1.0.0"}, "versions": versions}).encode()
             mime = "application/json"
         elif self.path.startswith("/alpha/-/") and self.path.rsplit("/", 1)[-1] in {p["filename"] for p in packs.values()}:
             payload = (root / "registry" / self.path.rsplit("/", 1)[-1]).read_bytes()
@@ -797,6 +797,11 @@ REGISTRY
     plan=$(check_outdated_deps "$repo" npm) || return 1
     tx_json_assert "$plan" '.total_outdated==1 and .results[0].outdated==[{name:"alpha",project:".",current:"1.0.0",latest:"1.1.0"}]' 'Discovery uses the locked version and the registry latest'
     if [[ "$mode" == native-success ]]; then
+        local tagged_plan tagged_rc=0
+        tagged_plan=$(NPM_CONFIG_TAG=previous check_outdated_deps "$repo" npm) || tagged_rc=$?
+        assert_equals 0 "$tagged_rc" 'A different default installation tag does not hide a registry update'
+        assert_equals "$plan" "$tagged_plan" 'The scan reports the registry latest tag with a custom npm default'
+
         # Simulate an existing installation which already contains the new
         # release. The checkout and its authoritative lock are still unchanged.
         mkdir -p "$repo/node_modules" || return 1
