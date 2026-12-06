@@ -1283,7 +1283,7 @@ test_dashboard_pty_apply_and_bulk_apply_use_shared_engine() {
     # Helper PTY driver for --apply --dashboard --push
     local pty_apply="$E2E_TEMP_DIR/pty_apply.py"
     cat << 'PYEND' > "$pty_apply"
-import os, pty, select, subprocess, sys, time
+import glob, json, os, pty, select, subprocess, sys, time
 
 ru_script, state_dir, action_key, approval_reply, expected_status, out_log = sys.argv[1:7]
 master_fd, slave_fd = pty.openpty()
@@ -1332,12 +1332,47 @@ def wait_for(needle, timeout=15, start=0):
 
 try:
   assert wait_for("SUMMARY", 15), "dashboard did not render SUMMARY"
+  mapping_files = glob.glob(os.path.join(state_dir, "worktrees", "*", "mapping.json"))
+  assert len(mapping_files) == 1, "fixture must select one exact review run"
+  with open(mapping_files[0], encoding="utf-8") as f:
+      mapping = json.load(f)["owner/repo0"]
+  worktree = mapping["worktree_path"]
+  candidate = subprocess.check_output(["git", "-C", worktree, "rev-parse", "HEAD"], text=True).strip()
+  approval_file = os.path.join(worktree, ".ru", "review-approval.json")
+  prior_approval = None
+  if os.path.exists(approval_file):
+      with open(approval_file, "rb") as f:
+          prior_approval = f.read()
+  # Ordinary apply cases first inspect the completed candidate using the real
+  # f key. Selection exclusions and the multi-repository picker stay separate.
+  if action_key in ("a", "b") and approval_reply != "excluded":
+      preview_start = len(buf)
+      os.write(master_fd, b"f")
+      assert wait_for("Press any key to return", 15, start=preview_start), "full patch browser did not open"
+      preview_view = bytes(buf[preview_start:])
+      assert ("Base: " + mapping["base_sha"]).encode() in preview_view, "patch browser omitted original base"
+      assert ("Candidate: " + candidate).encode() in preview_view, "patch browser omitted exact candidate"
+      assert b"+candidate fix" in preview_view, "patch browser omitted actual committed source"
+      if action_key == "b":
+          assert b"-exit 1" in preview_view and b"+exit 0" in preview_view, "patch browser omitted a later candidate commit"
+      if prior_approval is None:
+          assert not os.path.exists(approval_file), "viewing a patch incorrectly granted approval"
+      else:
+          with open(approval_file, "rb") as f:
+              assert f.read() == prior_approval, "viewing a patch changed the prior approval"
+      resume_offset = len(buf)
+      os.write(master_fd, b" ")
+      assert wait_for("SUMMARY", 15, start=resume_offset), "patch browser did not return to a fresh dashboard"
+  preview_end = len(buf)
   os.write(master_fd, action_key.encode())
   if action_key == "f":
       assert wait_for("Choose [1-3]"), "expected repository picker for two saved plans"
       os.write(master_fd, b"1\n")
-      assert wait_for("Press any key to return"), "patch view did not open"
-      assert b"+candidate fix" in buf, "selected linked worktree's patch is missing"
+      assert wait_for("Press any key to return", start=preview_end), "patch view did not open"
+      selected_preview = bytes(buf[preview_end:])
+      assert b"+candidate fix" in selected_preview, "selected linked worktree's patch is missing"
+      assert ("Base: " + mapping["base_sha"]).encode() in selected_preview, "selected preview omitted original base"
+      assert ("Candidate: " + candidate).encode() in selected_preview, "selected preview omitted exact candidate"
       assert b"Approve this plan" not in buf, "inspection must not grant or request approval"
       resume_offset = len(buf)
       os.write(master_fd, b"x")
@@ -1349,11 +1384,13 @@ try:
       assert b"Approve this plan" not in buf, "out-of-scope repository prompted for approval"
       os.write(master_fd, b"q")
       sys.exit(proc.wait(timeout=15))
-  assert wait_for("Approve this plan", 15), "shared ensure_review_approval prompt did not appear"
-  before_prompt = bytes(buf).split(b"Approve this plan", 1)[0]
-  assert b"+candidate fix" in before_prompt, "first candidate hunk missing before approval"
+  assert wait_for("Approve this plan", 15, start=preview_end), "shared ensure_review_approval prompt did not appear"
+  approval_view = bytes(buf[preview_end:]).split(b"Approve this plan", 1)[0]
+  assert b"+candidate fix" in approval_view, "approval prompt omitted the actual source patch"
+  assert ("Base: " + mapping["base_sha"]).encode() in approval_view, "approval omitted its immutable base"
+  assert ("Candidate: " + candidate).encode() in approval_view, "approval omitted its exact candidate"
   if action_key == "b":
-      assert b"+exit 0" in before_prompt, "second candidate hunk missing before bulk approval"
+      assert b"-exit 1" in approval_view and b"+exit 0" in approval_view, "approval omitted later commit hunks"
   os.write(master_fd, (approval_reply + "\n").encode())
   assert wait_for(expected_status, 20), f"expected status {expected_status!r} did not appear"
   os.write(master_fd, b"q")

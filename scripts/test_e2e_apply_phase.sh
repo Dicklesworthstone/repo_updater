@@ -455,18 +455,121 @@ CASES
     e2e_cleanup
 }
 
+test_committed_review_patch_preview() {
+    e2e_setup
+    setup_real_review_candidate || return 1
+    printf 'first committed source hunk\n' > "$APPLY_WT/first.txt"
+    git -C "$APPLY_WT" add first.txt || return 1
+    git -C "$APPLY_WT" -c user.name=Apply -c user.email=apply@example.invalid commit -q -m 'First candidate' || return 1
+    local first_commit candidate_head
+    first_commit=$(git -C "$APPLY_WT" rev-parse HEAD)
+    printf 'second committed source hunk\n' > "$APPLY_WT/second.txt"
+    printf '\0\1\2\3\4\5' > "$APPLY_WT/asset.bin"
+    git -C "$APPLY_WT" add second.txt asset.bin || return 1
+    git -C "$APPLY_WT" -c user.name=Apply -c user.email=apply@example.invalid commit -q -m 'Second candidate' || return 1
+    candidate_head=$(git -C "$APPLY_WT" rev-parse HEAD)
+    write_real_review_plan || return 1
+    jq '.git.tests={ran:false,ok:false} | .git.quality_gates_ok=false' "$APPLY_PLAN" > "$APPLY_PLAN.tmp" &&
+        mv "$APPLY_PLAN.tmp" "$APPLY_PLAN" || return 1
+
+    # The repository can register diff commands and text converters, but a
+    # preview must show committed blobs without launching either command.
+    local diff_driver="$E2E_TEMP_DIR/diff-driver" driver_marker="$E2E_TEMP_DIR/diff-driver-ran"
+    printf '#!/usr/bin/env bash\nprintf invoked >> %q\nprintf "substituted preview\\n"\n' "$driver_marker" > "$diff_driver"
+    chmod +x "$diff_driver"
+    git -C "$APPLY_MAIN" config diff.review-preview.command "$diff_driver"
+    git -C "$APPLY_MAIN" config diff.review-preview.textconv "$diff_driver"
+    printf '*.txt diff=review-preview\n' > "$APPLY_MAIN/.git/info/attributes"
+
+    local rc=0
+    bash -c 'source "$1"; PROJECTS_DIR="$RU_PROJECTS_DIR"; LAYOUT=flat;
+        show_patch_summary "$2" 120 "$3" owner/test-repo' bash "$E2E_RU_SCRIPT" "$APPLY_WT" "$APPLY_PLAN" \
+        > "$E2E_LOG_DIR/patch-summary.stdout" 2> "$E2E_LOG_DIR/patch-summary.stderr" || rc=$?
+    assert_equals 0 "$rc" "Real linked worktree produces a committed patch summary"
+    local summary
+    summary=$(cat "$E2E_LOG_DIR/patch-summary.stdout")
+    assert_contains "$summary" "Candidate commits: 2" "Summary spans both candidate commits"
+    assert_contains "$summary" "$APPLY_BASE" "Summary identifies the immutable preparation base"
+    assert_contains "$summary" "$candidate_head" "Summary identifies the exact candidate HEAD"
+    assert_contains "$summary" first.txt "Summary includes earlier committed changes"
+    assert_contains "$summary" second.txt "Summary includes later committed changes"
+    assert_contains "$summary" "Tests: NOT RUN" "A false test flag remains visibly not run"
+    assert_contains "$summary" "Quality gates: FAIL" "A false gate flag remains visibly failed"
+    rc=0
+    bash -c 'source "$1"; PROJECTS_DIR="$RU_PROJECTS_DIR"; LAYOUT=flat;
+        snapshot=$(review_candidate_snapshot owner/test-repo "$2" "$3") &&
+        render_review_candidate_patch "$snapshot"' bash "$E2E_RU_SCRIPT" "$APPLY_WT" "$APPLY_PLAN" \
+        > "$E2E_LOG_DIR/patch.stdout" 2> "$E2E_LOG_DIR/patch.stderr" || rc=$?
+    assert_equals 0 "$rc" "Full committed patch renders successfully"
+    local patch
+    patch=$(cat "$E2E_LOG_DIR/patch.stdout")
+    assert_contains "$patch" "$first_commit First candidate" "Full view lists the first actual commit"
+    assert_contains "$patch" "$candidate_head Second candidate" "Full view lists the second actual commit"
+    assert_contains "$patch" '+first committed source hunk' "Full view displays earlier source hunks"
+    assert_contains "$patch" '+second committed source hunk' "Full view displays later source hunks"
+    assert_contains "$patch" 'GIT binary patch' "Binary changes are included in the complete patch"
+    assert_not_contains "$patch" 'substituted preview' "Diff drivers cannot replace source shown to the reviewer"
+    assert_file_not_exists "$driver_marker" "Neither external diff nor textconv is executed"
+    assert_file_not_exists "$APPLY_WT/.ru/review-approval.json" "Inspecting a patch does not grant approval"
+    assert_equals "$APPLY_BASE" "$(git -C "$E2E_TEMP_DIR/remote.git" rev-parse refs/heads/main)" "Preview never publishes the candidate"
+    e2e_preserve_on_failure
+    e2e_cleanup
+}
+
+test_review_patch_preview_rejects_changed_identity() {
+    local scenario
+    for scenario in mapping staged unstaged; do
+        e2e_setup
+        setup_real_review_candidate || return 1
+        printf 'committed candidate\n' > "$APPLY_WT/fix.txt"
+        git -C "$APPLY_WT" add fix.txt || return 1
+        git -C "$APPLY_WT" -c user.name=Apply -c user.email=apply@example.invalid commit -q -m Candidate || return 1
+        write_real_review_plan || return 1
+        case "$scenario" in
+            mapping)
+                local mapping_file="${APPLY_WT%/*}/mapping.json"
+                jq '.["owner/test-repo"].base_sha="0000000000000000000000000000000000000000"' "$mapping_file" > "$mapping_file.tmp" &&
+                    mv "$mapping_file.tmp" "$mapping_file" || return 1
+                ;;
+            staged)
+                printf 'staged distraction\n' > "$APPLY_WT/fix.txt"
+                git -C "$APPLY_WT" add fix.txt || return 1
+                ;;
+            unstaged) printf 'unstaged distraction\n' > "$APPLY_WT/fix.txt" ;;
+        esac
+        local rc=0
+        bash -c 'source "$1"; PROJECTS_DIR="$RU_PROJECTS_DIR"; LAYOUT=flat;
+            snapshot=$(review_candidate_snapshot owner/test-repo "$2" "$3") &&
+            render_review_candidate_patch "$snapshot"' bash "$E2E_RU_SCRIPT" "$APPLY_WT" "$APPLY_PLAN" \
+            > "$E2E_LOG_DIR/refused.stdout" 2> "$E2E_LOG_DIR/refused.stderr" || rc=$?
+        assert_equals 1 "$rc" "$scenario drift refuses preview instead of presenting an unverified candidate"
+        assert_equals '' "$(cat "$E2E_LOG_DIR/refused.stdout")" "$scenario drift renders no misleading source patch"
+        assert_file_not_exists "$APPLY_WT/.ru/review-approval.json" "$scenario refusal leaves approval absent"
+        if [[ "$scenario" == staged ]]; then
+            assert_equals 'staged distraction' "$(git -C "$APPLY_WT" show :fix.txt)" "Preview refusal preserves staged bytes"
+        elif [[ "$scenario" == unstaged ]]; then
+            assert_equals 'unstaged distraction' "$(cat "$APPLY_WT/fix.txt")" "Preview refusal preserves working bytes"
+        fi
+        e2e_preserve_on_failure
+        e2e_cleanup
+    done
+}
+
 test_cli_interactive_approval_receipt() {
     if ! command -v python3 >/dev/null 2>&1; then
         skip_test "Interactive PTY receipt proof requires Python's standard pty module"
         return 0
     fi
     e2e_setup
-    setup_real_review_candidate
+    setup_real_review_candidate || return 1
     printf 'first committed source line\n' > "$APPLY_WT/feature.txt"
-    git -C "$APPLY_WT" add feature.txt
-    git -C "$APPLY_WT" -c user.name=Apply -c user.email=apply@example.invalid commit -q -m 'First change'
+    git -C "$APPLY_WT" add feature.txt || return 1
+    git -C "$APPLY_WT" -c user.name=Apply -c user.email=apply@example.invalid commit -q -m 'First change' || return 1
+    local first_commit candidate_head
+    first_commit=$(git -C "$APPLY_WT" rev-parse HEAD)
     printf 'final committed source line\n' > "$APPLY_WT/feature.txt"
-    git -C "$APPLY_WT" -c user.name=Apply -c user.email=apply@example.invalid commit -qam 'Second change'
+    git -C "$APPLY_WT" -c user.name=Apply -c user.email=apply@example.invalid commit -qam 'Second change' || return 1
+    candidate_head=$(git -C "$APPLY_WT" rev-parse HEAD)
     write_real_review_plan '[{"op":"comment","target":"issue#42","body":"human approved action"}]'
     local gh_calls="$E2E_TEMP_DIR/gh-mutations" rc=0
     e2e_create_mock_gh_custom "
@@ -480,7 +583,8 @@ exit 0
     # /usr/bin/env bash would otherwise find the system Bash 3.2, which ru refuses.
     ln -sf "$(command -v bash)" "$E2E_MOCK_BIN/bash"
     env PATH="$E2E_MOCK_BIN:/usr/bin:/bin" TERM=dumb \
-        python3 - "$E2E_RU_SCRIPT" "$E2E_LOG_DIR/interactive-result.json" "$E2E_LOG_DIR/interactive.typescript" <<'PY' \
+        python3 - "$E2E_RU_SCRIPT" "$E2E_LOG_DIR/interactive-result.json" "$E2E_LOG_DIR/interactive.typescript" \
+        "$APPLY_BASE" "$first_commit" "$candidate_head" <<'PY' \
         > "$E2E_LOG_DIR/interactive.stdout" 2> "$E2E_LOG_DIR/interactive.stderr" || rc=$?
 import errno
 import fcntl
@@ -494,7 +598,7 @@ import sys
 import termios
 import time
 
-runtime, result_path, transcript_path = sys.argv[1:]
+runtime, result_path, transcript_path, base, first_commit, head = sys.argv[1:]
 with open(result_path, "wb") as structured, open(transcript_path, "wb") as transcript:
     child, terminal = pty.fork()
     if child == 0:
@@ -505,6 +609,7 @@ with open(result_path, "wb") as structured, open(transcript_path, "wb") as trans
     deadline = time.monotonic() + 75
     observed = b""
     approved = False
+    prompt_seen = False
     child_status = None
     while time.monotonic() < deadline:
         ready, _, _ = select.select([terminal], [], [], 0.1)
@@ -523,15 +628,17 @@ with open(result_path, "wb") as structured, open(transcript_path, "wb") as trans
                 if b"\x1b[6n" in chunk:
                     os.write(terminal, b"\x1b[1;1R")
                 plain = re.sub(rb"\x1b\[[0-?]*[ -/]*[@-~]", b"", observed)
-                if not approved and b"Approve this plan for " in plain:
+                if not prompt_seen and b"Approve this plan for " in plain:
+                    prompt_seen = True
+                    # Affirm only after the real source hunks and immutable
+                    # endpoints have reached the terminal, before user input.
                     before_prompt = plain.split(b"Approve this plan for ", 1)[0]
-                    if (b"+first committed source line" not in before_prompt or
-                            b"+final committed source line" not in before_prompt):
-                        os.killpg(child, signal.SIGTERM)
-                        os.waitpid(child, 0)
-                        sys.exit("Missing committed source hunks before approval")
-                    os.write(terminal, b"y\n")
-                    approved = True
+                    required = [b"+first committed source line", b"+final committed source line",
+                                ("Base: " + base).encode(), ("Candidate: " + head).encode(),
+                                (first_commit + " First change").encode(),
+                                (head + " Second change").encode()]
+                    approved = all(item in before_prompt for item in required)
+                    os.write(terminal, b"y\n" if approved else b"n\n")
         waited, status = os.waitpid(child, os.WNOHANG)
         if waited == child:
             child_status = status
@@ -543,7 +650,7 @@ with open(result_path, "wb") as structured, open(transcript_path, "wb") as trans
         sys.exit(124)
     os.close(terminal)
     if not approved:
-        print("Runtime never displayed the required approval prompt", file=sys.stderr)
+        print("Runtime never displayed the complete committed patch before its approval prompt", file=sys.stderr)
         sys.exit(1)
     sys.exit(os.waitstatus_to_exitcode(child_status))
 PY
@@ -551,11 +658,121 @@ PY
     assert_file_exists "$APPLY_WT/.ru/review-approval.json" "Runtime writes the durable approval receipt"
     assert_equals "$(review_plan_digest "$APPLY_PLAN")" "$(jq -r '.plan_digest' "$APPLY_WT/.ru/review-approval.json")" "Receipt binds exact reviewed content"
     assert_equals "$(git -C "$APPLY_WT" rev-parse HEAD)" "$(jq -r '.candidate_head' "$APPLY_WT/.ru/review-approval.json")" "Receipt binds actual candidate HEAD"
-    assert_equals "$(git -C "$APPLY_WT" rev-parse HEAD)" "$(git -C "$E2E_TEMP_DIR/remote.git" rev-parse main)" "Published the candidate displayed in the terminal"
+    assert_equals "$candidate_head" "$(git -C "$APPLY_MAIN" rev-parse HEAD)" "Only the source candidate seen before approval reaches the configured branch"
+    assert_equals "$candidate_head" "$(git -C "$E2E_TEMP_DIR/remote.git" rev-parse refs/heads/main)" "Only the approved candidate reaches the real bare receiver"
     assert_file_exists "$gh_calls" "Approved interactive plan reaches the controlled endpoint"
     assert_equals 0 "$(jq -r '._meta.exit_code' "$E2E_LOG_DIR/interactive-result.json")" "Interactive JSON remains parseable with human output on terminal stderr"
     e2e_preserve_on_failure
     e2e_cleanup
+}
+
+test_cli_interactive_approval_refuses_candidate_changes() {
+    if ! command -v python3 >/dev/null 2>&1; then
+        skip_test "Interactive approval drift proof requires Python's standard pty module"
+        return 0
+    fi
+    local scenario
+    for scenario in head mapping anchor staged; do
+        e2e_setup
+        setup_real_review_candidate || return 1
+        printf 'source shown before approval\n' > "$APPLY_WT/fix.txt"
+        git -C "$APPLY_WT" add fix.txt || return 1
+        git -C "$APPLY_WT" -c user.name=Apply -c user.email=apply@example.invalid commit -q -m Candidate || return 1
+        write_real_review_plan || return 1
+        local gate_marker="$E2E_TEMP_DIR/gates-ran" rc=0
+        e2e_create_mock_gh_custom 'exit 0'
+        printf 'TEST_COMMAND=touch %s\nLINT_COMMAND=exit 0\nREVIEW_ALLOW_PUSH=true\n' "$gate_marker" > "$RU_CONFIG_DIR/review-policies.d/_default"
+        ln -sf "$(command -v bash)" "$E2E_MOCK_BIN/bash"
+        env PATH="$E2E_MOCK_BIN:/usr/bin:/bin" TERM=dumb python3 - "$E2E_RU_SCRIPT" \
+            "$APPLY_WT" "${APPLY_WT%/*}/mapping.json" "$scenario" \
+            "$E2E_LOG_DIR/drift-result.json" "$E2E_LOG_DIR/drift.typescript" <<'PY' \
+            > "$E2E_LOG_DIR/drift.stdout" 2> "$E2E_LOG_DIR/drift.stderr" || rc=$?
+import errno
+import fcntl
+import json
+import os
+import pty
+import select
+import signal
+import struct
+import subprocess
+import sys
+import termios
+import time
+
+runtime, worktree, mapping_file, scenario, result_path, transcript_path = sys.argv[1:]
+with open(result_path, "wb") as structured, open(transcript_path, "wb") as transcript:
+    child, terminal = pty.fork()
+    if child == 0:
+        os.dup2(structured.fileno(), 1)
+        os.execv(runtime, [runtime, "review", "--apply", "--push", "--json"])
+    fcntl.ioctl(terminal, termios.TIOCSWINSZ, struct.pack("HHHH", 40, 160, 0, 0))
+    observed = b""
+    changed = False
+    status = None
+    deadline = time.monotonic() + 45
+    try:
+        while time.monotonic() < deadline:
+            ready, _, _ = select.select([terminal], [], [], 0.1)
+            if ready:
+                try:
+                    chunk = os.read(terminal, 65536)
+                except OSError as error:
+                    if error.errno != errno.EIO:
+                        raise
+                    chunk = b""
+                observed += chunk
+                transcript.write(chunk)
+                transcript.flush()
+                if not changed and b"Approve this plan for " in observed:
+                    assert b"+source shown before approval" in observed, "approval omitted the source patch"
+                    if scenario in ("mapping", "anchor"):
+                        with open(mapping_file, encoding="utf-8") as f:
+                            mapping = json.load(f)
+                        mapping["owner/test-repo"]["created_at"] = "changed during approval"
+                        with open(mapping_file, "w", encoding="utf-8") as f:
+                            json.dump(mapping, f)
+                        if scenario == "anchor":
+                            entry = json.dumps(mapping["owner/test-repo"], sort_keys=True, separators=(",", ":"))
+                            oid = subprocess.check_output(["git", "-C", worktree, "hash-object", "-w", "--stdin"],
+                                                          input=entry.encode()).decode().strip()
+                            subprocess.run(["git", "-C", worktree, "update-ref",
+                                            "refs/ru/review-mappings/gate-test/owner_test-repo", oid], check=True)
+                    else:
+                        with open(os.path.join(worktree, "late.txt"), "w", encoding="utf-8") as f:
+                            f.write("late bytes must remain local\n")
+                        subprocess.run(["git", "-C", worktree, "add", "late.txt"], check=True)
+                        if scenario == "head":
+                            subprocess.run(["git", "-C", worktree, "-c", "user.name=Apply",
+                                            "-c", "user.email=apply@example.invalid", "commit", "-q", "-m", "Late candidate"], check=True)
+                    changed = True
+                    os.write(terminal, b"y\n")
+            waited, current_status = os.waitpid(child, os.WNOHANG)
+            if waited == child:
+                status = current_status
+                break
+        if status is None:
+            raise AssertionError("approval drift scenario did not complete within 45 seconds")
+        assert changed, "approval prompt was never reached"
+        sys.exit(os.waitstatus_to_exitcode(status))
+    finally:
+        if status is None:
+            os.killpg(child, signal.SIGTERM)
+            os.waitpid(child, 0)
+        os.close(terminal)
+PY
+        assert_equals 2 "$rc" "$scenario change during the real approval prompt blocks application"
+        assert_file_not_exists "$APPLY_WT/.ru/review-approval.json" "$scenario change receives no durable approval"
+        assert_file_not_exists "$gate_marker" "$scenario change is refused before quality commands"
+        assert_equals "$APPLY_BASE" "$(git -C "$APPLY_MAIN" rev-parse HEAD)" "$scenario change preserves the configured branch"
+        assert_equals "$APPLY_BASE" "$(git -C "$E2E_TEMP_DIR/remote.git" rev-parse refs/heads/main)" "$scenario change publishes nothing"
+        assert_equals 2 "$(jq -r '._meta.exit_code' "$E2E_LOG_DIR/drift-result.json")" "$scenario refusal keeps structured stdout valid"
+        if [[ "$scenario" != mapping && "$scenario" != anchor ]]; then
+            assert_equals 'late bytes must remain local' "$(cat "$APPLY_WT/late.txt")" "$scenario refusal preserves the peer's new bytes"
+        fi
+        e2e_preserve_on_failure
+        e2e_cleanup
+    done
 }
 
 test_cli_original_mapping_cannot_be_repointed() {
@@ -658,7 +875,8 @@ exit 0
     "$E2E_RU_SCRIPT" review --apply --push --non-interactive > "$E2E_LOG_DIR/replay.stdout" 2> "$E2E_LOG_DIR/replay.stderr" || rc=$?
     assert_equals 0 "$rc" "Recomputed gates retain exact approval on replay"
     assert_equals 3 "$(wc -l < "$gh_calls" | tr -d ' ')" "Replay preserves action idempotence"
-    local metrics_file="$RU_STATE_DIR/metrics/$(date -u +%Y-%m).json"
+    local metrics_file
+    metrics_file="$RU_STATE_DIR/metrics/$(date -u +%Y-%m).json"
     assert_equals 1 "$(jq -r '.reviews.total' "$metrics_file")" "Replaying one applied plan does not count another review"
     # A later candidate commit revokes approval even if the plan is updated.
     git -C "$APPLY_WT" -c user.name=Apply -c user.email=apply@example.invalid commit -q --allow-empty -m Later
@@ -691,7 +909,8 @@ exit 0
 "
     printf 'REVIEW_ALLOW_PUSH=false\nTEST_COMMAND=exit 0\nLINT_COMMAND=exit 0\n' > "$RU_CONFIG_DIR/review-policies.d/_default"
     local result="$E2E_LOG_DIR/pending.stdout" state="$RU_STATE_DIR/review/review-state.json"
-    local metrics="$RU_STATE_DIR/metrics/$(date -u +%Y-%m).json"
+    local metrics
+    metrics="$RU_STATE_DIR/metrics/$(date -u +%Y-%m).json"
     local checkpoint="$RU_STATE_DIR/review/review-checkpoint.json"
     mkdir -p "${checkpoint%/*}"
     printf '%s\n' '{"run_id":"gate-test","mode":"apply","pending_repos":["owner/test-repo"],"repos_pending":1}' > "$checkpoint"
@@ -1082,7 +1301,10 @@ run_test test_cli_identity_and_approval_refusals
 run_test test_cli_approved_publication_and_idempotence
 run_test test_cli_unpublished_review_stays_pending
 run_test test_cli_application_requires_writable_state_file
+run_test test_committed_review_patch_preview
+run_test test_review_patch_preview_rejects_changed_identity
 run_test test_cli_interactive_approval_receipt
+run_test test_cli_interactive_approval_refuses_candidate_changes
 run_test test_cli_original_mapping_cannot_be_repointed
 run_test test_cli_plan_change_during_actions_stops_remaining_actions
 run_test test_cli_comment_only_optional_git_contract

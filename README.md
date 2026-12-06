@@ -2091,13 +2091,22 @@ merges before running gates or any GitHub action.
 
 `REVIEW_REQUIRE_APPROVAL=true` is enforced for application, including GitHub
 actions without code changes. Interactive `ru review --apply` displays the
-plan and the Git patch for each candidate commit before asking for approval.
+plan, the recorded base and candidate commit IDs, and the full Git patch for
+each candidate commit before asking for approval. Intermediate changes later
+reverted and binary changes remain visible, including in linked worktrees.
+External diff and text-conversion drivers are disabled, and terminal control
+bytes in source and commit subjects are filtered.
 In `ru review --apply --dashboard`, press **f** to inspect a completed plan's
 patch independently, including when the question queue is empty. The **f**,
 **a** (apply), and **b** (bulk apply) actions honor repository selectors.
+Completed-plan previews validate the mapping and clean committed state, remain
+in terminal history, and grant no approval.
 The approval decision is saved in
 `.ru/review-approval.json` and bound to the plan content and candidate HEAD.
 Changing either requires fresh approval. `--push` does not grant approval.
+The original mapping, checkout, and clean committed state are checked again
+after the prompt. A concurrent change refuses approval, including replacement
+of both the JSON mapping and its Git anchor.
 Approval fingerprints require `sha256sum` or `shasum` and use SHA-256.
 Non-interactive application requires an existing matching approval or an
 explicit applicable `REVIEW_REQUIRE_APPROVAL=false` policy. Recomputed gate
