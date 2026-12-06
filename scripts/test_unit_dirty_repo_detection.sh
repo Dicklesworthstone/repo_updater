@@ -426,11 +426,29 @@ test_physical_aliases_make_discovery_incomplete() {
     assert_equals '' "$output" "No partial selection escapes an ambiguous scan"
 }
 
+test_linked_checkout_selections_retain_head_and_common_directory() {
+    local repo linked="$TEST_PROJECTS_DIR/linked-selection" result rc=0 head
+    repo=$(create_test_repo "test-owner/selected" staged) || return 1
+    git -C "$repo" worktree add --quiet -b linked "$linked" || return 1
+    printf 'Pending linked work\n' >> "$linked/README.md"
+    add_repo_to_config test-owner/selected
+    add_repo_to_config 'test-owner/selected@linked as linked-selection'
+    head=$(git -C "$repo" rev-parse HEAD) || return 1
+    result=$(run_dirty_repos --selections) || rc=$?
+    assert_equals 0 "$rc" "Distinct linked worktrees remain valid selections" || return 1
+    assert_success "Selections retain original revisions, distinct Git dirs and the same physical common directory" jq -es \
+        --arg repo "$repo" --arg linked "$linked" --arg head "$head" '
+        length == 2 and ([.[].repo] | sort) == ([$repo,$linked] | sort) and
+        all(.[]; .head == $head and .common_dir == ($repo + "/.git")) and
+        ([.[].git_dir_id] | unique | length) == 2 and
+        ([.[].common_dir_id] | unique | length) == 1' <<< "$result"
+}
+
 # Change a real checkout at the tmux ownership probe, after discovery and
 # work capture, just before the worker would launch the selected provider.
 test_ai_sync_rechecks_selection_at_spawn() {
     local mode repo output rc evidence marker
-    for mode in unchanged origin branch replacement; do
+    for mode in unchanged origin branch revision replacement; do
         repo=$(create_test_repo "test-owner/$mode" staged) || return 1
         add_repo_to_config "test-owner/$mode"
         marker="$TEST_TEMP/$mode.spawn"
@@ -446,6 +464,7 @@ test_ai_sync_rechecks_selection_at_spawn() {
                     case "$mode" in
                         origin) git -C "$repo" remote set-url origin https://github.com/other/project.git || return 2 ;;
                         branch) git -C "$repo" checkout -qb switched || return 2 ;;
+                        revision) git -C "$repo" commit --allow-empty -qm 'Concurrent selected revision' || return 2 ;;
                         replacement)
                             mv "$repo" "$TEST_TEMP/saved-checkout" || return 2
                             cp -R "$TEST_TEMP/saved-checkout" "$repo" || return 2
@@ -468,7 +487,7 @@ test_ai_sync_rechecks_selection_at_spawn() {
         else
             [[ ! -e "$marker" ]] || { echo "$mode drift reached provider startup" >&2; return 1; }
             evidence=$(printf '%s\n' "$output" | jq -er '.repos[0].evidence_dir') || return 1
-            grep -Fq 'Selected checkout, origin or ref changed' "$evidence/workflow.stderr" || return 1
+            grep -Fq 'Selected checkout, origin, ref or revision changed' "$evidence/workflow.stderr" || return 1
         fi
         # Each iteration gets its own configured fleet, including after drift.
         : > "$TEST_CONFIG_DIR/repos.d/test.txt"
@@ -618,6 +637,7 @@ TESTS=(
     test_configured_pin_must_match
     test_conflicting_destinations_do_not_select_a_winner
     test_physical_aliases_make_discovery_incomplete
+    test_linked_checkout_selections_retain_head_and_common_directory
     test_ai_sync_rechecks_selection_at_spawn
     test_git_status_failure_is_not_clean
 

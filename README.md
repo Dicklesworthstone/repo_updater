@@ -2939,6 +2939,14 @@ AI sync and agent-sweep verify that each selected worktree matches its configure
 repository origin and branch or tag. Linked worktrees are supported. Conflicting
 destinations, mismatched checkouts, and failed status inspections stop discovery
 instead of silently omitting work or launching an agent in a different project.
+AI sync retains the selected path, physical checkout, Git directories, original
+revision, branch and remote configuration through provider startup, validation
+and publication. Changes before startup stop the run before the provider starts;
+changes during work or tests prevent success and publication while preserving
+local work. This also applies to `--no-push`. Configured symlink names still
+participate in filters, and duplicate physical aliases fail the whole scan.
+Live AI work and publication retries hold one lock in the common Git directory,
+so linked worktrees cannot run concurrently against the same shared repository.
 
 ### Prerequisites
 
@@ -2980,8 +2988,9 @@ origin stops recovery even when the push URL still points to the same receiver. 
 also accepts `--dry-run` and `--json`. Each retry retains its own diagnostics
 inside the original evidence directory. This recovery is available for runs
 that saved a version 2 `publication-recovery.json` before their first publication
-attempt. Version 1 receipts lack checkout identity. For those runs, verify the
-saved commit, branch and receiver manually before publishing.
+attempt. Receipts must include the original revision and complete checkout
+identity; older receipts without that binding cannot authorize recovery. For
+those runs, verify the saved commit, branch and receiver manually before publishing.
 
 Before starting the agent, ru retains the original index and raw dirty files. AI sync asks the agent to commit existing work without editing it, so ru checks that the final Git tree matches the original working snapshot, including additions, deletions, renames and file modes. A single commit of the working version is valid for partially staged files; the original staged version remains recovery evidence. Discarded, rewritten, subsequently reverted or additional unrequested changes fail validation, retain useful local commits and snapshots, and block host publication. Dependency updates retain the same recovery snapshots but use an editing policy, which does not claim original-content preservation.
 

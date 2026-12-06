@@ -2331,6 +2331,126 @@ TMUX
     chmod +x "$mock_bin/ntm" "$mock_bin/codex" "$mock_bin/tmux"
 }
 
+test_ai_selected_checkout_drift_prevents_provider() {
+    local mode repo_path env_root selection before index_before result rc expected_url selected_path
+    local original_path="$PATH" PATH="$PATH"
+    local NTM_MOCK_SCENARIO=session_work NTM_MOCK_REPO NTM_MOCK_STATE_FILE NTM_MOCK_LAST_PROMPT NTM_MOCK_ARGS_LOG
+    export PATH NTM_MOCK_SCENARIO NTM_MOCK_REPO NTM_MOCK_STATE_FILE NTM_MOCK_LAST_PROMPT NTM_MOCK_ARGS_LOG
+    for mode in origin branch revision checkout alias git_environment; do
+        repo_path=$(create_ai_work_fixture) || return 1
+        env_root=${repo_path%/*}
+        create_controlled_ai_bin "$env_root/mock-bin" || return 1
+        expected_url=https://github.com/selected-owner/repo.git
+        git -C "$repo_path" remote add origin "$expected_url" || return 1
+        printf 'Retain this requested work\n' > "$repo_path/planned.txt"
+        printf 'Commit the requested existing work\n' > "$env_root/prompt.txt"
+        selected_path="$repo_path"
+        if [[ "$mode" == alias ]]; then
+            selected_path="$env_root/selected-alias"
+            ln -s "$repo_path" "$selected_path" || return 1
+        fi
+        selection=$(ai_sync_checkout_selection "$selected_path" "$expected_url" main) || return 1
+        assert_success "$mode control starts with a valid selected worktree" ai_sync_selection_matches "$repo_path" "$selection" \
+            "$(git -C "$repo_path" rev-parse HEAD)" || return 1
+        case "$mode" in
+            origin) git -C "$repo_path" remote set-url origin https://github.com/different-owner/other.git || return 1 ;;
+            branch) git -C "$repo_path" switch --quiet -c changed || return 1 ;;
+            revision) git -C "$repo_path" commit --allow-empty -qm 'Concurrent revision after selection' || return 1 ;;
+            checkout)
+                mv "$repo_path" "$env_root/original-checkout" || return 1
+                git clone -q "$env_root/original-checkout" "$repo_path" || return 1
+                git -C "$repo_path" remote set-url origin "$expected_url" || return 1
+                cp "$env_root/original-checkout/planned.txt" "$repo_path/planned.txt" || return 1
+                ;;
+            alias)
+                git clone -q "$repo_path" "$env_root/replacement" || return 1
+                git -C "$env_root/replacement" remote set-url origin "$expected_url" || return 1
+                mv "$selected_path" "$env_root/original-alias" || return 1
+                ln -s "$env_root/replacement" "$selected_path" || return 1
+                ;;
+        esac
+        before=$(git -C "$repo_path" rev-parse HEAD) || return 1
+        index_before=$(git hash-object "$repo_path/.git/index") || return 1
+        PATH="$env_root/mock-bin:$original_path" NTM_MOCK_REPO="$repo_path"
+        NTM_MOCK_STATE_FILE="$env_root/ntm.state" NTM_MOCK_LAST_PROMPT="$env_root/ntm.prompt" NTM_MOCK_ARGS_LOG="$env_root/ntm.args"
+        rc=0
+        if [[ "$mode" == git_environment ]]; then
+            result=$(GIT_DIR="$env_root/unrelated.git" spawn_ai_session "$repo_path" "$env_root/prompt.txt" \
+                --agent=codex --timeout=10 --no-push "--checkout-selection=$selection") || rc=$?
+        else
+            result=$(spawn_ai_session "$repo_path" "$env_root/prompt.txt" \
+                --agent=codex --timeout=10 --no-push "--checkout-selection=$selection") || rc=$?
+        fi
+        assert_equals 1 "$rc" "$mode drift is rejected before provider startup" || return 1
+        assert_success "$mode refusal remains a typed session failure" validate_ai_session_result "$result" "$rc" "$repo_path" || return 1
+        assert_file_not_exists "$env_root/ntm.args" "$mode drift never invokes NTM" || return 1
+        assert_equals "$before" "$(git -C "$repo_path" rev-parse HEAD)" "$mode refusal preserves the actual current revision" || return 1
+        assert_equals "$index_before" "$(git hash-object "$repo_path/.git/index")" "$mode refusal preserves the actual index" || return 1
+        assert_equals 'Retain this requested work' "$(cat "$repo_path/planned.txt")" "$mode refusal preserves pending file contents" || return 1
+    done
+}
+
+test_ai_selected_checkout_unchanged_provider_control() {
+    local repo_path env_root selection result rc=0 before
+    repo_path=$(create_ai_work_fixture) || return 1
+    env_root=${repo_path%/*}
+    create_controlled_ai_bin "$env_root/mock-bin" || return 1
+    git -C "$repo_path" remote add origin https://github.com/selected-owner/repo.git || return 1
+    printf 'Verified selected-checkout content\n' > "$repo_path/planned.txt"
+    printf 'Commit existing requested work\n' > "$env_root/prompt.txt"
+    selection=$(ai_sync_checkout_selection "$repo_path" selected-owner/repo main) || return 1
+    before=$(git -C "$repo_path" rev-parse HEAD) || return 1
+    local PATH="$env_root/mock-bin:$PATH" NTM_MOCK_SCENARIO=session_work NTM_MOCK_REPO="$repo_path"
+    local NTM_MOCK_STATE_FILE="$env_root/ntm.state" NTM_MOCK_LAST_PROMPT="$env_root/ntm.prompt" NTM_MOCK_ARGS_LOG="$env_root/ntm.args"
+    export PATH NTM_MOCK_SCENARIO NTM_MOCK_REPO NTM_MOCK_STATE_FILE NTM_MOCK_LAST_PROMPT NTM_MOCK_ARGS_LOG
+    result=$(spawn_ai_session "$repo_path" "$env_root/prompt.txt" --agent=codex --timeout=10 --no-push \
+        --preserve-requested-content "--checkout-selection=$selection") || rc=$?
+    assert_equals 0 "$rc" "An unchanged configured selection permits the actual requested session" || return 1
+    assert_success "The bound positive control verifies real Git work" validate_ai_session_result "$result" "$rc" "$repo_path" || return 1
+    assert_equals 1 "$(git -C "$repo_path" rev-list --count "$before..HEAD")" "Bound work produces one actual requested commit" || return 1
+    assert_equals 'Verified selected-checkout content' "$(git -C "$repo_path" show HEAD:planned.txt)" "The requested bytes are retained" || return 1
+    assert_file_not_exists "$repo_path/.git/ru-ai-publication.lock/owner" "Completed work releases its publication lock"
+}
+
+test_ai_validation_drift_blocks_success_without_publication() {
+    local mode repo_path env_root selection result evidence rc before after
+    local original_path="$PATH" PATH="$PATH"
+    local NTM_MOCK_SCENARIO=session_work NTM_MOCK_REPO NTM_MOCK_STATE_FILE NTM_MOCK_LAST_PROMPT NTM_MOCK_ARGS_LOG
+    export PATH NTM_MOCK_SCENARIO NTM_MOCK_REPO NTM_MOCK_STATE_FILE NTM_MOCK_LAST_PROMPT NTM_MOCK_ARGS_LOG
+    for mode in configured local_only; do
+        repo_path=$(create_ai_work_fixture) || return 1
+        env_root=${repo_path%/*}
+        create_controlled_ai_bin "$env_root/mock-bin" || return 1
+        printf 'Preserve useful verified local work\n' > "$repo_path/planned.txt"
+        printf 'Commit the requested work\n' > "$env_root/prompt.txt"
+        local -a selection_args=()
+        local test_command='git remote add origin https://github.com/different-owner/repo.git'
+        if [[ "$mode" == configured ]]; then
+            git -C "$repo_path" remote add origin https://github.com/selected-owner/repo.git || return 1
+            selection=$(ai_sync_checkout_selection "$repo_path" selected-owner/repo main) || return 1
+            selection_args=("--checkout-selection=$selection")
+            test_command='git remote set-url origin https://github.com/different-owner/repo.git'
+        fi
+        before=$(git -C "$repo_path" rev-parse HEAD) || return 1
+        PATH="$env_root/mock-bin:$original_path" NTM_MOCK_REPO="$repo_path"
+        NTM_MOCK_STATE_FILE="$env_root/ntm.state" NTM_MOCK_LAST_PROMPT="$env_root/ntm.prompt" NTM_MOCK_ARGS_LOG="$env_root/ntm.args"
+        rc=0
+        result=$(spawn_ai_session "$repo_path" "$env_root/prompt.txt" --agent=codex --timeout=10 --no-push \
+            --preserve-requested-content "--test-command=$test_command" "${selection_args[@]}") || rc=$?
+        evidence=$(jq -er '.evidence_dir' <<< "$result") || return 1
+        after=$(git -C "$repo_path" rev-parse HEAD) || return 1
+        assert_equals 1 "$rc" "$mode origin drift during successful host tests blocks overall success" || return 1
+        assert_success "$mode identity failure preserves the typed result" validate_ai_session_result "$result" "$rc" "$repo_path" || return 1
+        assert_equals success "$(jq -r '.tests.status' <<< "$result")" "$mode test success does not authorize a changed checkout" || return 1
+        assert_equals "$before" "$(jq -r '.head' "$evidence/checkout.json")" "$mode binding records the pre-provider revision" || return 1
+        assert_not_equals "$before" "$after" "$mode refusal preserves completed local work" || return 1
+        assert_equals 'Preserve useful verified local work' "$(git -C "$repo_path" show HEAD:planned.txt)" "$mode refusal keeps the actual committed content" || return 1
+        assert_equals not_requested "$(jq -r '.publication.status' <<< "$result")" "$mode no-push remains explicit" || return 1
+        assert_file_not_exists "$evidence/publication-recovery.json" "$mode identity drift does not save a publication authorization" || return 1
+        assert_file_not_exists "$repo_path/.git/ru-ai-publication.lock/owner" "$mode refusal releases its own lock" || return 1
+    done
+}
+
 test_ai_session_delivers_large_artifact_prompt() {
     local repo_path env_root result evidence rc=0 before
     repo_path=$(create_ai_work_fixture) || return 1
@@ -3227,6 +3347,9 @@ run_test test_ai_work_remaining_files_are_preserved_and_typed
 run_test test_ai_work_branch_change_cannot_succeed
 run_test test_ai_session_result_schema_checks_actual_exit_and_publication
 run_test test_controlled_ai_transport_and_real_git_work_results
+run_test test_ai_selected_checkout_drift_prevents_provider
+run_test test_ai_selected_checkout_unchanged_provider_control
+run_test test_ai_validation_drift_blocks_success_without_publication
 run_test test_ai_session_delivers_large_artifact_prompt
 run_test test_ai_host_publication_success
 run_test test_ai_host_publication_rejected

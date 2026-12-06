@@ -492,7 +492,7 @@ CURL
 run_ai_cli_fixture() {
     local env_root="$1" command="$2" scenario="$3" reject="$4"
     shift 4
-    local work_file=planned.txt package_name="" repo_path="$env_root/projects/repo" test_script
+    local work_file=planned.txt package_name="" repo_path="${AI_CLI_REPO:-$env_root/projects/repo}" test_script
     local -a command_args=()
     if [[ "$command" == dep-update ]]; then
         work_file=package.json
@@ -896,7 +896,7 @@ test_ai_sync_large_manifest_survives_publication_recovery() {
     assert_equals "$head" "$(git -C "$env_root/receiver.git" rev-parse main)" "Receiver contains the exact verified large candidate"
 }
 
-test_ai_sync_first_push_respects_publication_lock() {
+test_ai_sync_live_work_respects_publication_lock() {
     local env_root repo before lock rc=0 evidence
     env_root=$(create_ai_cli_fixture ai-sync) || return 1
     repo="$env_root/projects/repo"
@@ -905,9 +905,12 @@ test_ai_sync_first_push_respects_publication_lock() {
     mkdir "$lock" || return 1
     printf '%s\n' "$$" > "$lock/owner" || return 1
     run_ai_cli_fixture "$env_root" ai-sync session_work false || rc=$?
-    assert_equals 1 "$rc" "First publication honors a live recovery lock"
+    assert_equals 1 "$rc" "A live AI run honors an existing recovery lock"
     evidence=$(jq -er '.data.repos[0].evidence_dir' "$env_root/cli.stdout") || return 1
-    assert_file_exists "$evidence/publication-recovery.json" "Lock contention retains completed work for retry"
+    assert_file_not_exists "$env_root/ntm.args" "Lock contention prevents provider startup"
+    assert_file_not_exists "$evidence/publication-recovery.json" "Unstarted work creates no publication authorization"
+    assert_equals "$before" "$(git -C "$repo" rev-parse HEAD)" "Contending live work preserves the original revision"
+    assert_equals 'actual CLI requested work' "$(cat "$repo/planned.txt")" "Lock refusal preserves the pending requested bytes"
     assert_file_not_exists "$env_root/receiver.git/received-updates" "Contending first push never reaches the receiver"
     assert_equals "$before" "$(git -C "$env_root/receiver.git" rev-parse main)" "Receiver branch remains at its original revision"
     assert_equals "$$" "$(cat "$lock/owner")" "The first publisher leaves the live lock intact"
@@ -917,6 +920,7 @@ test_ai_sync_cli_retry_preserves_verified_work_and_destination() {
     local env_root repo before after evidence rc=0 calls updates preserved lock lock_owner
     env_root=$(create_ai_cli_fixture ai-sync) || return 1
     repo="$env_root/projects/repo"
+    git -C "$repo" remote set-url --push origin "$env_root/receiver.git" || return 1
     before=$(git -C "$repo" rev-parse HEAD) || return 1
     run_ai_cli_fixture "$env_root" ai-sync session_work true || rc=$?
     assert_equals 1 "$rc" "Original AI sync reports the rejected push"
@@ -927,6 +931,10 @@ test_ai_sync_cli_retry_preserves_verified_work_and_destination() {
     calls=$(git hash-object "$env_root/ntm.args") || return 1
     updates=$(git hash-object "$env_root/receiver.git/received-updates") || return 1
     preserved=$(git hash-object "$evidence/publication-recovery.json") || return 1
+    assert_success "Recovery retains the selected origin, original revision and shared Git directory" jq -e --arg common "$repo/.git" \
+        '.schema == 2 and .checkout.expected_url == "owner/repo" and
+         .checkout.ref == "refs/heads/main" and .checkout.head == .work.before_head and
+         .checkout.common_dir == $common' "$evidence/publication-recovery.json"
 
     mkdir "$env_root/legacy-evidence" || return 1
     jq 'del(.checkout) | .schema = 1' "$evidence/publication-recovery.json" > "$env_root/legacy-evidence/publication-recovery.json" || return 1
@@ -952,6 +960,14 @@ test_ai_sync_cli_retry_preserves_verified_work_and_destination() {
     run_ai_cli_fixture "$env_root" ai-sync session_work false "--retry-push=$evidence" || rc=$?
     assert_equals 1 "$rc" "A live publication owner excludes a concurrent retry"
     assert_equals "$lock_owner" "$(cat "$lock/owner")" "A rejected contender preserves the live owner's lock"
+    cp "$repo/base.txt" "$env_root/locked-base.saved" || return 1
+    printf 'Concurrent fresh AI work\n' >> "$repo/base.txt"
+    rc=0
+    run_ai_cli_fixture "$env_root" ai-sync session_work false --no-push || rc=$?
+    assert_equals 1 "$rc" "The same publication owner excludes a fresh AI session"
+    assert_equals "$calls" "$(git hash-object "$env_root/ntm.args")" "A locked fresh run never starts its provider"
+    assert_contains "$(cat "$repo/base.txt")" 'Concurrent fresh AI work' "Lock refusal preserves newly pending work"
+    cp "$env_root/locked-base.saved" "$repo/base.txt" || return 1
     kill -TERM "$lock_owner" || true
     wait "$lock_owner" 2>/dev/null || true
     rc=0
@@ -1008,6 +1024,97 @@ test_ai_sync_cli_retry_preserves_verified_work_and_destination() {
     assert_equals "$updates" "$(git hash-object "$env_root/receiver.git/received-updates")" "Repeated recovery produces no additional receiver update"
     assert_equals "$calls" "$(git hash-object "$env_root/ntm.args")" "Recovery and its refusals never restart the AI provider"
     assert_equals "$preserved" "$(git hash-object "$evidence/publication-recovery.json")" "Recovery preserves the original intent and records attempts separately"
+}
+
+test_ai_sync_cli_preserves_configured_alias_filters() {
+    local env_root repo alias before rc=0 calls
+    env_root=$(create_ai_cli_fixture ai-sync) || return 1
+    repo="$env_root/projects/repo"
+    alias="$env_root/projects/friendly-name"
+    ln -s "$repo" "$alias" || return 1
+    printf 'owner/repo as friendly-name\n' > "$env_root/config/ru/repos.d/public.txt"
+    before=$(git -C "$repo" rev-parse HEAD) || return 1
+    run_ai_cli_fixture "$env_root" ai-sync session_work false --dry-run --include=friendly-name || rc=$?
+    assert_equals 0 "$rc" "Include filters keep matching a configured symlink name"
+    assert_success "Alias preview selects the configured path once" jq -e --arg alias "$alias" \
+        '.data.total == 1 and .data.repos[0].path == $alias' "$env_root/cli.stdout"
+    rc=0
+    run_ai_cli_fixture "$env_root" ai-sync session_work false --dry-run --exclude=friendly-name || rc=$?
+    assert_equals 0 "$rc" "Exclude filters keep matching a configured symlink name"
+    assert_success "Excluded alias does not schedule work" jq -e '.data.total == 0' "$env_root/cli.stdout"
+    assert_file_not_exists "$env_root/ntm.args" "Alias previews never start a provider"
+    rc=0
+    run_ai_cli_fixture "$env_root" ai-sync session_work false --include=friendly-name --no-push || rc=$?
+    assert_equals 0 "$rc" "A single configured alias can execute on its frozen physical root"
+    assert_equals 1 "$(git -C "$repo" rev-list --count "$before..HEAD")" "The alias produces one real requested commit"
+    calls=$(git hash-object "$env_root/ntm.args") || return 1
+    printf 'pending alias work\n' >> "$repo/base.txt"
+    printf 'owner/repo\nowner/repo as friendly-name\n' > "$env_root/config/ru/repos.d/public.txt"
+    rc=0
+    run_ai_cli_fixture "$env_root" ai-sync session_work false --no-push || rc=$?
+    assert_equals 3 "$rc" "Two configured physical aliases fail the complete CLI scan"
+    assert_equals "$calls" "$(git hash-object "$env_root/ntm.args")" "Duplicate physical aliases launch no additional provider"
+    assert_contains "$(cat "$repo/base.txt")" 'pending alias work' "Duplicate selection preserves pending content"
+}
+
+test_ai_sync_cli_origin_drift_blocks_publication() {
+    local env_root repo before rc=0
+    env_root=$(create_ai_cli_fixture ai-sync) || return 1
+    repo="$env_root/projects/repo"
+    before=$(git -C "$repo" rev-parse HEAD) || return 1
+    git -C "$repo" remote set-url --push origin "$env_root/receiver.git" || return 1
+    cat > "$repo/.git/hooks/post-commit" <<'HOOK'
+#!/usr/bin/env bash
+git remote set-url origin https://github.com/different-owner/other-repo.git
+HOOK
+    chmod +x "$repo/.git/hooks/post-commit" || return 1
+    run_ai_cli_fixture "$env_root" ai-sync session_work false || rc=$?
+    assert_equals 1 "$rc" "A changed origin during real local work cannot become a successful AI run"
+    assert_success "Identity drift leaves publication blocked" jq -e \
+        '.data.failed == 1 and .data.repos[0].work.status == "failed" and
+         .data.repos[0].publication.status == "blocked" and
+         (.data.repos[0].work.error | contains("identity changed"))' "$env_root/cli.stdout"
+    assert_equals 1 "$(git -C "$repo" rev-list --count "$before..HEAD")" "Useful requested local work survives identity refusal"
+    assert_equals 'actual CLI requested work' "$(git -C "$repo" show HEAD:planned.txt)" "Identity refusal preserves actual requested bytes"
+    assert_equals "$env_root/receiver.git" "$(git -C "$repo" remote get-url --push origin)" "The intended receiver stayed fixed during origin drift"
+    assert_equals "$before" "$(git -C "$env_root/receiver.git" rev-parse refs/heads/main)" "The fixed receiver never receives the invalidly bound candidate"
+    assert_file_not_exists "$env_root/receiver.git/received-updates" "Origin drift is detected before the first push"
+}
+
+test_ai_sync_cli_linked_worktree_shares_publication_lock() {
+    local env_root repo linked lock lock_owner before after rc=0 evidence calls
+    env_root=$(create_ai_cli_fixture ai-sync) || return 1
+    repo="$env_root/projects/repo"
+    linked="$env_root/projects/linked-work"
+    git -C "$repo" worktree add --quiet -b linked "$linked" || return 1
+    cp "$repo/planned.txt" "$linked/planned.txt" || return 1
+    printf 'owner/repo@linked as linked-work\n' > "$env_root/config/ru/repos.d/public.txt"
+    before=$(git -C "$repo" rev-parse HEAD) || return 1
+    lock="$repo/.git/ru-ai-publication.lock"
+    mkdir "$lock" || return 1
+    sleep 30 &
+    lock_owner=$!
+    printf '%s\n' "$lock_owner" > "$lock/owner"
+    AI_CLI_REPO="$linked" run_ai_cli_fixture "$env_root" ai-sync session_work false || rc=$?
+    assert_equals 1 "$rc" "A common-directory publication lock excludes linked-worktree sessions"
+    assert_file_not_exists "$env_root/ntm.args" "Locked linked work launches no provider"
+    assert_equals "$lock_owner" "$(cat "$lock/owner")" "The linked contender preserves a live owner's lock"
+    kill -TERM "$lock_owner" || true
+    wait "$lock_owner" 2>/dev/null || true
+    rc=0
+    AI_CLI_REPO="$linked" run_ai_cli_fixture "$env_root" ai-sync session_work false || rc=$?
+    assert_equals 0 "$rc" "The linked worktree executes after reclaiming an exited owner"
+    after=$(git -C "$linked" rev-parse HEAD) || return 1
+    assert_not_equals "$before" "$after" "The linked branch receives the requested real commit"
+    assert_equals "$after" "$(git -C "$env_root/receiver.git" rev-parse refs/heads/linked)" "Linked publication reaches its exact requested branch"
+    assert_equals "$before" "$(git -C "$repo" rev-parse HEAD)" "The primary checkout remains on its original revision"
+    assert_file_not_exists "$lock/owner" "Successful linked work releases the shared lock"
+    evidence=$(jq -er '.data.repos[0].evidence_dir' "$env_root/cli.stdout") || return 1
+    calls=$(git hash-object "$env_root/ntm.args") || return 1
+    rc=0
+    AI_CLI_REPO="$linked" run_ai_cli_fixture "$env_root" ai-sync session_work false "--retry-push=$evidence" || rc=$?
+    assert_equals 0 "$rc" "Unchanged linked-worktree publication remains recoverable"
+    assert_equals "$calls" "$(git hash-object "$env_root/ntm.args")" "Linked recovery never starts the provider again"
 }
 
 assert_ai_sync_cli_stops_owned_publication() {
@@ -1348,9 +1455,12 @@ run_test test_dep_update_cli_native_pnpm
 run_test test_dep_update_cli_pnpm_refuses_ignored_inputs
 run_test test_ai_cli_host_publication_success_and_refusal
 run_test test_ai_sync_large_manifest_survives_publication_recovery
-run_test test_ai_sync_first_push_respects_publication_lock
+run_test test_ai_sync_live_work_respects_publication_lock
 run_test test_ai_sync_cli_retry_preserves_verified_work_and_destination
 run_test test_ai_sync_cli_interrupts_initial_publication
+run_test test_ai_sync_cli_preserves_configured_alias_filters
+run_test test_ai_sync_cli_origin_drift_blocks_publication
+run_test test_ai_sync_cli_linked_worktree_shares_publication_lock
 run_test test_ai_sync_cli_retry_interrupts_owned_publication
 run_test test_ai_sync_cli_retry_deadline_stops_owned_publication
 run_test test_ai_cli_dry_run_is_read_only
