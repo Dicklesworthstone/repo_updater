@@ -43,6 +43,29 @@ test_acquire_state_lock_creates_lock_file() {
     cleanup_temp_dirs
 }
 
+test_recover_state_lock_after_worker_is_killed() {
+    local temp worker i state_dir
+    temp=$(create_test_env) || return 1
+    local RU_STATE_DIR="$temp/state"
+    state_dir=$(get_review_state_dir) || return 1
+    ( acquire_state_lock || exit 1
+      : > "$temp/entered"
+      exec sleep 10 ) &
+    worker=$!
+    for ((i=0; i<200; i++)); do
+        [[ ! -f "$temp/entered" ]] || break
+        sleep 0.01
+    done
+    [[ -f "$temp/entered" ]] || return 1
+    assert_equals "$worker" "$(jq -r .pid "$state_dir/state.lock.info")" "State diagnostics identify the actual worker" || return 1
+    kill -KILL "$worker" || return 1
+    wait "$worker" 2>/dev/null || true
+    mv "$state_dir/state.lock.info" "$temp/old-info" || return 1
+    assert_success "A new state operation recovers without the optional crash sidecar" acquire_state_lock || return 1
+    assert_equals "$BASHPID" "$(cat "$state_dir/state.lock.d/owner")" "The new state operation owns the lock"
+    release_state_lock
+}
+
 test_acquire_state_lock_safe_from_injection() {
     local test_name="acquire_state_lock: safe from eval injection"
     log_test_start "$test_name"
@@ -75,6 +98,7 @@ test_acquire_state_lock_safe_from_injection() {
 }
 
 run_test test_acquire_state_lock_creates_lock_file
+run_test test_recover_state_lock_after_worker_is_killed
 run_test test_acquire_state_lock_safe_from_injection
 
 print_results

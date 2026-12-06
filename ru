@@ -338,17 +338,26 @@ _set_out_array() {
 # Bash noclobber provides the exclusive admission check independently.
 #------------------------------------------------------------------------------
 
+# A failed signal probe can mean a live process owned by another user.
+# Accept only a representable PID and the explicit no-such-process result.
+dir_lock_pid_is_dead() {
+    local pid="$1" diagnostic
+    [[ "$pid" =~ ^[1-9][0-9]{0,9}$ ]] && (( pid <= 2147483647 )) || return 1
+    diagnostic=$(LC_ALL=C kill -0 "$pid" 2>&1) && return 1
+    [[ "$diagnostic" == *'No such process' ]]
+}
+
 dir_lock_lifecycle_release() {
     local _dlr_guard="$1" _dlr_expected="${2:-}"
     local _dlr_caller="${BASHPID:-$$}" _dlr_record _dlr_pid _dlr_token
-    [[ -d "$_dlr_guard" && ! -L "$_dlr_guard" && ! -L "$_dlr_guard/owner" ]] || return 1
+    [[ -d "$_dlr_guard" && ! -L "$_dlr_guard" && -f "$_dlr_guard/owner" && ! -L "$_dlr_guard/owner" ]] || return 1
     IFS= read -r _dlr_record 2>/dev/null < "$_dlr_guard/owner" || return 1
     [[ "$_dlr_record" =~ ^([1-9][0-9]*)\ ([a-zA-Z0-9]{12})$ ]] || return 1
     _dlr_pid="${BASH_REMATCH[1]}"
     _dlr_token="${BASH_REMATCH[2]}"
     if [[ -n "$_dlr_expected" ]]; then
         [[ "$_dlr_record" == "$_dlr_expected" && "$_dlr_pid" == "$_dlr_caller" ]] || return 1
-    elif kill -0 "$_dlr_pid" 2>/dev/null; then
+    elif ! dir_lock_pid_is_dead "$_dlr_pid"; then
         return 1
     fi
     (
@@ -359,7 +368,7 @@ dir_lock_lifecycle_release() {
         [[ -f owner && ! -L owner ]] || exit 1
         IFS= read -r _dlr_current < owner || exit 1
         [[ "$_dlr_current" == "$_dlr_record" ]] || exit 1
-        [[ -n "$_dlr_expected" ]] || ! kill -0 "$_dlr_pid" 2>/dev/null || exit 1
+        [[ -n "$_dlr_expected" ]] || dir_lock_pid_is_dead "$_dlr_pid" || exit 1
         rm -f -- owner
     ) || return 1
     # Every new guard starts nonempty, so a delayed rmdir cannot remove it.
@@ -453,7 +462,7 @@ dir_lock_release() {
             elif [[ ! -f owner || -L owner ]] ||
                  ! IFS= read -r owner_pid < owner || [[ ! "$owner_pid" =~ ^[1-9][0-9]*$ ]]; then
                 release_rc=1
-            elif [[ "$owner_pid" != "$caller_pid" ]] && kill -0 "$owner_pid" 2>/dev/null; then
+            elif [[ "$owner_pid" != "$caller_pid" ]] && ! dir_lock_pid_is_dead "$owner_pid"; then
                 release_rc=1
             elif ! rm -f -- owner; then
                 release_rc=1
@@ -466,6 +475,44 @@ dir_lock_release() {
     )
 }
 
+# Retire an ordinary PID-only lock after its owner died. Bare try-lock
+# callers manage their own recovery policy (some retain shutdown evidence).
+dir_lock_reap_dead_owner() {
+    local lock_dir="$1" dead_pid retired guard rc=0
+    [[ "$lock_dir" == /* ]] || lock_dir="$PWD/$lock_dir"
+    [[ -d "$lock_dir" && ! -L "$lock_dir" && -f "$lock_dir/owner" && ! -L "$lock_dir/owner" ]] || return 1
+    IFS= read -r dead_pid < "$lock_dir/owner" || return 1
+    dir_lock_pid_is_dead "$dead_pid" || return 1
+
+    guard="${lock_dir}.lifecycle"
+    retired=$(mktemp -d "${lock_dir}.retired.XXXXXXXXXXXX") || return 1
+    (
+        local guard_owner=""
+        dir_lock_lifecycle_try_acquire "$guard" guard_owner || exit 1
+        trap 'dir_lock_lifecycle_release "$guard" "$guard_owner"' EXIT
+        [[ -d "$lock_dir" && ! -L "$lock_dir" && -f "$lock_dir/owner" && ! -L "$lock_dir/owner" ]] || exit 1
+        shopt -s dotglob nullglob
+        local -a entries=("$lock_dir"/*)
+        [[ ${#entries[@]} -eq 1 && "${entries[0]}" == "$lock_dir/owner" ]] || exit 1
+        cmp -s -- "$lock_dir/owner" <(printf '%s\n' "$dead_pid") || exit 1
+        dir_lock_pid_is_dead "$dead_pid" || exit 1
+        # The rename is the guard-owning process itself: if it is killed,
+        # no surviving mv can later move a replacement holder. Retire the
+        # complete directory so a crash never leaves an anonymous main lock.
+        exec mv -- "$lock_dir" "$retired/lock"
+    ) || rc=$?
+    # After exec the guard identifies the exited mv PID. The existing
+    # stale-guard protocol checks ownership again before removing it.
+    dir_lock_lifecycle_release "$guard" 2>/dev/null || true
+    if [[ -d "$retired/lock" && ! -L "$retired/lock" ]]; then
+        rm -f -- "$retired/lock/owner" && rmdir -- "$retired/lock" || rc=1
+    else
+        rc=1
+    fi
+    rmdir -- "$retired" 2>/dev/null || rc=1
+    return "$rc"
+}
+
 # Blocking acquire with timeout (seconds). Returns 0 if acquired.
 dir_lock_acquire() {
     local lock_dir="$1"
@@ -474,7 +521,8 @@ dir_lock_acquire() {
     start=$(date +%s)
 
     while true; do
-        if dir_lock_try_acquire "$lock_dir"; then
+        if dir_lock_try_acquire "$lock_dir" ||
+           { dir_lock_reap_dead_owner "$lock_dir" && dir_lock_try_acquire "$lock_dir"; }; then
             return 0
         fi
 
@@ -3751,17 +3799,13 @@ capture_ai_session_work() {
 # Live work and recovery run in isolated deadline workers. Their common Git
 # directory lock also excludes linked worktrees through receiver confirmation.
 acquire_ai_publication_lock() {
-    local repo="$1" common_dir lock lock_owner lock_cleanup
+    local repo="$1" common_dir lock lock_cleanup
     git_routing_environment_safe || return 1
     common_dir=$(git -C "$repo" rev-parse --git-common-dir) || return 1
     [[ "$common_dir" == /* ]] || common_dir="$repo/$common_dir"
     common_dir=$(cd -- "$common_dir" && pwd -P) || return 1
     lock="$common_dir/ru-ai-publication.lock"
     [[ ! -L "$lock" && ! -L "$lock/owner" ]] || return 1
-    if [[ -f "$lock/owner" ]] && IFS= read -r lock_owner < "$lock/owner" &&
-       [[ "$lock_owner" =~ ^[1-9][0-9]*$ ]] && ! kill -0 "$lock_owner" 2>/dev/null; then
-        dir_lock_release "$lock" || return 1
-    fi
     if ! dir_lock_acquire "$lock" 0; then
         log_error "Another AI run or publisher owns this repository"
         return 1
@@ -5574,7 +5618,7 @@ save_dep_update_publication() {
 # and guarded publication transport without starting package tools or agents.
 retry_dep_update_publication_work() {
     local receipt="$1" attempt="$2" dry_run="$3"
-    local repo head ref before tree target git_dir common lock lock_owner lock_cleanup changes
+    local repo head ref before tree target git_dir common lock lock_cleanup changes
     local expected_commits actual_commits commit previous dep_update_checkout_binding="" dep_update_checkout_root=""
     repo=$(run_with_input "$receipt" jq -r '.repo') || return 1
     head=$(run_with_input "$receipt" jq -r '.after_head') || return 1
@@ -5594,10 +5638,6 @@ retry_dep_update_publication_work() {
     common=$(cd "$common" && pwd -P) || return 1
     lock="$common/ru-dep-update.lock"
     [[ ! -L "$lock" && ! -L "$lock/owner" ]] || return 1
-    if [[ -f "$lock/owner" ]] && IFS= read -r lock_owner < "$lock/owner" &&
-       [[ "$lock_owner" =~ ^[1-9][0-9]*$ ]] && ! kill -0 "$lock_owner" 2>/dev/null; then
-        dir_lock_release "$lock" || return 1
-    fi
     if ! dir_lock_acquire "$lock" 0; then
         log_error "Another dependency update or publication retry owns this repository"
         return 1
@@ -5702,7 +5742,7 @@ run_dep_update_transactions() {
     local repo="$1" plan="$2" test_command="$3" timeout_seconds="$4" agent="$5" no_push="$6" max_attempts="$7"
     local inherited_deadline="${8:-}"
     local dep_update_checkout_binding="${9:-}" dep_update_checkout_root=""
-    local started=$SECONDS deadline count requests evidence head ref initial_head common lock lock_owner lock_cleanup target=null npm_lock=""
+    local started=$SECONDS deadline count requests evidence head ref initial_head common lock lock_cleanup target=null npm_lock=""
     local status=success result_exit=0 publication=not_requested error="" error_code=repository_preflight_failed records='[]' updated_count=0
     local request ordinal=0 attempt candidate_repo prompt single_plan session session_exit remaining candidate record dep_status operation_exit
     local dep_update_python_context="" dep_update_yarn_context=""
@@ -5765,13 +5805,8 @@ run_dep_update_transactions() {
     else
         [[ "$common" == /* ]] || common="$repo/$common"
         lock="$common/ru-dep-update.lock"
-        # Transactions and publication retries share the same owned lock.
-        # Anonymous legacy directories are not evidence of a dead owner.
-        if [[ -f "$lock/owner" ]] && IFS= read -r lock_owner < "$lock/owner" &&
-           [[ "$lock_owner" =~ ^[1-9][0-9]*$ ]] && ! kill -0 "$lock_owner" 2>/dev/null; then
-            dir_lock_release "$lock" || true
-        fi
-        if ! dir_lock_try_acquire "$lock"; then
+        # Share the same zero-wait, dead-owner recovery as publication retries.
+        if ! dir_lock_acquire "$lock" 0; then
             error='Another dependency update owns this repository, or its ownership lock needs inspection'
         else
             # Remove only the empty lock acquired by this process; never steal.
@@ -26690,26 +26725,19 @@ acquire_state_lock() {
     STATE_LOCK_DIR="$state_dir/state.lock.d"
     STATE_LOCK_INFO_FILE="$state_dir/state.lock.info"
 
-    # If a stale lock exists (crashed process), clean it up.
-    if [[ -d "$STATE_LOCK_DIR" && -f "$STATE_LOCK_INFO_FILE" ]]; then
-        local lock_pid
-        lock_pid=$(jq -r '.pid // empty' "$STATE_LOCK_INFO_FILE" 2>/dev/null)
-        if [[ ! "$lock_pid" =~ ^[0-9]+$ ]]; then
-            rm -f "$STATE_LOCK_INFO_FILE" 2>/dev/null || true
-            dir_lock_release "$STATE_LOCK_DIR"
-        elif ! kill -0 "$lock_pid" 2>/dev/null; then
-            rm -f "$STATE_LOCK_INFO_FILE" 2>/dev/null || true
-            dir_lock_release "$STATE_LOCK_DIR"
-        fi
-    fi
-
+    # The lifecycle guard and directory owner govern acquisition. The sidecar
+    # is diagnostic and may be missing or stale after a crash.
+    [[ ! -L "$STATE_LOCK_INFO_FILE" && ( ! -e "$STATE_LOCK_INFO_FILE" || -f "$STATE_LOCK_INFO_FILE" ) ]] || return 1
     if ! dir_lock_acquire "$STATE_LOCK_DIR" 60; then
         log_error "Failed to acquire state lock"
         return 1
     fi
 
     printf '{"pid":%s,"started_at":"%s"}\n' \
-        "$$" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" > "$STATE_LOCK_INFO_FILE"
+        "${BASHPID:-$$}" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" > "$STATE_LOCK_INFO_FILE" || {
+        dir_lock_release "$STATE_LOCK_DIR"
+        return 1
+    }
     return 0
 }
 

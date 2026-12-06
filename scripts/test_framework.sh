@@ -1488,6 +1488,8 @@ source_ru_function() {
     # Load them once up front so unit tests don't need to manually list them.
     if [[ -z "${TF_RU_LOCKS_LOADED:-}" ]]; then
         local lock_body
+        lock_body=$(sed -n '/^dir_lock_pid_is_dead()/,/^}/p' "$project_dir/ru")
+        eval "$lock_body"
         lock_body=$(sed -n '/^dir_lock_lifecycle_release()/,/^}/p' "$project_dir/ru")
         eval "$lock_body"
         lock_body=$(sed -n '/^dir_lock_lifecycle_try_acquire()/,/^}/p' "$project_dir/ru")
@@ -1495,6 +1497,8 @@ source_ru_function() {
         lock_body=$(sed -n '/^dir_lock_try_acquire()/,/^}/p' "$project_dir/ru")
         eval "$lock_body"
         lock_body=$(sed -n '/^dir_lock_release()/,/^}/p' "$project_dir/ru")
+        eval "$lock_body"
+        lock_body=$(sed -n '/^dir_lock_reap_dead_owner()/,/^}/p' "$project_dir/ru")
         eval "$lock_body"
         lock_body=$(sed -n '/^dir_lock_acquire()/,/^}/p' "$project_dir/ru")
         eval "$lock_body"

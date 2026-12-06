@@ -400,7 +400,7 @@ test_lock_release_from_exit_trap_leaves_no_guard() {
     # leaves the lifecycle guard behind. This discriminates only when the
     # suite's bash is older than 5.
     rc=0
-    bash -c "$(declare -f dir_lock_lifecycle_release dir_lock_lifecycle_try_acquire dir_lock_try_acquire dir_lock_release)
+    bash -c "$(declare -f dir_lock_pid_is_dead dir_lock_lifecycle_release dir_lock_lifecycle_try_acquire dir_lock_try_acquire dir_lock_release)
         dir_lock_try_acquire '$lock' || exit 9
         trap \"dir_lock_release '$lock'\" EXIT" || rc=$?
     assert_equals 0 "$rc" "The child shell acquires the lock"
@@ -450,6 +450,45 @@ test_lock_acquisition_recovers_after_guard_owner_is_killed() {
     wait "$worker" 2>/dev/null || true
     assert_success "SIGKILL cannot permanently orphan the acquisition guard" dir_lock_try_acquire "$lock"
     if [[ -f "$lock/owner" ]]; then dir_lock_release "$lock" || return 1; fi
+}
+
+test_killed_stale_lock_renamer_cannot_move_a_later_owner() {
+    local temp lock dead reclaimer renamer guard_pid caller="$BASHPID" rc=0
+    temp=$(create_test_env) || return 1
+    lock="$temp/work.lock"
+    mkdir "$lock" "$temp/bin" || return 1
+    ( exit 0 ) & dead=$!
+    wait "$dead" || return 1
+    printf '%s\n' "$dead" > "$lock/owner"
+    local real_mv
+    real_mv=$(type -P mv) || return 1
+    cat > "$temp/bin/mv" <<'MOVE'
+#!/usr/bin/env bash
+if [[ "$1" == -- && "$2" == "$LOCK_TEST_PATH" && "$3" == "$LOCK_TEST_PATH".retired.*/lock ]]; then
+    printf '%s\n' "$$" > "$LOCK_TEST_BARRIER/renamer"
+    for ((i=0; i<400; i++)); do
+        [[ ! -e "$LOCK_TEST_BARRIER/continue" ]] || break
+        sleep 0.01
+    done
+fi
+exec "$LOCK_TEST_MV" "$@"
+MOVE
+    chmod +x "$temp/bin/mv" || return 1
+    ( export PATH="$temp/bin:$PATH" LOCK_TEST_PATH="$lock" LOCK_TEST_BARRIER="$temp" LOCK_TEST_MV="$real_mv"
+      dir_lock_acquire "$lock" 0 ) &
+    reclaimer=$!
+    wait_for_lock_test_file "$temp/renamer" || return 1
+    read -r renamer < "$temp/renamer" || return 1
+    read -r guard_pid _ < "$lock.lifecycle/owner" || return 1
+    assert_equals "$renamer" "$guard_pid" "The potentially delayed rename owns the lifecycle guard" || return 1
+    assert_fails "A competing zero-timeout recovery cannot enter during retirement" dir_lock_acquire "$lock" 0 || return 1
+    kill -KILL "$renamer" || return 1
+    wait "$reclaimer" 2>/dev/null || rc=$?
+    assert_not_equals 0 "$rc" "Killing the rename cannot grant admission to its caller" || return 1
+    assert_success "A later caller recovers the still-complete abandoned lock" dir_lock_acquire "$lock" 0 || return 1
+    : > "$temp/continue"
+    assert_equals "$caller" "$(cat "$lock/owner")" "No delayed rename can displace the later holder" || return 1
+    dir_lock_release "$lock"
 }
 
 test_lock_delayed_release_preserves_same_pid_reacquisition() {
@@ -828,6 +867,7 @@ run_test test_check_stale_lock_valid_lock
 run_test test_acquire_review_lock_fails_when_held
 run_test test_lock_release_from_exit_trap_leaves_no_guard
 run_test test_lock_acquisition_recovers_after_guard_owner_is_killed
+run_test test_killed_stale_lock_renamer_cannot_move_a_later_owner
 run_test test_lock_delayed_release_preserves_same_pid_reacquisition
 run_test test_lock_lifecycle_forced_kill_preserves_live_holder
 run_test test_lock_lifecycle_stale_cleaner_cannot_release_new_guard

@@ -182,35 +182,105 @@ test_stale_release_cannot_remove_new_holder() {
 }
 
 test_dir_lock_stale_cleanup() {
-    local test_name="dir_lock_acquire: cleans stale lock"
-    log_test_start "$test_name"
+    local temp lock_dir holder caller="$BASHPID" i
+    temp=$(create_temp_dir) || return 1
+    lock_dir="$temp/queue.lock"
+    ( dir_lock_try_acquire "$lock_dir" || exit 1
+      : > "$temp/entered"
+      exec sleep 10 ) &
+    holder=$!
+    for ((i=0; i<200; i++)); do
+        [[ ! -f "$temp/entered" ]] || break
+        sleep 0.01
+    done
+    [[ -f "$temp/entered" ]] || return 1
+    assert_equals "$holder" "$(cat "$lock_dir/owner")" "The background holder acquired the real queue lock" || return 1
+    kill -KILL "$holder" || return 1
+    wait "$holder" 2>/dev/null || true
+    assert_success "A zero-timeout contender can reclaim the dead owner's lock" dir_lock_acquire "$lock_dir" 0 || return 1
+    assert_equals "$caller" "$(cat "$lock_dir/owner")" "The successor owns a fresh lock" || return 1
+    assert_fails "A live successor remains exclusive" dir_lock_acquire "$lock_dir" 0 || return 1
+    assert_success "The new holder releases normally" dir_lock_release "$lock_dir" || return 1
+    assert_equals '' "$(compgen -G "$lock_dir.retired.*")" "Normal recovery cleans its private retirement directory"
+}
 
-    if ! require_function "dir_lock_acquire"; then
-        return 0
-    fi
-    if ! require_function "dir_lock_release"; then
-        return 0
-    fi
+test_dir_lock_stale_recovery_preserves_ambiguous_records() {
+    local temp lock_dir dead scenario before after
+    temp=$(create_temp_dir) || return 1
+    ( exit 0 ) & dead=$!
+    wait "$dead" || return 1
+    for scenario in anonymous malformed multiline overflow owner_link root_link fifo extra permission; do
+        lock_dir="$temp/$scenario"
+        if [[ "$scenario" == root_link ]]; then
+            mkdir "$temp/external" || return 1
+            ln -s "$temp/external" "$lock_dir" || return 1
+        else
+            mkdir "$lock_dir" || return 1
+        fi
+        case "$scenario" in
+            anonymous) ;;
+            malformed) printf 'bad\n' > "$lock_dir/owner" ;;
+            multiline) printf '%s\nextra\n' "$dead" > "$lock_dir/owner" ;;
+            overflow) printf '9999999999\n' > "$lock_dir/owner" ;;
+            owner_link) printf '%s\n' "$dead" > "$temp/external-owner"; ln -s "$temp/external-owner" "$lock_dir/owner" ;;
+            fifo) mkfifo "$lock_dir/owner" || return 1 ;;
+            extra) printf '%s\n' "$dead" > "$lock_dir/owner"; touch "$lock_dir/.pending" ;;
+            *) printf '%s\n' "$dead" > "$lock_dir/owner" ;;
+        esac
+        before=""
+        [[ ! -f "$lock_dir/owner" ]] || before=$(git hash-object "$lock_dir/owner")
+        if (
+            if [[ "$scenario" == permission ]]; then
+                kill() { printf 'Operation not permitted\n' >&2; return 1; }
+            fi
+            dir_lock_acquire "$lock_dir" 0
+        ); then
+            fail "Unexpected recovery of $scenario lock"
+            return 1
+        fi
+        [[ -d "$lock_dir" ]] || return 1
+        after=""
+        [[ ! -f "$lock_dir/owner" ]] || after=$(git hash-object "$lock_dir/owner")
+        assert_equals "$before" "$after" "Recovery preserves $scenario owner evidence" || return 1
+    done
+}
 
-    local lock_dir
-    lock_dir="$(create_temp_dir)/queue.lock"
-    mkdir -p "$lock_dir"
-    printf '%s\n' "99999" > "$lock_dir/owner"
-
-    # NOTE: Stale lock cleanup is not yet implemented in dir_lock_acquire.
-    # This test will pass once the feature is added. For now, we skip
-    # rather than fail, since the function works correctly for its
-    # primary use case (contention detection).
-    if ! dir_lock_acquire "$lock_dir" 1 2>/dev/null; then
-        skip_test "stale lock cleanup not yet implemented in dir_lock_acquire"
-        dir_lock_release "$lock_dir" 2>/dev/null || true
-        return 0
-    fi
-
-    assert_true "[[ -d \"$lock_dir\" ]]" "lock directory exists"
-    assert_success "release lock" dir_lock_release "$lock_dir"
-
-    log_test_pass "$test_name"
+test_dir_lock_recovery_rechecks_replaced_owner() {
+    local temp lock_dir dead contender i rc=0 caller="$BASHPID"
+    temp=$(create_temp_dir) || return 1
+    lock_dir="$temp/queue.lock"
+    mkdir "$lock_dir" || return 1
+    ( exit 0 ) & dead=$!
+    wait "$dead" || return 1
+    printf '%s\n' "$dead" > "$lock_dir/owner"
+    (
+        # Called by the extracted lock helpers with a template argument.
+        # shellcheck disable=SC2120
+        mktemp() {
+            if [[ "${!#}" == "$lock_dir.retired."* ]]; then
+                : > "$temp/observed"
+                local j
+                for ((j=0; j<400; j++)); do
+                    [[ ! -f "$temp/resume" ]] || break
+                    sleep 0.01
+                done
+            fi
+            command mktemp "$@"
+        }
+        dir_lock_acquire "$lock_dir" 0
+    ) &
+    contender=$!
+    for ((i=0; i<200; i++)); do
+        [[ ! -f "$temp/observed" ]] || break
+        sleep 0.01
+    done
+    [[ -f "$temp/observed" ]] || return 1
+    dir_lock_release "$lock_dir" && dir_lock_try_acquire "$lock_dir" || return 1
+    : > "$temp/resume"
+    wait "$contender" || rc=$?
+    assert_equals 1 "$rc" "A stale observation cannot retire a replacement lock" || return 1
+    assert_equals "$caller" "$(cat "$lock_dir/owner")" "The replacement keeps its ownership" || return 1
+    dir_lock_release "$lock_dir"
 }
 
 test_backoff_trigger_creates_state() {
@@ -662,6 +732,8 @@ run_test test_dir_lock_rejects_false_mkdir_success
 run_test test_dir_lock_preserves_live_foreign_owner
 run_test test_stale_release_cannot_remove_new_holder
 run_test test_dir_lock_stale_cleanup
+run_test test_dir_lock_stale_recovery_preserves_ambiguous_records
+run_test test_dir_lock_recovery_rechecks_replaced_owner
 run_test test_backoff_trigger_creates_state
 run_test test_backoff_trigger_writes_reason
 run_test test_backoff_trigger_extends_when_active
