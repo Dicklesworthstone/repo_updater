@@ -24465,10 +24465,10 @@ dashboard_prompt_line() {
         return 1
     fi
 
-    exit_alt_screen
+    exit_alt_screen >&2
     printf '%s' "$prompt" >&2
     IFS= read -r input
-    enter_alt_screen
+    enter_alt_screen >&2
     DASHBOARD_STATE[refresh_needed]="true"
     echo "$input"
 }
@@ -25187,10 +25187,12 @@ render_questions_panel() {
     # Render visible questions
     local visible_rows=$((max_rows - 4))
     local scroll_offset="${DASHBOARD_STATE[scroll_offset]}"
-    if [[ "$scroll_offset" -ge "$count" ]]; then
-        scroll_offset=0
-        DASHBOARD_STATE[scroll_offset]=0
+    if (( selected_idx < scroll_offset )); then
+        scroll_offset=$selected_idx
+    elif (( selected_idx >= scroll_offset + visible_rows )); then
+        scroll_offset=$((selected_idx - visible_rows + 1))
     fi
+    DASHBOARD_STATE[scroll_offset]=$scroll_offset
     local end_idx=$((scroll_offset + visible_rows))
     [[ $end_idx -gt $count ]] && end_idx=$count
 
@@ -25335,11 +25337,9 @@ render_dashboard() {
 }
 
 # Handle single keypress
-# Args: $1=key, $2=questions_count
-# Returns: action to take (answer:N, expand, drill, skip, apply, quit, none)
+# Write the action in the caller's variable so navigation state persists.
 handle_dashboard_keypress() {
-    local key="$1"
-    local questions_count="$2"
+    local key="$1" questions_count="$2" key_action=none
     local selected="${DASHBOARD_STATE[selected_index]}"
 
     case "$key" in
@@ -25347,7 +25347,7 @@ handle_dashboard_keypress() {
         [1-9])
             local idx=$((key - 1))
             if [[ $idx -lt $questions_count ]]; then
-                echo "answer:$idx"
+                key_action="answer:$idx"
             fi
             ;;
 
@@ -25356,13 +25356,13 @@ handle_dashboard_keypress() {
             if [[ $((selected + 1)) -lt $questions_count ]]; then
                 DASHBOARD_STATE[selected_index]=$((selected + 1))
             fi
-            echo "refresh"
+            key_action=refresh
             ;;
         k|$'\x1b[A')  # k or up arrow
             if [[ $selected -gt 0 ]]; then
                 DASHBOARD_STATE[selected_index]=$((selected - 1))
             fi
-            echo "refresh"
+            key_action=refresh
             ;;
         $'\t'|$'\x1b[C'|$'\x1b[D')  # tab or left/right arrows
             case "${DASHBOARD_STATE[panel_focus]}" in
@@ -25370,38 +25370,36 @@ handle_dashboard_keypress() {
                 sessions) DASHBOARD_STATE[panel_focus]="summary" ;;
                 *) DASHBOARD_STATE[panel_focus]="questions" ;;
             esac
-            echo "refresh"
+            key_action=refresh
             ;;
 
         # Expand/collapse
-        $'\x0a'|$'\x0d')  # Enter
+        ''|$'\x0a'|$'\x0d')  # read -n1 consumes the newline delimiter on Enter
             if [[ "${DASHBOARD_STATE[expanded_question]}" == "$selected" ]]; then
                 DASHBOARD_STATE[expanded_question]=""
             else
                 DASHBOARD_STATE[expanded_question]="$selected"
             fi
-            echo "refresh"
+            key_action=refresh
             ;;
 
         # Actions
-        d) echo "drill:$selected" ;;
-        f) echo "patch" ;;
-        s) echo "skip:$selected" ;;
-        S) echo "skip_all" ;;
-        z) echo "snooze:$selected" ;;
-        t) echo "template:$selected" ;;
-        a) echo "apply" ;;
-        b) echo "bulk_apply" ;;
-        p) echo "pause" ;;
-        r) echo "resume" ;;
-        q) echo "quit" ;;
-        h) echo "help" ;;
-        '/') echo "search" ;;
-        $'\x1b') echo "cancel" ;;
-
-        # Ignore other keys
-        *) echo "none" ;;
+        d) key_action="drill:$selected" ;;
+        f) key_action="patch" ;;
+        s) key_action="skip:$selected" ;;
+        S) key_action=skip_all ;;
+        z) key_action="snooze:$selected" ;;
+        t) key_action="template:$selected" ;;
+        a) key_action=apply ;;
+        b) key_action=bulk_apply ;;
+        p) key_action=pause ;;
+        r) key_action=resume ;;
+        q) key_action=quit ;;
+        h) key_action=help ;;
+        '/') key_action=search ;;
+        $'\x1b') key_action=cancel ;;
     esac
+    _set_out_var "$3" "$key_action"
 }
 
 # Read a keypress (handles escape sequences for arrow keys)
@@ -25870,7 +25868,7 @@ run_dashboard() {
             fi
 
             local action=""
-            action=$(handle_dashboard_keypress "$key" "$questions_count")
+            handle_dashboard_keypress "$key" "$questions_count" action
 
             case "$action" in
                 answer:*)
@@ -25943,10 +25941,14 @@ run_dashboard() {
                     local query
                     query=$(dashboard_prompt_line "Search: ")
                     DASHBOARD_STATE[filter_query]="$query"
+                    DASHBOARD_STATE[selected_index]=0
+                    DASHBOARD_STATE[expanded_question]=""
                     DASHBOARD_STATE[refresh_needed]="true"
                     ;;
                 cancel)
                     DASHBOARD_STATE[filter_query]=""
+                    DASHBOARD_STATE[selected_index]=0
+                    DASHBOARD_STATE[expanded_question]=""
                     DASHBOARD_STATE[refresh_needed]="true"
                     ;;
             esac

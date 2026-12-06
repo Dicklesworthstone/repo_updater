@@ -344,6 +344,65 @@ EOF
     log_test_pass "question TUI: drill-down context available"
 }
 
+test_live_dashboard_question_selection() {
+    if ! command -v python3 >/dev/null || ! command -v jq >/dev/null; then
+        skip_test "Dashboard selection requires python3 and jq"
+        return 0
+    fi
+    e2e_setup
+    setup_question_env
+    jq -n '[range(1; 5) | {repo:("owner/repo" + tostring), id:tostring, status:"pending",
+        prompt:("Question " + tostring), number:., context:"Navigation fixture"}]' > "$(get_questions_file)"
+
+    local rc=0
+    python3 - "$E2E_RU_SCRIPT" <<'PY' || rc=$?
+import os, pty, select, subprocess, sys, time
+
+master, slave = pty.openpty()
+env = dict(os.environ, TERM="xterm", LINES="24", COLUMNS="100")
+proc = subprocess.Popen(
+    ["bash", "-c", 'source "$1"; run_dashboard navigation 0', "bash", sys.argv[1]],
+    stdin=slave, stdout=slave, stderr=slave, env=env,
+)
+os.close(slave)
+pending = bytearray()
+
+def expect(marker):
+    marker = marker.encode()
+    end = time.monotonic() + 10
+    while marker not in pending:
+        timeout = end - time.monotonic()
+        if timeout <= 0 or not select.select([master], [], [], timeout)[0]:
+            raise AssertionError(f"Missing {marker!r} in {bytes(pending[-600:])!r}")
+        pending.extend(os.read(master, 8192))
+    del pending[:pending.index(marker) + len(marker)]
+
+try:
+    expect("PENDING QUESTIONS (4)")
+    # With only two visible rows, move beyond the initial viewport, then
+    # verify that both the row and its independent detail view target repo3.
+    os.write(master, b"jj")
+    expect("[3] ● owner/repo3")
+    os.write(master, b"d")
+    expect("owner/repo3 - Session Detail")
+    os.write(master, b"q/")
+    expect("Search: ")
+    os.write(master, b"repo4\n")
+    expect("PENDING QUESTIONS (1)")
+    os.write(master, b"d")
+    expect("owner/repo4 - Session Detail")
+    os.write(master, b"qq")
+    sys.exit(proc.wait(timeout=10))
+finally:
+    if proc.poll() is None:
+        proc.terminate()
+        proc.wait(timeout=10)
+    os.close(master)
+PY
+    assert_equals 0 "$rc" "Navigation and search drill into the displayed question in a real terminal"
+    e2e_cleanup
+}
+
 #------------------------------------------------------------------------------
 # Run tests
 #------------------------------------------------------------------------------
@@ -354,6 +413,7 @@ run_test test_full_question_flow
 run_test test_parallel_questions
 run_test test_question_persistence
 run_test test_drill_down_navigation
+run_test test_live_dashboard_question_selection
 
 print_results
 exit "$(get_exit_code)"
