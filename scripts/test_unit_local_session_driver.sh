@@ -25,9 +25,6 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 source "$SCRIPT_DIR/test_framework.sh"
 
-NATIVE_TMUX_AVAILABLE=false
-command -v tmux &>/dev/null && NATIVE_TMUX_AVAILABLE=true
-
 # Source required functions from ru
 # Load the production functions; driver tests must not shadow their runtime.
 source_ru_function "local_driver_session_alive"
@@ -867,22 +864,18 @@ test_local_error_words_are_data() {
 
 log_suite_start "Unit Tests: Local Session Driver"
 
-if [[ "$NATIVE_TMUX_AVAILABLE" == true ]]; then
-    run_test test_session_alive_returns_true_for_existing
-    run_test test_session_alive_returns_false_for_nonexistent
-    run_test test_stop_session_kills_existing
-    run_test test_stop_session_handles_nonexistent
-    run_test test_list_sessions_finds_ru_prefixed
-    run_test test_list_sessions_excludes_non_ru_prefixed
-    run_test test_get_state_dead_for_nonexistent
-    run_test test_get_state_for_running_session
-    run_test test_send_to_session_returns_error_for_nonexistent
-    run_test test_send_to_session_sends_to_existing
-    run_test test_interrupt_session_returns_error_for_nonexistent
-    run_test test_interrupt_session_sends_ctrl_c
-else
-    skip_test "native tmux transport unavailable"
-fi
+run_native_tmux_test test_session_alive_returns_true_for_existing
+run_native_tmux_test test_session_alive_returns_false_for_nonexistent
+run_native_tmux_test test_stop_session_kills_existing
+run_native_tmux_test test_stop_session_handles_nonexistent
+run_native_tmux_test test_list_sessions_finds_ru_prefixed
+run_native_tmux_test test_list_sessions_excludes_non_ru_prefixed
+run_native_tmux_test test_get_state_dead_for_nonexistent
+run_native_tmux_test test_get_state_for_running_session
+run_native_tmux_test test_send_to_session_returns_error_for_nonexistent
+run_native_tmux_test test_send_to_session_sends_to_existing
+run_native_tmux_test test_interrupt_session_returns_error_for_nonexistent
+run_native_tmux_test test_interrupt_session_sends_ctrl_c
 
 run_test test_local_dialogue_resumes_exact_provider
 run_test test_local_turn_failures_preserve_real_exit

@@ -1218,6 +1218,25 @@ skip_test() {
     return 0
 }
 
+# A tmux client can be installed even when the host forbids connecting to
+# its Unix socket. An absent server is normal: new-session will start it.
+# Only a missing client or an explicit OS denial skips a native transport test.
+run_native_tmux_test() {
+    local test_name="$1" reason="" diagnostic
+    if ! command -v tmux >/dev/null 2>&1; then
+        reason="tmux executable unavailable"
+    elif ! diagnostic=$(LC_ALL=C tmux list-sessions 2>&1) &&
+         [[ "$diagnostic" == "error connecting to "*" (Operation not permitted)" ]]; then
+        reason="$diagnostic"
+    fi
+    if [[ -n "$reason" ]]; then
+        local TF_CURRENT_TEST="$test_name" TF_TEST_WAS_SKIPPED=false
+        skip_test "$reason"
+    else
+        run_test "$test_name"
+    fi
+}
+
 # Require gh authentication for a test.
 # Usage: require_gh_auth || return 0
 # Env: TF_SKIP_GH_AUTH=1|true|yes to force skip

@@ -892,9 +892,8 @@ test_empty_resume_selection_preserves_checkpoint() {
 test_local_driver_direct_log_no_fifo_deadlock_and_nonzero_exit() {
     local test_name="e2e: local driver avoids FIFO deadlock and tracks non-zero exit"
     log_test_start "$test_name"
-    if ! command -v tmux &>/dev/null || ! command -v jq &>/dev/null; then
-        skip_test "tmux and jq required"
-        log_test_pass "$test_name"
+    if ! command -v jq &>/dev/null; then
+        skip_test "jq required"
         return 0
     fi
 
@@ -970,7 +969,9 @@ test_local_driver_direct_log_no_fifo_deadlock_and_nonzero_exit() {
     assert_equals "0" "$sub_rc" "local driver sessions completed without FIFO deadlock"
     assert_equals "complete|error|17" "$driver_out" "local driver distinguishes exit 0 (complete) vs exit 17 (error)"
     assert_file_not_exists "$wt_ok/.ru/events.pipe" "no unread events.pipe FIFO created"
-    assert_file_exists "$wt_ok/.ru/session.log" "session.log captured >128KB output directly"
+    local log_bytes=0
+    [[ ! -f "$wt_ok/.ru/session.log" ]] || log_bytes=$(wc -c < "$wt_ok/.ru/session.log")
+    assert_success "session.log captured more than 128 KiB directly" test "$log_bytes" -gt 131072
 
     e2e_cleanup
     log_test_pass "$test_name"
@@ -1805,7 +1806,7 @@ run_test test_local_review_retries_require_fresh_provider_results
 run_test test_no_plan_fails_and_resume_skips_completed_repo
 run_test test_scoped_resume_retains_unselected_repositories
 run_test test_empty_resume_selection_preserves_checkpoint
-run_test test_local_driver_direct_log_no_fifo_deadlock_and_nonzero_exit
+run_native_tmux_test test_local_driver_direct_log_no_fifo_deadlock_and_nonzero_exit
 run_test test_non_interactive_auto_answer_fail_blocks_cleanly
 run_test test_dashboard_non_tty_and_conflicting_flag_refusals
 run_test test_dashboard_pty_pause_resume_controls_scheduler

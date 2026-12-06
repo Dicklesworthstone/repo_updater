@@ -133,35 +133,12 @@ MOCK_EOF
     chmod +x "$mock_bin/claude"
 }
 
-# Check if tmux is available
-check_tmux_available() {
-    if ! command -v tmux &>/dev/null; then
-        return 1
-    fi
-    # Try to check if we can create sessions
-    if ! tmux list-sessions &>/dev/null 2>&1 && [[ -z "${TMUX:-}" ]]; then
-        # tmux server not running and we're not in tmux
-        # Try to start a detached session to test
-        if tmux new-session -d -s "ru-e2e-test-$$" 2>/dev/null; then
-            tmux kill-session -t "ru-e2e-test-$$" 2>/dev/null
-            return 0
-        fi
-        return 1
-    fi
-    return 0
-}
-
 #------------------------------------------------------------------------------
 # Tests
 #------------------------------------------------------------------------------
 
 test_local_driver_full_cycle() {
     log_test_start "session driver: full lifecycle"
-
-    if ! check_tmux_available; then
-        skip_test "tmux not available or cannot create sessions"
-        return 0
-    fi
 
     e2e_setup
 
@@ -183,9 +160,9 @@ test_local_driver_full_cycle() {
     session_id=$(driver_start_session "$wt_path" "Test prompt" 2>/dev/null) || true
 
     if [[ -z "$session_id" ]] || [[ "$session_id" == "0" ]]; then
-        skip_test "Could not start tmux session (may need tmux server)"
+        log_error "Could not start tmux session (may need tmux server)"
         e2e_cleanup
-        return 0
+        return 1
     fi
 
     assert_not_equals "" "$session_id" "Session ID should be non-empty"
@@ -231,11 +208,6 @@ test_local_driver_full_cycle() {
 test_parallel_sessions() {
     log_test_start "session driver: parallel sessions"
 
-    if ! check_tmux_available; then
-        skip_test "tmux not available"
-        return 0
-    fi
-
     e2e_setup
 
     # Create mock claude
@@ -269,9 +241,9 @@ test_parallel_sessions() {
     done
 
     if [[ ${#sessions[@]} -eq 0 ]]; then
-        skip_test "Could not start any tmux sessions"
+        log_error "Could not start any tmux sessions"
         e2e_cleanup
-        return 0
+        return 1
     fi
 
     # Verify sessions are distinct
@@ -291,11 +263,6 @@ test_parallel_sessions() {
 
 test_session_interrupt_recovery() {
     log_test_start "session driver: interrupt recovery"
-
-    if ! check_tmux_available; then
-        skip_test "tmux not available"
-        return 0
-    fi
 
     e2e_setup
 
@@ -324,9 +291,9 @@ MOCK_EOF
     session_id=$(driver_start_session "$wt_path" "Test prompt" 2>/dev/null) || true
 
     if [[ -z "$session_id" ]] || [[ "$session_id" == "0" ]]; then
-        skip_test "Could not start tmux session"
+        log_error "Could not start tmux session"
         e2e_cleanup
-        return 0
+        return 1
     fi
 
     # Let it start
@@ -1371,9 +1338,9 @@ test_dep_update_cli_validates_options_unsupported_managers_and_missing_jq() {
 
 log_suite_start "E2E Tests: session driver"
 
-run_test test_local_driver_full_cycle
-run_test test_parallel_sessions
-run_test test_session_interrupt_recovery
+run_native_tmux_test test_local_driver_full_cycle
+run_native_tmux_test test_parallel_sessions
+run_native_tmux_test test_session_interrupt_recovery
 run_test test_ai_sync_cli_common_results
 run_test test_ai_sync_cli_requested_content_is_not_replaceable
 run_test test_dep_update_cli_common_results
