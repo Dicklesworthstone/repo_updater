@@ -236,6 +236,22 @@ COMMANDS=(
     "review --status"
 )
 
+# The two CLI invocations must observe the same report time. In particular,
+# review --status includes an ISO timestamp inside its command-specific data.
+mkdir -p "$TOON_TEST_ROOT/clock"
+TOON_TEST_DATE=$(type -P date)
+export TOON_TEST_DATE
+cat > "$TOON_TEST_ROOT/clock/date" <<'CLOCK'
+#!/usr/bin/env bash
+if [[ "$#" == 2 && "$1" == -u && "$2" == +%Y-%m-%dT%H:%M:%SZ ]]; then
+    printf '%s\n' '2026-01-01T00:00:00Z'
+else
+    exec "$TOON_TEST_DATE" "$@"
+fi
+CLOCK
+chmod +x "$TOON_TEST_ROOT/clock/date"
+export PATH="$TOON_TEST_ROOT/clock:$PATH"
+
 for cmd in "${COMMANDS[@]}"; do
     # shellcheck disable=SC2086  # intentional word-splitting of static command+flags tuples
     cmd_json=$(ru --format json $cmd 2>/dev/null)
