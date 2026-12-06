@@ -31918,7 +31918,7 @@ cmd_fork_status() {
 # Prints a diagnostic on failure; an empty expected ref means detached HEAD.
 fork_check_checkout() {
     local path="$1" expected_git_dir="${2:-}" expected_head="${3:-}" expected_ref="${4:-}"
-    local require_clean="${5:-false}" expected_url="${6:-}" variable root git_dir marker head ref changes
+    local require_clean="${5:-false}" expected_url="${6:-}" requested_ref="${7:-}" variable root git_dir marker head ref changes
     for variable in GIT_DIR GIT_WORK_TREE GIT_COMMON_DIR GIT_INDEX_FILE \
         GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES GIT_NAMESPACE; do
         if [[ "${!variable+x}" == x ]]; then
@@ -31952,7 +31952,7 @@ fork_check_checkout() {
         printf 'checkout branch or detached HEAD changed\n'
         return 1
     fi
-    if [[ -n "$expected_url" ]] && ! validate_configured_checkout "$path" "$expected_url" "" 2>&1; then
+    if [[ -n "$expected_url" ]] && ! validate_configured_checkout "$path" "$expected_url" "$requested_ref" 2>&1; then
         return 1
     fi
     if [[ "$require_clean" == true ]]; then
@@ -32148,7 +32148,7 @@ cmd_fork_sync() {
 
         local checkout_error checkout_git_dir checkout_head checkout_ref
         if ! checkout_error=$(fork_check_checkout "$local_path") ||
-           ! checkout_error=$(validate_configured_checkout "$local_path" "$configured_url" "" 2>&1) ||
+           ! checkout_error=$(validate_configured_checkout "$local_path" "$configured_url" "$branch" 2>&1) ||
            ! checkout_git_dir=$(git -C "$local_path" rev-parse --absolute-git-dir) ||
            ! checkout_head=$(git -C "$local_path" rev-parse --verify 'HEAD^{commit}'); then
             log_error "Cannot sync $repo_id: ${checkout_error:-cannot inspect checkout identity}"
@@ -32183,7 +32183,7 @@ cmd_fork_sync() {
             write_result "$repo_id" "fork-sync" "failed" "0" "unknown upstream branch" "$local_path"
             continue
         fi
-        if ! checkout_error=$(fork_check_checkout "$local_path" "$checkout_git_dir" "$checkout_head" "$checkout_ref" false "$configured_url"); then
+        if ! checkout_error=$(fork_check_checkout "$local_path" "$checkout_git_dir" "$checkout_head" "$checkout_ref" false "$configured_url" "$branch"); then
             log_error "Cannot sync $repo_id: $checkout_error"
             failed=$((failed + 1))
             write_result "$repo_id" "fork-sync" "failed" "0" "$checkout_error" "$local_path"
@@ -32241,7 +32241,7 @@ cmd_fork_sync() {
             write_result "$repo_id" "fork-sync" "failed" "0" "cannot inspect fork branches or publication destination" "$local_path"
             continue
         fi
-        if ! checkout_error=$(fork_check_checkout "$local_path" "$checkout_git_dir" "$checkout_head" "$checkout_ref" true "$configured_url"); then
+        if ! checkout_error=$(fork_check_checkout "$local_path" "$checkout_git_dir" "$checkout_head" "$checkout_ref" true "$configured_url" "$branch"); then
             failed=$((failed + 1))
             write_result "$repo_id" "fork-sync" "failed" "0" "$checkout_error" "$local_path"
             continue
@@ -32281,7 +32281,7 @@ cmd_fork_sync() {
             fi
 
             if [[ -z "$sync_error" ]] &&
-               ! sync_error=$(fork_check_checkout "$local_path" "$checkout_git_dir" "$checkout_head" "$checkout_ref" true "$configured_url"); then
+               ! sync_error=$(fork_check_checkout "$local_path" "$checkout_git_dir" "$checkout_head" "$checkout_ref" true "$configured_url" "$branch"); then
                 : # Preserve the unexpected checkout without running another operation.
             elif [[ -z "$sync_error" && "$checkout_ref" != "$branch_ref" ]]; then
                 switched=true
@@ -32290,6 +32290,12 @@ cmd_fork_sync() {
                 fi
             fi
 
+            # A post-checkout hook may move the original tag/branch while
+            # this worktree temporarily holds the fork's default branch.
+            if [[ -z "$sync_error" && "$switched" == true && -n "$branch" &&
+                  "$(git -C "$local_path" rev-parse --verify "${checkout_ref:-refs/tags/$branch}^{commit}" 2>/dev/null)" != "$checkout_head" ]]; then
+                sync_error="configured ref changed while switching to $up_branch"
+            fi
             if [[ -z "$sync_error" ]] &&
                { ! sync_error=$(fork_check_checkout "$local_path" "$checkout_git_dir" "$branch_head" "$branch_ref" true "$configured_url") ||
                  ! sync_error=$(check_ignored_overwrites "$local_path" "$upstream_head" "$replayed_head"); }; then
@@ -32322,7 +32328,7 @@ cmd_fork_sync() {
         if [[ "$sync_ok" == "true" ]]; then
             local expected_head="$checkout_head" expected_ref="$checkout_ref"
             [[ "$checkout_ref" != "$branch_ref" ]] || expected_head="$sync_head"
-            if ! checkout_error=$(fork_check_checkout "$local_path" "$checkout_git_dir" "$expected_head" "$expected_ref" true "$configured_url") ||
+            if ! checkout_error=$(fork_check_checkout "$local_path" "$checkout_git_dir" "$expected_head" "$expected_ref" true "$configured_url" "$branch") ||
                [[ "$(git -C "$local_path" rev-parse --verify "$branch_ref^{commit}")" != "$sync_head" ]]; then
                 failed=$((failed + 1))
                 write_result "$repo_id" "fork-sync" "failed" "0" "${checkout_error:-synchronized branch changed before completion}" "$local_path"
@@ -32537,7 +32543,7 @@ cmd_fork_clean() {
 
         local checkout_error checkout_git_dir checkout_head checkout_ref
         if ! checkout_error=$(fork_check_checkout "$local_path") ||
-           ! checkout_error=$(validate_configured_checkout "$local_path" "$configured_url" "" 2>&1) ||
+           ! checkout_error=$(validate_configured_checkout "$local_path" "$configured_url" "$branch" 2>&1) ||
            ! checkout_git_dir=$(git -C "$local_path" rev-parse --absolute-git-dir) ||
            ! checkout_head=$(git -C "$local_path" rev-parse --verify 'HEAD^{commit}'); then
             log_error "Cannot clean $repo_id: ${checkout_error:-cannot inspect checkout identity}"
@@ -32574,7 +32580,7 @@ cmd_fork_clean() {
             record_fork_clean_result "$repo_id" failed "unknown upstream branch" "$local_path"
             continue
         fi
-        if ! checkout_error=$(fork_check_checkout "$local_path" "$checkout_git_dir" "$checkout_head" "$checkout_ref" false "$configured_url"); then
+        if ! checkout_error=$(fork_check_checkout "$local_path" "$checkout_git_dir" "$checkout_head" "$checkout_ref" false "$configured_url" "$branch"); then
             log_error "Cannot clean $repo_id: $checkout_error"
             failed=$((failed + 1))
             record_fork_clean_result "$repo_id" failed "$checkout_error" "$local_path"
@@ -32638,7 +32644,7 @@ cmd_fork_clean() {
         fi
 
         local origin_urls=""
-        if ! checkout_error=$(fork_check_checkout "$local_path" "$checkout_git_dir" "$checkout_head" "$checkout_ref" true "$configured_url") ||
+        if ! checkout_error=$(fork_check_checkout "$local_path" "$checkout_git_dir" "$checkout_head" "$checkout_ref" true "$configured_url" "$branch") ||
            { [[ "$do_push" == true ]] && ! origin_urls=$(git -C "$local_path" remote get-url --push --all origin); }; then
             failed=$((failed + 1))
             record_fork_clean_result "$repo_id" failed "${checkout_error:-cannot inspect publication destination}" "$local_path"
@@ -32678,10 +32684,10 @@ cmd_fork_clean() {
             fi
         fi
 
-        if [[ "$do_push" == true ]] &&
-           [[ "$(git -C "$local_path" remote get-url --push --all origin)" != "$origin_urls" ]]; then
+        if ! checkout_error=$(fork_check_checkout "$local_path" "$checkout_git_dir" "$checkout_head" "$checkout_ref" true "$configured_url" "$branch") ||
+           { [[ "$do_push" == true ]] && [[ "$(git -C "$local_path" remote get-url --push --all origin)" != "$origin_urls" ]]; }; then
             failed=$((failed + 1))
-            record_fork_clean_result "$repo_id" failed "publication destinations changed during inspection; local cleanup was not started" "$local_path"
+            record_fork_clean_result "$repo_id" failed "${checkout_error:-publication destinations changed during inspection}; local cleanup was not started" "$local_path"
             continue
         fi
 
@@ -32701,7 +32707,7 @@ cmd_fork_clean() {
 
         # A rescue branch captures the inspected tip. Recheck it before acting.
         local current_tip
-        if ! checkout_error=$(fork_check_checkout "$local_path" "$checkout_git_dir" "$checkout_head" "$checkout_ref" true "$configured_url") ||
+        if ! checkout_error=$(fork_check_checkout "$local_path" "$checkout_git_dir" "$checkout_head" "$checkout_ref" true "$configured_url" "$branch") ||
            ! current_tip=$(git -C "$local_path" rev-parse --verify "$branch_ref^{commit}") ||
            [[ "$current_tip" != "$before_sha" ]] ||
            { [[ "$do_push" == true ]] && [[ "$(git -C "$local_path" remote get-url --push --all origin)" != "$origin_urls" ]]; }; then
@@ -32750,7 +32756,7 @@ cmd_fork_clean() {
             [[ "$do_reset" != true ]] || expected_branch="$upstream_sha"
             [[ "$checkout_ref" != "$branch_ref" ]] || expected_head="$expected_branch"
             if [[ "$after_sha" != "$expected_branch" ]] ||
-               ! checkout_error=$(fork_check_checkout "$local_path" "$checkout_git_dir" "$expected_head" "$checkout_ref" true "$configured_url"); then
+               ! checkout_error=$(fork_check_checkout "$local_path" "$checkout_git_dir" "$expected_head" "$checkout_ref" true "$configured_url" "$branch"); then
                 log_error "$repo_id: cleanup result could not be verified"
                 failed=$((failed + 1))
                 record_fork_clean_result "$repo_id" failed "${checkout_error:-unexpected cleanup branch tip}" "$local_path"
@@ -32762,7 +32768,7 @@ cmd_fork_clean() {
                 for ((receiver_index=0; receiver_index<${#origin_destinations[@]}; receiver_index++)); do
                     destination="${origin_destinations[receiver_index]}"
                     if [[ "$(git -C "$local_path" remote get-url --push --all origin)" != "$origin_urls" ]] ||
-                       ! checkout_error=$(fork_check_checkout "$local_path" "$checkout_git_dir" "$expected_head" "$checkout_ref" true "$configured_url") ||
+                       ! checkout_error=$(fork_check_checkout "$local_path" "$checkout_git_dir" "$expected_head" "$checkout_ref" true "$configured_url" "$branch") ||
                        [[ "$(git -C "$local_path" rev-parse --verify "$branch_ref^{commit}")" != "$after_sha" ]] ||
                        ! receiver_tip=$(fork_clean_receiver_tip "$local_path" "$destination" "$branch_ref"); then
                         publication_failed=true
@@ -32791,7 +32797,7 @@ cmd_fork_clean() {
                 fi
                 if ! fork_clean_receivers_match "$local_path" "$origin_urls" "$branch_ref" "$after_sha" ||
                    [[ "$(git -C "$local_path" remote get-url --push --all origin)" != "$origin_urls" ]] ||
-                   ! checkout_error=$(fork_check_checkout "$local_path" "$checkout_git_dir" "$expected_head" "$checkout_ref" true "$configured_url") ||
+                   ! checkout_error=$(fork_check_checkout "$local_path" "$checkout_git_dir" "$expected_head" "$checkout_ref" true "$configured_url" "$branch") ||
                    [[ "$(git -C "$local_path" rev-parse --verify "$branch_ref^{commit}")" != "$after_sha" ]]; then
                     failed=$((failed + 1))
                     record_fork_clean_result "$repo_id" failed "${checkout_error:-publication could not be verified at every receiver}" "$local_path"

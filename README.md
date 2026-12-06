@@ -691,8 +691,11 @@ ru sync owner/repo1 owner/repo2 https://github.com/owner/repo3
 
 ### Fork Previews and Checkout Selection
 
-`fork-sync` and `fork-clean` verify the configured repository origin before
-fetching and retain that check through checkout changes and publication. They
+`fork-sync` and `fork-clean` verify the configured repository origin and
+branch or tag pin before fetching. The pin selects the checkout, including
+when the configured path is a linked worktree. Both commands operate on the
+fork branch corresponding to the upstream default and preserve the original
+checkout when it is on another branch or detached at a tag. They
 also refuse operations that would overwrite ignored local files. Their
 `--dry-run` previews use cached upstream refs: they do not fetch, change tracking
 refs, or write `FETCH_HEAD`. Fetch upstream explicitly before previewing when

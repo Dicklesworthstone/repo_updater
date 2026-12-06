@@ -716,6 +716,84 @@ test_fork_commands_require_configured_origin() {
     done
 }
 
+test_fork_commands_honor_the_selected_worktree_ref() {
+    local command scenario
+    for command in fork-sync fork-clean; do
+        for scenario in wrong-branch moved-tag switch-drift matching-tag matching-branch; do
+            [[ "$scenario" != switch-drift || "$command" == fork-sync ]] || continue
+            e2e_setup
+            mkdir -p "$E2E_TEMP_DIR/remotes"
+            local UPSTREAM_DIR ORIGIN_DIR LOCAL_DIR
+            setup_fork_env selected
+            local linked="$RU_PROJECTS_DIR/linked" pin=release
+            local original upstream receiver primary fetch_file fetch_before rc=0
+            if [[ "$command" == fork-clean ]]; then
+                add_local_commit "$LOCAL_DIR" 'Local work before reset'
+                git -C "$LOCAL_DIR" push --quiet origin main
+            fi
+            add_upstream_commit "$UPSTREAM_DIR" 'New upstream state'
+            original=$(git -C "$LOCAL_DIR" rev-parse HEAD)
+            receiver=$(git -C "$ORIGIN_DIR" rev-parse main)
+            upstream=$(git -C "$UPSTREAM_DIR" rev-parse main)
+            git -C "$LOCAL_DIR" checkout --quiet -b primary
+            git -C "$LOCAL_DIR" commit --quiet --allow-empty -m 'Independent primary work'
+            primary=$(git -C "$LOCAL_DIR" rev-parse HEAD)
+            git -C "$LOCAL_DIR" worktree add --quiet --detach "$linked" "$original"
+            git -C "$linked" fetch --quiet upstream
+            fetch_file=$(git -C "$linked" rev-parse --absolute-git-dir)/FETCH_HEAD
+            fetch_before=$(git hash-object "$fetch_file")
+            if [[ "$scenario" == matching-branch ]]; then
+                git -C "$linked" checkout --quiet -b "$pin"
+            elif [[ "$scenario" == wrong-branch ]]; then
+                git -C "$linked" branch "$pin" "$original"
+                git -C "$linked" checkout --quiet -b personal
+            else
+                git -C "$linked" tag "$pin" "$original"
+            fi
+            if [[ "$scenario" == switch-drift ]]; then
+                printf '%s\n' '#!/usr/bin/env bash' \
+                    'if [[ "$(git symbolic-ref --quiet HEAD)" == refs/heads/main ]]; then git tag -f release primary >&2; fi' \
+                    > "$LOCAL_DIR/.git/hooks/post-checkout"
+                chmod +x "$LOCAL_DIR/.git/hooks/post-checkout"
+            fi
+            init_fork_config "test_owner/selected@$pin as linked"
+            local marker="$E2E_TEMP_DIR/fetched" upload_pack="$E2E_TEMP_DIR/transport"
+            printf '%s\n' '#!/usr/bin/env bash' \
+                'touch "$RU_FETCH_MARKER"' \
+                'if [[ "$RU_PIN_MODE" == moved-tag ]]; then git -C "$RU_PIN_CHECKOUT" tag -f release primary >&2 || exit 1; fi' \
+                'exec git-upload-pack "$@"' > "$upload_pack"
+            chmod +x "$upload_pack"
+            git -C "$linked" config remote.upstream.uploadpack "$upload_pack"
+            local -a options=(--push --json)
+            [[ "$command" != fork-clean ]] || options+=(--reset --force)
+            RU_FETCH_MARKER="$marker" RU_PIN_MODE="$scenario" RU_PIN_CHECKOUT="$linked" \
+                "$E2E_RU_SCRIPT" "$command" "${options[@]}" > "$E2E_LOG_DIR/result.json" 2> "$E2E_LOG_DIR/pin.stderr" || rc=$?
+            if [[ "$scenario" == matching-* ]]; then
+                assert_equals 0 "$rc" "$command accepts $scenario in a linked worktree"
+                assert_equals "$upstream" "$(git -C "$ORIGIN_DIR" rev-parse main)" "$command publishes the verified default branch"
+            else
+                assert_equals 1 "$rc" "$command refuses $scenario"
+                assert_equals "$receiver" "$(git -C "$ORIGIN_DIR" rev-parse main)" "$command/$scenario preserves the receiver"
+                assert_equals "$original" "$(git -C "$linked" rev-parse main)" "$command/$scenario leaves the default branch untouched"
+                assert_equals '' "$(git -C "$linked" for-each-ref --format='%(refname)' refs/heads/rescue)" "$command/$scenario creates no rescue branch"
+            fi
+            if [[ "$scenario" == wrong-branch ]]; then
+                assert_file_not_exists "$marker" "$command refuses the wrong pin before fetching"
+                assert_equals "$fetch_before" "$(git hash-object "$fetch_file")" "$command preserves linked-worktree FETCH_HEAD"
+                assert_equals refs/heads/personal "$(git -C "$linked" symbolic-ref HEAD)" "$command preserves the user's branch"
+            elif [[ "$scenario" == matching-branch ]]; then
+                assert_equals "refs/heads/$pin" "$(git -C "$linked" symbolic-ref HEAD)" "$command restores the selected branch"
+            else
+                assert_file_exists "$marker" "$command/$scenario exercised the upstream fetch"
+                assert_equals '' "$(git -C "$linked" symbolic-ref --quiet HEAD)" "$command/$scenario preserves detached HEAD"
+            fi
+            assert_equals "$original" "$(git -C "$linked" rev-parse HEAD)" "$command/$scenario preserves the configured worktree's original commit"
+            assert_equals "$primary" "$(git -C "$LOCAL_DIR" rev-parse HEAD)" "$command/$scenario preserves the independent checkout"
+            e2e_cleanup
+        done
+    done
+}
+
 test_fork_dry_runs_preserve_fetch_state() {
     local command mode
     for command in fork-sync fork-clean; do
@@ -788,6 +866,7 @@ run_test test_ignored_obstructions_are_preserved
 run_test test_branch_switch_preserves_ignored_work
 run_test test_noncolliding_ignored_files_allow_sync
 run_test test_fork_commands_require_configured_origin
+run_test test_fork_commands_honor_the_selected_worktree_ref
 run_test test_fork_dry_runs_preserve_fetch_state
 
 print_results
