@@ -1133,7 +1133,7 @@ ru sync --restart
 
 1. **State file** — Progress is saved to `~/.local/state/ru/sync_state.json`
 2. **Atomic updates** — State is updated after each repo completes
-3. **Safe resume** — On `--resume`, already-completed repos are skipped
+3. **Safe resume** — On `--resume`, ru skips completed checkouts after verifying their directory identity, configured origin and requested ref. Replacing a clone at the same path or switching away from its pin sends it back through the normal sync checks. Existing local edits in an unchanged completed checkout stay untouched.
 4. **Clean restart** — `--restart` clears state and processes all repos fresh
 
 `--dry-run` preserves saved progress, Git state, configuration and checkpoint
@@ -1142,6 +1142,9 @@ and execution options match the saved run. Use the same options, such as
 `--clone-only`, as the intended resume. Changed options trigger the same full
 recheck and warning as an actual resume. `--restart --dry-run` previews all
 configured repositories while retaining the existing checkpoint.
+
+Older checkpoints without checkout identity are accepted and their destinations
+are rechecked on the first resume.
 
 **State file contents:**
 ```json

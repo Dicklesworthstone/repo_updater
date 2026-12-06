@@ -14474,11 +14474,11 @@ load_sync_state() {
     local rest field encoded value escaped is_array
     local object_start='^[[:space:]]*\{[[:space:]]*'
     local object_end='^\}[[:space:]]*$'
-    local key='^"(run_id|status|config_hash|results_file|completed|pending)"[[:space:]]*:[[:space:]]*'
+    local key='^"(run_id|status|config_hash|results_file|completed|completed_keys|pending)"[[:space:]]*:[[:space:]]*'
     local string='^"(([^"\\[:cntrl:]]|\\["\\/bfnrt])*)"[[:space:]]*'
     local array_start='^\[[[:space:]]*' array_end='^\][[:space:]]*' comma='^,[[:space:]]*'
     local -A seen=() scalars=()
-    local -a completed=() pending=()
+    local -a completed=() completed_keys=() pending=()
     rest=$(<"$state_file") || return 1
     [[ "$rest" =~ $object_start ]] || return 1
     rest="${rest#"${BASH_REMATCH[0]}"}"
@@ -14489,7 +14489,7 @@ load_sync_state() {
         [[ -z "${seen[$field]:-}" ]] || return 1
         seen[$field]=1
         is_array=false
-        if [[ "$field" == completed || "$field" == pending ]]; then
+        if [[ "$field" == completed || "$field" == completed_keys || "$field" == pending ]]; then
             [[ "$rest" =~ $array_start ]] || return 1
             rest="${rest#"${BASH_REMATCH[0]}"}"
             is_array=true
@@ -14521,6 +14521,7 @@ load_sync_state() {
                 value+="$encoded"
                 case "$field" in
                     completed) completed+=("$value") ;;
+                    completed_keys) completed_keys+=("$value") ;;
                     pending) pending+=("$value") ;;
                     *) scalars[$field]="$value"; break ;;
                 esac
@@ -14541,10 +14542,12 @@ load_sync_state() {
     for field in run_id status config_hash completed pending; do
         [[ -n "${seen[$field]:-}" ]] || return 1
     done
+    if [[ -n "${seen[completed_keys]:-}" && ${#completed_keys[@]} -ne ${#completed[@]} ]]; then return 1; fi
     SYNC_RUN_ID="${scalars[run_id]}"
     SYNC_STATUS="${scalars[status]}"
     SYNC_CONFIG_HASH="${scalars[config_hash]}"
     SYNC_COMPLETED=("${completed[@]+"${completed[@]}"}")
+    SYNC_COMPLETED_KEYS=("${completed_keys[@]+"${completed_keys[@]}"}")
     SYNC_PENDING=("${pending[@]+"${pending[@]}"}")
 
     return 0
@@ -14585,11 +14588,14 @@ save_sync_state() {
     fi
 
     # Build completed array JSON (handle empty array with set -u)
-    local completed_json=""
+    local completed_json="" keys_json="" i item
     if [[ ${#_arr_completed[@]} -gt 0 ]]; then
-        for item in "${_arr_completed[@]}"; do
+        for i in "${!_arr_completed[@]}"; do
+            item=${_arr_completed[i]}
             [[ -n "$completed_json" ]] && completed_json+=","
             completed_json+="\"$(json_escape "$item")\""
+            [[ -z "$keys_json" ]] || keys_json+=","
+            keys_json+="\"$(json_escape "${SYNC_COMPLETED_KEYS[i]:-}")\""
         done
     fi
 
@@ -14612,6 +14618,7 @@ save_sync_state() {
         echo "  \"config_hash\": \"$config_hash\","
         echo "  \"results_file\": \"$(json_escape "${RESULTS_FILE:-}")\","
         echo "  \"completed\": [$completed_json],"
+        echo "  \"completed_keys\": [$keys_json],"
         echo "  \"pending\": [$pending_json]"
         echo "${_cb}"
     ) > "$tmp_file" || return 3
@@ -14817,6 +14824,25 @@ process_single_repo_worker() {
     fi
 }
 
+# Bind a completion to the selected directory and its own Git metadata. Local
+# edits can then stay untouched while a moved, replaced or repinned checkout
+# goes back through the ordinary worker. Keep this check offline.
+sync_completion_key() {
+    local path="$1" url="$2" branch="$3" git_dir nodes
+    if [[ ! -d "$path" ]]; then
+        [[ "$PULL_ONLY" == true ]] || return 1
+        printf 'absent\n'
+    elif [[ "$CLONE_ONLY" == true ]]; then
+        # Clone-only deliberately skips every existing directory.
+        _prune_identity_keys "$path"
+    else
+        validate_configured_checkout "$path" "$url" "$branch" || return 1
+        git_dir=$(agent_sweep_repo_git_dir "$path") || return 1
+        nodes=$(_prune_identity_keys "$path" "$git_dir") || return 1
+        printf '%s\n' "${nodes//$'\n'/|}"
+    fi
+}
+
 # Advance the checkpoint after the coordinator accepts one complete result.
 checkpoint_completed_sync_repo() {
     local spec="$1" url branch custom_name local_path repo_id path
@@ -14826,6 +14852,9 @@ checkpoint_completed_sync_repo() {
         [[ "$path" == "$local_path" ]] || remaining+=("$path")
     done
     SYNC_COMPLETED+=("$local_path")
+    local key
+    key=$(sync_completion_key "$local_path" "$url" "$branch") || key=""
+    SYNC_COMPLETED_KEYS+=("$key")
     SYNC_PENDING=("${remaining[@]+"${remaining[@]}"}")
     save_sync_state in_progress SYNC_COMPLETED SYNC_PENDING
 }
@@ -15921,6 +15950,7 @@ cmd_sync() {
 
     # Resume support: check for interrupted sync
     SYNC_COMPLETED=()
+    local -a SYNC_COMPLETED_KEYS=()
     local pending_repos=()
 
     if load_sync_state; then
@@ -15941,9 +15971,14 @@ cmd_sync() {
                     log_warn "Repository configuration or sync options changed; rechecking all destinations"
                     SYNC_COMPLETED=()
                 fi
-                log_info "Resuming sync: ${#SYNC_COMPLETED[@]} repos already completed"
-
-                # Filter out completed repos (use local_path for unique identification)
+                local -A saved_keys=()
+                local completed_index current_key
+                for completed_index in "${!SYNC_COMPLETED[@]}"; do
+                    local saved_path="${SYNC_COMPLETED[completed_index]}"
+                    [[ -z "$saved_path" ]] || saved_keys["$saved_path"]="${SYNC_COMPLETED_KEYS[completed_index]:-}"
+                done
+                SYNC_COMPLETED=()
+                SYNC_COMPLETED_KEYS=()
                 for repo_spec in "${repos[@]}"; do
                     local url branch custom_name local_path repo_id
                     if ! resolve_repo_spec "$repo_spec" "$PROJECTS_DIR" "$LAYOUT" url branch custom_name local_path repo_id; then
@@ -15951,7 +15986,11 @@ cmd_sync() {
                         continue
                     fi
 
-                    if is_repo_completed "$local_path"; then
+                    if [[ -n "${saved_keys[$local_path]:-}" ]] &&
+                       current_key=$(sync_completion_key "$local_path" "$url" "$branch" 2>/dev/null) &&
+                       [[ "$current_key" == "${saved_keys[$local_path]}" ]]; then
+                        SYNC_COMPLETED+=("$local_path")
+                        SYNC_COMPLETED_KEYS+=("$current_key")
                         ((resumed++))
                     else
                         pending_repos+=("$repo_spec")
@@ -15986,6 +16025,7 @@ cmd_sync() {
     fi
 
     # Set up interrupt handler for graceful resume
+    if [[ ${#SYNC_COMPLETED[@]} -eq 0 ]]; then SYNC_COMPLETED_KEYS=(); fi
     handle_sync_interrupt() {
         echo "" >&2
         log_warn "Sync interrupted!"

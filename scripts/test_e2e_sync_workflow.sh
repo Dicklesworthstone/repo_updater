@@ -1900,6 +1900,49 @@ test_failed_sync_resumes_only_pending_repos() {
     done
 }
 
+test_resume_rechecks_replaced_and_repinned_checkouts() {
+    sync_test_setup
+    create_test_remote resume replaced 1
+    create_test_remote resume pinned 1
+    local branch good pinned expected
+    branch=$(git -C "${REMOTE_REGISTRY[resume/pinned]}" symbolic-ref --short HEAD) || return 1
+    configure_ru_repos resume/replaced "resume/pinned@$branch" resume/pending
+    sync_test_finalize_mock
+    run_ru_sync -j2 --json
+    assert_equals 1 "$RU_EXIT_CODE" "Unavailable third remote leaves two completed checkouts"
+    good="$RU_PROJECTS_DIR/replaced"
+    pinned="$RU_PROJECTS_DIR/pinned"
+    mv "$good" "$E2E_TEMP_DIR/saved-original" || return 1
+    git clone -q "${REMOTE_REGISTRY[resume/replaced]}" "$good" || return 1
+    git -C "$good" remote set-url origin https://github.com/resume/replaced || return 1
+    git -C "$good" config "url.${REMOTE_REGISTRY[resume/replaced]}.insteadOf" https://github.com/resume/replaced || return 1
+    add_commit_to_remote resume/replaced 'new work for the replacement clone'
+    expected=$(git -C "${REMOTE_REGISTRY[resume/replaced]}" rev-parse HEAD) || return 1
+    git -C "$pinned" checkout -qb personal-work || return 1
+    printf 'preserve my work\n' > "$pinned/personal.txt"
+    create_test_remote resume pending 1
+    sync_test_finalize_mock
+
+    run_ru_sync --resume -j2 --json
+    assert_equals 2 "$RU_EXIT_CODE" "A stale completion cannot hide a dirty checkout on another branch"
+    assert_equals "$expected" "$(git -C "$good" rev-parse HEAD)" "A new clone at the same path is brought up to date"
+    assert_equals dirty "$(jq -r '.data.repos[] | select(.name=="resume/pinned") | .status' <<< "$RU_STDOUT")" "The changed pin receives normal checkout safeguards"
+    assert_equals personal-work "$(git -C "$pinned" symbolic-ref --short HEAD)" "Resume preserves the user's branch"
+    assert_file_contains "$pinned/personal.txt" 'preserve my work' "Resume preserves local edits"
+    assert_equals "$pinned" "$(jq -r '.pending | join(",")' "$XDG_STATE_HOME/ru/sync_state.json")" "Only the unverified checkout stays pending"
+
+    local state="$XDG_STATE_HOME/ru/sync_state.json"
+    jq 'del(.completed_keys)' "$state" > "$state.legacy" && mv "$state.legacy" "$state" || return 1
+    mv "$good" "$E2E_TEMP_DIR/preserved-replacement" || return 1
+    run_ru_sync --resume -j2 --json
+    assert_equals 2 "$RU_EXIT_CODE" "A legacy checkpoint can still resume the pending run"
+    assert_equals 1 "$(jq '.data.summary.cloned' <<< "$RU_STDOUT")" "A legacy path receipt cannot hide a missing checkout"
+    assert_equals "$expected" "$(git -C "$good" rev-parse HEAD)" "The missing checkout is restored at the remote commit"
+    assert_equals 2 "$(jq '.completed_keys | length' "$state")" "Rechecked completions acquire identity for the next resume"
+    e2e_preserve_on_failure
+    e2e_cleanup
+}
+
 test_sync_reserves_aliased_destinations_before_dispatch() {
     sync_test_setup
     create_test_remote first project 2
@@ -2099,6 +2142,7 @@ run_test test_sync_accepts_linked_worktree_roots
 run_test test_sync_previews_preserve_pending_run
 run_test test_serial_sync_requires_worker_receipts
 run_test test_failed_sync_resumes_only_pending_repos
+run_test test_resume_rechecks_replaced_and_repinned_checkouts
 run_test test_sync_collisions_remain_visible_through_resume
 run_test test_sync_reserves_aliased_destinations_before_dispatch
 run_test test_parallel_interruption_checkpoints_completed_work
