@@ -14866,7 +14866,7 @@ process_single_repo_worker() {
 # edits can then stay untouched while a moved, replaced or repinned checkout
 # goes back through the ordinary worker. Keep this check offline.
 sync_completion_key() {
-    local path="$1" url="$2" branch="$3" git_dir nodes
+    local path="$1" url="$2" branch="$3" root git_dir common_dir nodes
     if [[ ! -d "$path" ]]; then
         [[ "$PULL_ONLY" == true ]] || return 1
         printf 'absent\n'
@@ -14875,9 +14875,41 @@ sync_completion_key() {
         _prune_identity_keys "$path"
     else
         validate_configured_checkout "$path" "$url" "$branch" || return 1
-        git_dir=$(agent_sweep_repo_git_dir "$path") || return 1
-        nodes=$(_prune_identity_keys "$path" "$git_dir") || return 1
-        printf '%s\n' "${nodes//$'\n'/|}"
+        root=$(agent_sweep_repo_root "$path") || return 1
+        git_dir=$(agent_sweep_repo_git_dir "$root") || return 1
+        common_dir=$(git -C "$root" rev-parse --git-common-dir) || return 1
+        [[ "$common_dir" == /* ]] || common_dir="$root/$common_dir"
+        common_dir=$(cd -- "$common_dir" && pwd -P) || return 1
+        nodes=$(_prune_identity_keys "$root" "$git_dir" "$common_dir") || return 1
+
+        local raw_origin effective_origin head head_ref
+        raw_origin=$(git -C "$root" config --get-all remote.origin.url) || return 1
+        effective_origin=$(git -C "$root" remote get-url --all origin) || return 1
+        head=$(git -C "$root" rev-parse --verify 'HEAD^{commit}') || return 1
+        head_ref=$(git -C "$root" symbolic-ref --quiet HEAD) || head_ref=detached
+
+        local tracking_ref="" tracking_remote="" tracking_merge="" tracking_raw="" tracking_urls="" config_rc
+        if [[ -z "$branch" && "$head_ref" == refs/heads/* ]]; then
+            tracking_ref=$(git -C "$root" for-each-ref --format='%(upstream)' "$head_ref") || return 1
+            config_rc=0
+            tracking_remote=$(git -C "$root" config --get "branch.${head_ref#refs/heads/}.remote") || config_rc=$?
+            [[ "$config_rc" -eq 0 || "$config_rc" -eq 1 ]] || return 1
+            config_rc=0
+            tracking_merge=$(git -C "$root" config --get-all "branch.${head_ref#refs/heads/}.merge") || config_rc=$?
+            [[ "$config_rc" -eq 0 || "$config_rc" -eq 1 ]] || return 1
+            if [[ -n "$tracking_remote" && "$tracking_remote" != . ]]; then
+                tracking_raw=$(git -C "$root" config --get-all "remote.$tracking_remote.url") || return 1
+                tracking_urls=$(git -C "$root" remote get-url --all "$tracking_remote") || return 1
+            fi
+        fi
+
+        # Dirty/index contents and upstream tips are deliberately excluded:
+        # unrelated local edits or fetches do not redo an unchanged completion.
+        # NUL framing preserves boundaries without writing URL credentials.
+        printf '%s\0' "$path" "$url" "$branch" "$root" "$git_dir" "$common_dir" "$nodes" \
+            "$raw_origin" "$effective_origin" "$head_ref" "$head" "$tracking_ref" \
+            "$tracking_remote" "$tracking_merge" "$tracking_raw" "$tracking_urls" |
+            git -C "$root" hash-object --stdin
     fi
 }
 

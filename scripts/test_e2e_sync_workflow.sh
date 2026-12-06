@@ -1994,6 +1994,74 @@ test_resume_rechecks_replaced_and_repinned_checkouts() {
     e2e_cleanup
 }
 
+test_resume_rechecks_changed_unpinned_git_state() {
+    local parallel scenario repo state remote branch head staged
+    for parallel in 1 2; do
+        for scenario in unchanged head branch effective_origin upstream; do
+            sync_test_setup
+            create_test_remote resume unpinned 1
+            configure_ru_repos resume/unpinned resume/retry
+            sync_test_finalize_mock
+            run_ru_sync "-j$parallel" --no-fetch --json
+            assert_equals 1 "$RU_EXIT_CODE" "$scenario fixture leaves one real completed checkout"
+            repo="$RU_PROJECTS_DIR/unpinned"
+            state="$XDG_STATE_HOME/ru/sync_state.json"
+            remote="${REMOTE_REGISTRY[resume/unpinned]}"
+            branch=$(git -C "$repo" symbolic-ref --short HEAD) || return 1
+            head=$(git -C "$repo" rev-parse HEAD) || return 1
+            assert_equals "$repo" "$(jq -r '.completed | join(",")' "$state")" "$scenario fixture records the unpinned completion"
+            case "$scenario" in
+                unchanged) : ;;
+                head) git -C "$repo" commit --allow-empty -q -m 'User commit after completed sync' || return 1 ;;
+                branch) git -C "$repo" checkout -q -b personal-work || return 1 ;;
+                effective_origin)
+                    git -C "$repo" config --unset "url.$remote.insteadOf" || return 1
+                    git -C "$repo" config "url.$E2E_TEMP_DIR/changed-route.git.insteadOf" https://github.com/resume/unpinned || return 1
+                    ;;
+                upstream)
+                    git -C "$repo" update-ref refs/remotes/origin/other "$head" || return 1
+                    git -C "$repo" branch --set-upstream-to=origin/other "$branch" >/dev/null || return 1
+                    ;;
+            esac
+            printf 'staged work for %s\n' "$scenario" > "$repo/file1.txt"
+            git -C "$repo" add file1.txt || return 1
+            printf 'unstaged work for %s\n' "$scenario" >> "$repo/file1.txt"
+            printf 'untracked work for %s\n' "$scenario" > "$repo/local.txt"
+            cp "$repo/file1.txt" "$E2E_TEMP_DIR/file-before"
+            cp "$repo/local.txt" "$E2E_TEMP_DIR/local-before"
+            cp "$repo/.git/index" "$E2E_TEMP_DIR/index-before"
+            staged=$(git -C "$repo" ls-files --stage) || return 1
+            head=$(git -C "$repo" rev-parse HEAD) || return 1
+            branch=$(git -C "$repo" symbolic-ref --short HEAD) || return 1
+            create_test_remote resume retry 1
+            sync_test_finalize_mock
+
+            run_ru_sync --resume "-j$parallel" --no-fetch --json
+            if [[ "$scenario" == unchanged ]]; then
+                assert_equals 0 "$RU_EXIT_CODE" "Unchanged completion stays skipped despite staged, unstaged and untracked work with -j$parallel"
+                assert_equals resume/retry "$(jq -r '.data.repos | map(.name) | join(",")' <<< "$RU_STDOUT")" "Unchanged identity runs only the pending checkout"
+                assert_file_not_exists "$state" "Verified unchanged completion allows the finished checkpoint to retire"
+                assert_success "Skipping unchanged completion preserves every index byte" cmp -s "$E2E_TEMP_DIR/index-before" "$repo/.git/index"
+            else
+                assert_equals 2 "$RU_EXIT_CODE" "$scenario drift cannot silently succeed on -j$parallel resume"
+                assert_equals dirty "$(jq -r '.data.repos[] | select(.name == "resume/unpinned") | .status' <<< "$RU_STDOUT")" \
+                    "$scenario drift receives the ordinary dirty-checkout safeguard"
+                assert_equals 2 "$(jq -r '.data.repos | length' <<< "$RU_STDOUT")" "$scenario resume rechecks changed completion and pending clone"
+                assert_equals "$repo" "$(jq -r '.pending | join(",")' "$state")" "$scenario changed completion remains pending"
+                assert_equals "$RU_PROJECTS_DIR/retry" "$(jq -r '.completed | join(",")' "$state")" "$scenario stale receipt is removed while independent work completes"
+                assert_equals 1 "$(jq -r '.completed_keys | length' "$state")" "$scenario remaining key stays paired with its completed path"
+            fi
+            assert_success "$scenario resume preserves staged and unstaged file bytes" cmp -s "$E2E_TEMP_DIR/file-before" "$repo/file1.txt"
+            assert_success "$scenario resume preserves untracked bytes" cmp -s "$E2E_TEMP_DIR/local-before" "$repo/local.txt"
+            assert_equals "$staged" "$(git -C "$repo" ls-files --stage)" "$scenario resume preserves staged Git objects"
+            assert_equals "$head" "$(git -C "$repo" rev-parse HEAD)" "$scenario resume preserves the user's HEAD"
+            assert_equals "$branch" "$(git -C "$repo" symbolic-ref --short HEAD)" "$scenario resume preserves the user's branch"
+            e2e_preserve_on_failure
+            e2e_cleanup
+        done
+    done
+}
+
 test_sync_reserves_aliased_destinations_before_dispatch() {
     sync_test_setup
     create_test_remote first project 2
@@ -2194,6 +2262,7 @@ run_test test_sync_previews_preserve_pending_run
 run_test test_serial_sync_requires_worker_receipts
 run_test test_failed_sync_resumes_only_pending_repos
 run_test test_resume_rechecks_replaced_and_repinned_checkouts
+run_test test_resume_rechecks_changed_unpinned_git_state
 run_test test_sync_collisions_remain_visible_through_resume
 run_test test_sync_reserves_aliased_destinations_before_dispatch
 run_test test_parallel_interruption_checkpoints_completed_work
