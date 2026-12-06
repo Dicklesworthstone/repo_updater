@@ -58,6 +58,9 @@ extract_function() {
 source <(extract_function "detect_package_managers" "$PROJECT_DIR/ru")
 for scan_function in _resolve_node_manager _dep_scan_pnpm _dep_scan_yarn_classic _dep_scan_error _dep_scan_pip_pins _check_outdated_for_manager check_outdated_deps \
     _dep_scan_npm_locked _dep_update_npm_lock_path _dep_update_npm_lock_inputs dep_update_npm_lock_snapshot _dep_update_evidence_error \
+    dep_update_checkout_identity dep_update_checkout_matches git_routing_environment_safe agent_sweep_repo_git_dir \
+    repo_matches_requested_ref check_remote_mismatch get_remote_url normalize_url parse_repo_url \
+    _is_safe_path_segment _set_out_var _set_out_array _is_valid_var_name \
     cmd_dep_update _dep_update_skipped_json _dep_update_timeout_json supervise_ai_deadline _filter_outdated_deps _filter_major_updates \
     validate_ai_session_result detect_test_command detect_dep_update_test_command run_test_gate \
     dep_update_pip_code _dep_update_evidence_file; do
@@ -736,7 +739,7 @@ test_dep_scan_go_direct_requirements() {
     (
         setup_test_env
         local before=$TF_ASSERTIONS_FAILED project="$TEMP_DIR/go-project" result rc bad
-        mkdir -p "$project"
+        git init -q "$project" || return 1
         printf 'module example.test/app\n\ngo 1.24\n' > "$project/go.mod"
         printf 'package app\n' > "$project/app_test.go"
         local main='{"Path":"example.test/app","Main":true}'
@@ -812,6 +815,7 @@ test_dep_scan_composer_locked_direct_requirements() {
         setup_test_env
         local before=$TF_ASSERTIONS_FAILED project="$TEMP_DIR/composer-project" result rc bad
         mkdir -p "$project/vendor/composer"
+        git init -q "$project" || return 1
         printf '%s\n' '{"require":{"example/runtime":"^1.0"},"require-dev":{"example/testing":"^1.0"},"scripts":{"test":"php tests.php"}}' > "$project/composer.json"
         printf '%s\n' '{"packages":[{"name":"example/runtime","version":"1.0.0"}],"packages-dev":[{"name":"example/testing","version":"1.0.0"}]}' > "$project/composer.lock"
         printf '%s\n' '{"packages":[{"name":"example/runtime","version":"0.9.0"},{"name":"example/transitive","version":"1.0.0"}]}' > "$project/vendor/composer/installed.json"
@@ -892,7 +896,7 @@ test_dep_scan_yarn_classic() {
         setup_test_env
         TEMP_DIR=$(cd "$TEMP_DIR" && pwd -P)
         local before=$TF_ASSERTIONS_FAILED project="$TEMP_DIR/classic" result rc
-        mkdir -p "$project"
+        git init -q "$project" || return 1
         printf '%s\n' '{"packageManager":"yarn@1.22.22","devDependencies":{"example":"^1.0.0"}}' > "$project/package.json"
         printf '# yarn lockfile v1\n' > "$project/yarn.lock"
         local table='{"type":"table","data":{"head":["Package","Current","Wanted","Latest","Package Type","URL"],"body":[["example","1.0.0","1.1.0","2.0.0","devDependencies",""]]}}'
@@ -941,6 +945,7 @@ test_dep_scan_pnpm_workspace() {
         run_dep_update_transactions() { touch "$TEMP_DIR/transaction.called"; return 98; }
         local root="$TEMP_DIR/workspace" child="$TEMP_DIR/workspace/packages/member with spaces"
         mkdir -p "$child"
+        git init -q "$root" || return 1
         printf '{}\n' > "$root/package.json"
         printf '{}\n' > "$child/package.json"
         touch "$root/pnpm-workspace.yaml"
@@ -1054,7 +1059,7 @@ test_dep_scan_pip_pins() {
 test_node_manager_selection() {
     setup_test_env
     local fixture="$TEMP_DIR/project" before=$TF_ASSERTIONS_FAILED result rc manager
-    mkdir -p "$fixture"
+    git init -q "$fixture" || return 1
     (
         # A wrong-tool invocation leaves an observable trace even though scans
         # run in command substitutions.
@@ -1267,6 +1272,9 @@ test_cargo_workspace_test_command() {
     printf '{"scripts":{"test":"echo node-test"}}\n' > "$fixture_root/npm-mixed/package.json"
     printf 'test:\n\ttrue\n' > "$fixture_root/make-mixed/Makefile"
     local package_path
+    for package_path in standalone rooted rooted/member virtual; do
+        git init -q "$fixture_root/$package_path" || return 1
+    done
     for package_path in standalone rooted rooted/member virtual/primary virtual/member npm-mixed make-mixed; do
         printf '#[test]\nfn sample() { assert_eq!(2 + 2, 4); }\n' > "$fixture_root/$package_path/src/lib.rs"
     done
@@ -1391,7 +1399,11 @@ test_dep_update_manager_test_selection() {
         fixture_root="$TEMP_DIR"
         created_fixture=true
     fi
-    mkdir -p "$fixture_root/project/src" "$fixture_root/no-npm-tests" "$fixture_root/no-go-tests" || return 1
+    local project_kind
+    for project_kind in project no-npm-tests no-go-tests; do
+        git init -q "$fixture_root/$project_kind" || return 1
+    done
+    mkdir -p "$fixture_root/project/src" || return 1
     printf '{"scripts":{"test":"echo node-test"}}\n' > "$fixture_root/project/package.json"
     printf '[package]\nname="app"\nversion="0.1.0"\n' > "$fixture_root/project/Cargo.toml"
     printf '#[test]\nfn sample() { assert_eq!(2 + 2, 4); }\n' > "$fixture_root/project/src/lib.rs"
@@ -1673,7 +1685,11 @@ test_dep_update_discovery_deadline() {
         mkdir -p "$fixture/hung" "$fixture/healthy"
         local JSON_OUTPUT=true ARGS=(--dry-run --major --timeout=2)
         local PROJECTS_DIR="$fixture" LAYOUT=flat
-        get_all_repos() { printf 'fixture/hung\nfixture/healthy\n'; }
+        get_all_repos() {
+            _set_out_array "$1" fixture/hung fixture/healthy
+            _set_out_array "$2"
+            _set_out_array "$3"
+        }
         resolve_repo_spec() {
             printf -v "$4" '%s' "$1"
             printf -v "$5" '%s' ''
@@ -1681,7 +1697,11 @@ test_dep_update_discovery_deadline() {
             printf -v "$7" '%s' "$fixture/${1##*/}"
             printf -v "$8" '%s' "$1"
         }
-        mkdir "$fixture/hung/.git" "$fixture/healthy/.git"
+        local project_kind
+        for project_kind in hung healthy; do
+            git init -q "$fixture/$project_kind" || return 1
+            git -C "$fixture/$project_kind" remote add origin "https://github.com/fixture/$project_kind" || return 1
+        done
         detect_package_managers() { printf '{"managers":["npm"]}\n'; }
         _resolve_node_manager() { printf 'npm\tpackage.json\n'; }
         npm() {
@@ -1737,6 +1757,7 @@ test_dep_update_shares_discovery_budget() {
     (
         local failures_before=$TF_ASSERTIONS_FAILED fixture result rc
         fixture=$(mktemp -d "${TMPDIR:-/tmp}/ru-scan-budget.XXXXXX") || return 1
+        git init -q "$fixture" || return 1
         local JSON_OUTPUT=true ARGS=(--major --no-push --timeout=8 "--repo=$fixture" --test-cmd=true)
         detect_package_managers() { printf '{"managers":["npm"]}\n'; }
         ntm() { return 0; }
@@ -1778,7 +1799,10 @@ test_dep_scan_npm_lockfile_contract() {
         setup_test_env
         fixture_root="$TEMP_DIR"
         created_fixture=true
-        mkdir -p "$fixture_root/yarn" "$fixture_root/pnpm" "$fixture_root/npm"
+        local kind
+        for kind in yarn pnpm npm; do
+            git init -q "$fixture_root/$kind" || return 1
+        done
         printf '{}\n' > "$fixture_root/yarn/package.json"
         printf '{}\n' > "$fixture_root/pnpm/package.json"
         printf '{}\n' > "$fixture_root/npm/package.json"
