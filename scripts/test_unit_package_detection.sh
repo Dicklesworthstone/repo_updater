@@ -631,50 +631,79 @@ assert_dep_scan_result() {
 
 test_dep_scan_npm_contract() {
     (
-        # This test controls the npm transport independently of project selection.
+        # Exercise the registry protocol independently of the native graph
+        # reader, which is covered by the real npm transaction fixtures.
         _resolve_node_manager() { printf 'npm\tpackage.json\n'; }
         local scan_failures_before=$TF_ASSERTIONS_FAILED
+        local scan_graph='{"status":"success","manager":"npm","dependencies":[]}' scan_graph_rc=0
+        dep_update_npm_lock_snapshot() { printf '%s\n' "$scan_graph"; return "$scan_graph_rc"; }
         npm() {
-            [[ "$PWD" == "$PROJECT_DIR" && "$*" == 'outdated --json' ]] || return 91
-            printf '%s' "$scan_payload"
-            return "$scan_tool_rc"
+            [[ "$PWD" == "$PROJECT_DIR" ]] || return 91
+            case "${1:-}" in
+                view)
+                    [[ "$*" == 'view --json --workspaces=false --global=false --tag=latest -- example version' ]] || return 92
+                    printf '%s' "$scan_payload"
+                    return "$scan_tool_rc" ;;
+                query)
+                    [[ "$*" == *' --package-lock-only --ignore-scripts --workspaces=false --global=false' ]] || return 93
+                    printf '%s' "$scan_comparison"
+                    return "$scan_comparison_rc" ;;
+                *) return 94 ;;
+            esac
         }
-        local scan_payload='{}' scan_tool_rc=0 result rc
+        local scan_payload='"1.1.0"' scan_tool_rc=0 scan_comparison='[]' scan_comparison_rc=0 result rc
         result=$(check_outdated_deps "$PROJECT_DIR" npm); rc=$?
         assert_dep_scan_result "$result" "$rc" 1 \
-            '.status == "ok" and .total_outdated == 0 and .failed_managers == 0' "npm verified current"
+            '.status == "ok" and .total_outdated == 0 and .failed_managers == 0' "npm empty verified graph"
 
-        scan_payload='{"example":{"current":"1.0.0","wanted":"1.1.0","latest":"1.1.0"}}'
-        scan_tool_rc=1
+        scan_graph='{"status":"success","manager":"npm","dependencies":[{"name":"example","project":".","current":"1.0.0"}]}'
+        result=$(check_outdated_deps "$PROJECT_DIR" npm); rc=$?
+        assert_dep_scan_result "$result" "$rc" 1 \
+            '.status == "ok" and .total_outdated == 0 and .failed_managers == 0' "npm native comparison finds no newer version"
+
+        scan_comparison='[{"name":"example","version":"1.0.0"}]'
         result=$(check_outdated_deps "$PROJECT_DIR" npm); rc=$?
         assert_dep_scan_result "$result" "$rc" 0 \
-            '.total_outdated == 1 and .results[0].outdated[0].name == "example"' "npm outdated exit 1"
+            '.total_outdated == 1 and .results[0].outdated[0] == {name:"example",project:".",current:"1.0.0",latest:"1.1.0"}' "npm registry update retains locked current version"
 
-        scan_payload='{"error":[{"current":"1.0.0","wanted":"1.1.0","latest":"1.1.0"},{"wanted":"1.2.0","latest":"1.2.0"}]}'
+        scan_graph='{"status":"success","manager":"npm","dependencies":[{"name":"example","project":"packages/a","current":"1.0.0"},{"name":"example","project":"packages/b","current":"1.0.0"}]}'
         result=$(check_outdated_deps "$PROJECT_DIR" npm); rc=$?
         assert_dep_scan_result "$result" "$rc" 0 \
-            '.total_outdated == 2 and .results[0].outdated[1].current == "MISSING"' "npm workspace duplicates and missing install"
+            '.total_outdated == 2 and [.results[0].outdated[].project] == ["packages/a","packages/b"] and all(.results[0].outdated[]; .current == "1.0.0")' "npm workspace identities survive shared registry comparison"
 
         local bad_payload
-        for bad_payload in '' '{' '[]' '{} {}' \
-            '{"error":{"code":"E403","summary":"registry refused"}}' \
-            '{"example":{"current":"1","wanted":"2","latest":null}}' '{"example":[]}'; do
+        for bad_payload in '' '{' '[]' '{} {}' '"1.1.0" "1.2.0"' \
+            '{"error":{"code":"E403","summary":"registry refused"}}' 'null' '"MISSING"' '"1"'; do
             scan_payload="$bad_payload"
             result=$(check_outdated_deps "$PROJECT_DIR" npm); rc=$?
             assert_dep_scan_result "$result" "$rc" 3 \
                 '.status == "error" and .failed_managers == 1 and .results[0].error_code == "invalid_output"' \
-                "npm refuses invalid payload $bad_payload"
+                "npm refuses invalid registry payload $bad_payload"
         done
-        scan_payload='{}'
+        scan_payload='"1.1.0"' scan_tool_rc=1
         result=$(check_outdated_deps "$PROJECT_DIR" npm); rc=$?
         assert_dep_scan_result "$result" "$rc" 3 \
-            '.results[0].error_code == "command_failed"' "npm exit 1 requires outdated records"
+            '.results[0].error_code == "command_failed"' "npm registry exit 1 is an incomplete scan"
 
         scan_tool_rc=2
-        scan_payload='{"example":{"current":"1","wanted":"2","latest":"2"}}'
         result=$(check_outdated_deps "$PROJECT_DIR" npm); rc=$?
         assert_dep_scan_result "$result" "$rc" 3 \
-            '.results[0].error_code == "command_failed"' "npm partial output with command failure"
+            '.results[0].error_code == "command_failed"' "npm partial registry output with command failure"
+        scan_tool_rc=0 scan_comparison_rc=42
+        result=$(check_outdated_deps "$PROJECT_DIR" npm); rc=$?
+        assert_dep_scan_result "$result" "$rc" 3 \
+            '.results[0].error_code == "command_failed"' "npm failed native version comparison"
+        scan_comparison_rc=0
+        for bad_payload in '' '{}' '[] []' '[{"name":"another","version":"1.0.0"}]' '[{"name":"example","version":null}]'; do
+            scan_comparison="$bad_payload"
+            result=$(check_outdated_deps "$PROJECT_DIR" npm); rc=$?
+            assert_dep_scan_result "$result" "$rc" 3 \
+                '.results[0].error_code == "invalid_output"' "npm refuses malformed native comparison $bad_payload"
+        done
+        scan_graph_rc=3
+        result=$(check_outdated_deps "$PROJECT_DIR" npm); rc=$?
+        assert_dep_scan_result "$result" "$rc" 3 \
+            '.results[0].error_code == "unsupported_scan"' "npm failed native inventory is not a current project"
         [[ "$TF_ASSERTIONS_FAILED" -eq "$scan_failures_before" ]]
     )
 }
@@ -1429,12 +1458,18 @@ test_dep_update_manager_test_selection() {
             printf 'controlled %s stderr\n' "$tool" >&2
             [[ "$RU_MANAGER_FAIL" != "$tool" ]] || return 7
         }
+        dep_update_npm_lock_snapshot() {
+            printf '%s\n' '{"status":"success","manager":"npm","dependencies":[{"name":"node_dep","project":".","current":"1.0.0"}]}'
+        }
         npm() {
-            if [[ "${1:-}" == outdated ]]; then
+            if [[ "${1:-}" == view ]]; then
                 if [[ " $planned_managers " == *' npm '* ]]; then
-                    printf '{"node_dep":{"current":"1.0.0","wanted":"%s","latest":"%s"}}\n' "$npm_latest" "$npm_latest"; return 1
-                fi
-                printf '{}\n'
+                    printf '"%s"\n' "$npm_latest"
+                else printf '"1.0.0"\n'; fi
+            elif [[ "${1:-}" == query ]]; then
+                if [[ " $planned_managers " == *' npm '* ]]; then
+                    printf '[{"name":"node_dep","version":"1.0.0"}]\n'
+                else printf '[]\n'; fi
             else record_manager_test npm "$@"; fi
         }
         cargo-outdated() { return 0; }
@@ -1594,7 +1629,16 @@ test_dep_scan_missing_tools_and_partial_results() {
         result=$(check_outdated_deps "$PROJECT_DIR" cargo); rc=$?
         assert_dep_scan_result "$result" "$rc" 3 '.results[0].error_code == "missing_tool"' "missing cargo-outdated"
         scan_missing=''
-        npm() { printf '%s\n' '{"example":{"current":"1","wanted":"2","latest":"2"}}'; return 1; }
+        dep_update_npm_lock_snapshot() {
+            printf '%s\n' '{"status":"success","manager":"npm","dependencies":[{"name":"example","project":".","current":"1.0.0"}]}'
+        }
+        npm() {
+            case "${1:-}" in
+                view) printf '"1.1.0"\n' ;;
+                query) printf '[{"name":"example","version":"1.0.0"}]\n' ;;
+                *) return 91 ;;
+            esac
+        }
         detect_package_managers() { printf '%s\n' '{"managers":["npm","gradle"]}'; }
         local manager=outer-sentinel
         result=$(check_outdated_deps "$PROJECT_DIR"); rc=$?
@@ -1631,18 +1675,28 @@ test_dep_update_counts_scan_failure() {
         }
         run_dep_update_transactions() { printf 'UNEXPECTED transaction\n' >&2; return 94; }
         detect_package_managers() { printf '%s\n' '{"managers":["npm"]}'; }
-        npm() { printf '%s' "$scan_payload"; return "$scan_tool_rc"; }
+        dep_update_npm_lock_snapshot() {
+            jq -cn --arg current "$scan_current" '{status:"success",manager:"npm",dependencies:[{name:"example",project:".",current:$current}]}'
+        }
+        npm() {
+            case "${1:-}" in
+                view) printf '%s' "$scan_payload"; return "$scan_tool_rc" ;;
+                query) printf '%s\n' "$scan_comparison" ;;
+                *) return 91 ;;
+            esac
+        }
         local JSON_OUTPUT=true ARGS=(--dry-run --major "--repo=$PROJECT_DIR")
-        local scan_payload='{"error":{"code":"E403"}}' scan_tool_rc=1 result rc
+        local scan_payload='{"error":{"code":"E403"}}' scan_tool_rc=0 result rc
+        local scan_current=1.0.0 scan_comparison='[{"name":"example","version":"1.0.0"}]'
         result=$(cmd_dep_update); rc=$?
         assert_dep_scan_result "$result" "$rc" 1 \
             '.failed == 1 and .skipped == 0 and .processed == 0 and .results[0].status == "failed"
              and .results[0].scan.results[0].error_code == "invalid_output"' "dep-update counts scanner failure"
-        scan_payload='{}' scan_tool_rc=0
+        scan_payload='"1.0.0"' scan_comparison='[]'
         result=$(cmd_dep_update); rc=$?
         assert_dep_scan_result "$result" "$rc" 0 \
             '.failed == 0 and .skipped == 1 and .results[0].reason == "no outdated dependencies"' "dep-update skips verified current"
-        scan_payload='{"example":{"current":"1.0.0","wanted":"1.1.0","latest":"1.1.0"}}' scan_tool_rc=1
+        scan_payload='"1.1.0"' scan_comparison='[{"name":"example","version":"1.0.0"}]'
         result=$(cmd_dep_update); rc=$?
         assert_dep_scan_result "$result" "$rc" 0 \
             '.failed == 0 and .processed == 1 and .results[0].status == "pending"' "dep-update valid dry-run"
@@ -1650,11 +1704,12 @@ test_dep_update_counts_scan_failure() {
         result=$(cmd_dep_update); rc=$?
         assert_dep_scan_result "$result" "$rc" 0 \
             '.processed == 1 and .results[0].outdated.total_outdated == 1' "default filter keeps minor update"
-        scan_payload='{"example":{"current":"1.0.0","wanted":"2.0.0","latest":"2.0.0"}}'
+        scan_payload='"2.0.0"'
         result=$(cmd_dep_update); rc=$?
         assert_dep_scan_result "$result" "$rc" 0 \
             '.skipped == 1 and .processed == 0 and (.results[0].reason | contains("only major"))' "default filter excludes major update"
-        scan_payload='{"example":{"current":"1.0.0-rc.1+b.5","wanted":"1.1.0-rc.2+b.6","latest":"1.1.0-rc.2+b.6"}}'
+        scan_payload='"1.1.0-rc.2+b.6"' scan_current=1.0.0-rc.1+b.5
+        scan_comparison='[{"name":"example","version":"1.0.0-rc.1+b.5"}]'
         result=$(cmd_dep_update); rc=$?
         assert_dep_scan_result "$result" "$rc" 0 \
             '.processed == 1 and .results[0].outdated.total_outdated == 1' "prerelease and build metadata are classifiable"
@@ -1663,7 +1718,11 @@ test_dep_update_counts_scan_failure() {
         assert_dep_scan_result "$result" "$rc" 1 \
             '.failed == 1 and .processed == 0 and .results[0].error == "Dependency filtering failed"' "invalid regex does not fail open"
         ARGS=(--dry-run "--repo=$PROJECT_DIR")
-        scan_payload='{"example":{"wanted":"1.1.0","latest":"1.1.0"}}'
+        # Independently retain the caller's defense against an unclassifiable
+        # scanner record, even if a future manager emits one.
+        check_outdated_deps() {
+            printf '%s\n' '{"status":"ok","failed_managers":0,"total_outdated":1,"results":[{"manager":"npm","status":"ok","outdated":[{"name":"example","current":"MISSING","latest":"1.1.0"}]}]}'
+        }
         result=$(cmd_dep_update); rc=$?
         assert_dep_scan_result "$result" "$rc" 1 \
             '.failed == 1 and .processed == 0 and .results[0].error == "Dependency version classification failed"' "unknown current version cannot be skipped as major"
@@ -1704,6 +1763,9 @@ test_dep_update_discovery_deadline() {
         done
         detect_package_managers() { printf '{"managers":["npm"]}\n'; }
         _resolve_node_manager() { printf 'npm\tpackage.json\n'; }
+        dep_update_npm_lock_snapshot() {
+            printf '%s\n' '{"status":"success","manager":"npm","dependencies":[{"name":"example","project":".","current":"1.0.0"}]}'
+        }
         npm() {
             if [[ "$PWD" == "$fixture/hung" ]]; then
                 # A grandchild that ignores TERM must still be contained by
@@ -1711,10 +1773,13 @@ test_dep_update_discovery_deadline() {
                 bash -c 'trap "" TERM; printf "%s\n" "$BASHPID" > "$1"; sleep 5; printf leaked > "$2"' \
                     _ "$fixture/child.pid" "$fixture/leaked" &
                 wait
-                printf '{}\n'
+                printf '"1.1.0"\n'
+            elif [[ "${1:-}" == view ]]; then
+                printf '"1.1.0"\n'
+            elif [[ "${1:-}" == query ]]; then
+                printf '[{"name":"example","version":"1.0.0"}]\n'
             else
-                printf '{"example":{"current":"1.0.0","wanted":"1.1.0","latest":"1.1.0"}}\n'
-                return 1
+                return 91
             fi
         }
         run_dep_update_transactions() { printf 'unexpected update\n' > "$fixture/updated"; return 92; }
@@ -1806,11 +1871,12 @@ test_dep_scan_npm_lockfile_contract() {
         printf '{}\n' > "$fixture_root/yarn/package.json"
         printf '{}\n' > "$fixture_root/pnpm/package.json"
         printf '{}\n' > "$fixture_root/npm/package.json"
+        printf '{"lockfileVersion":3,"packages":{"":{}}}\n' > "$fixture_root/npm/package-lock.json"
         touch "$fixture_root/yarn/yarn.lock" "$fixture_root/pnpm/pnpm-lock.yaml"
+        git -C "$fixture_root/npm" add package.json package-lock.json || return 1
     fi
     (
         local scan_failures_before=$TF_ASSERTIONS_FAILED result rc project_kind
-        npm() { printf '{}\n'; }
         ntm() { return 92; }
         claude() { return 93; }
         run_dep_update_transactions() { printf 'UNEXPECTED transaction\n' >&2; return 94; }
@@ -1831,7 +1897,13 @@ test_dep_scan_npm_lockfile_contract() {
         result=$(cmd_dep_update); rc=$?
         assert_dep_scan_result "$result" "$rc" 0 \
             '.failed == 0 and .skipped == 1 and .results[0].reason == "no outdated dependencies"' \
-            "plain npm project still accepts current result"
+            "plain npm project verifies an empty tracked lock without registry discovery"
+        mv "$fixture_root/npm/package-lock.json" "$fixture_root/retained-package-lock.json" || return 1
+        result=$(cmd_dep_update); rc=$?
+        assert_dep_scan_result "$result" "$rc" 1 \
+            '.failed == 1 and .skipped == 0 and .processed == 0 and .results[0].scan.results[0].error_code == "unsupported_scan"' \
+            "plain npm project without a lock cannot claim all dependencies current"
+        mv "$fixture_root/retained-package-lock.json" "$fixture_root/npm/package-lock.json" || return 1
         [[ "$TF_ASSERTIONS_FAILED" -eq "$scan_failures_before" ]]
     )
     local result_rc=$?
@@ -1853,9 +1925,15 @@ test_dep_update_requires_test_command() {
         log_warn() { :; }
         log_success() { :; }
         detect_package_managers() { printf '{"managers":["npm"]}\n'; }
+        dep_update_npm_lock_snapshot() {
+            printf '%s\n' '{"status":"success","manager":"npm","dependencies":[{"name":"example","project":".","current":"1.0.0"}]}'
+        }
         npm() {
-            printf '{"example":{"current":"1.0.0","wanted":"1.1.0","latest":"1.1.0"}}\n'
-            return 1
+            case "${1:-}" in
+                view) printf '"1.1.0"\n' ;;
+                query) printf '[{"name":"example","version":"1.0.0"}]\n' ;;
+                *) return 91 ;;
+            esac
         }
         detect_test_command() { printf '%s' "$detection_output"; return "$detection_exit"; }
         run_dep_update_transactions() {

@@ -3027,26 +3027,8 @@ _check_outdated_for_manager() {
                 _dep_scan_npm_locked "$repo_path" true
                 return "$?"
             fi
-            if [[ -e "$repo_path/package-lock.json" || -L "$repo_path/package-lock.json" ||
-                  -e "$repo_path/npm-shrinkwrap.json" || -L "$repo_path/npm-shrinkwrap.json" ]]; then
-                _dep_scan_npm_locked "$repo_path" false
-                return "$?"
-            fi
-            # Keep installed-tree previews available for manifest-only projects.
-            tool=npm
-            scan_command=(npm outdated --json)
-            # Workspace duplicates may be arrays; an uninstalled package may
-            # omit current. Neither should silently disappear from the scan.
-            filter='one | if type != "object" then error("Invalid npm result") else
-                [to_entries[] | .key as $name | .value |
-                 (if type == "array" then
-                    if length > 0 then .[] else error("Empty npm workspace result") end
-                  else . end) |
-                 if type == "object" and (.latest | nonempty_string)
-                    and (.wanted | nonempty_string)
-                    and (.current == null or (.current | nonempty_string))
-                 then {name:$name,current:(.current // "MISSING"),wanted,latest,type}
-                 else error("Invalid npm dependency") end] end'
+            _dep_scan_npm_locked "$repo_path" false
+            return "$?"
             ;;
         pip)
             _dep_scan_pip_pins "$repo_path"
@@ -3133,9 +3115,8 @@ _check_outdated_for_manager() {
     else
         output=$(cd "$repo_path" && "${scan_command[@]}") || command_rc=$?
     fi
-    # npm uses exit 1 for a nonempty outdated set. All other failures remain
-    # failures, even when a tool emitted a valid-looking partial JSON result.
-    if [[ "$command_rc" -ne 0 && ( "$manager" != npm || "$command_rc" -ne 1 ) ]]; then
+    # Failures remain failures even when a tool emitted valid-looking partial JSON.
+    if [[ "$command_rc" -ne 0 ]]; then
         _dep_scan_error "$manager" command_failed "$tool dependency scan exited $command_rc"
         return 3
     fi
@@ -3148,10 +3129,6 @@ _check_outdated_for_manager() {
         then . else error("Invalid dependency records") end
     '); then
         _dep_scan_error "$manager" invalid_output "$tool returned invalid or incomplete dependency data"
-        return 3
-    fi
-    if [[ "$command_rc" -eq 1 && "$json_array" == '[]' ]]; then
-        _dep_scan_error "$manager" command_failed "npm exited 1 without any outdated dependencies"
         return 3
     fi
     printf '%s\n' "$json_array" | jq -ce --arg manager "$manager" \

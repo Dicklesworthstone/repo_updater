@@ -794,6 +794,27 @@ REGISTRY
     git -C "$root/receiver.git" fetch -q "$repo" refs/heads/main:refs/heads/main || return 1
     before=$(git -C "$repo" rev-parse HEAD) || return 1
     assert_dir_not_exists "$repo/node_modules" 'Standalone discovery starts from a clean lock-only checkout'
+    if [[ "$mode" == native-success ]]; then
+        local manifest_only="$root/manifest-only" missing_lock missing_lock_rc=0
+        mkdir "$manifest_only" || return 1
+        cp "$repo/package.json" "$manifest_only/package.json" || return 1
+        printf 'registry=%s/missing/\nfetch-retries=0\n' "$TX_REGISTRY" > "$manifest_only/.npmrc"
+        git -C "$manifest_only" init -q -b main || return 1
+        git -C "$manifest_only" config user.name 'RU manifest fixture' || return 1
+        git -C "$manifest_only" config user.email fixture@example.invalid || return 1
+        git -C "$manifest_only" add package.json .npmrc || return 1
+        git -C "$manifest_only" commit -qm 'Tracked manifest without a lock' || return 1
+        missing_lock=$(NPM_CONFIG_REGISTRY="$TX_REGISTRY/missing/" check_outdated_deps "$manifest_only" npm) || missing_lock_rc=$?
+        assert_equals 3 "$missing_lock_rc" 'A manifest without a lock cannot report a failed registry lookup as current'
+        tx_json_assert "$missing_lock" '.status=="error" and .failed_managers==1 and .total_outdated==0 and .results[0].error_code=="unsupported_scan"' 'Missing locked versions are an explicit discovery failure'
+        missing_lock_rc=0
+        missing_lock=$(RU_CONFIG_DIR="$root/manifest-config" RU_STATE_DIR="$root/manifest-state" RU_CACHE_DIR="$root/manifest-cache" \
+            NPM_CONFIG_REGISTRY="$TX_REGISTRY/missing/" bash "$TX_PROJECT_DIR/ru" dep-update --dry-run --major --json "--repo=$manifest_only") || missing_lock_rc=$?
+        assert_equals 1 "$missing_lock_rc" 'The actual dry-run CLI propagates the unsupported lockless scan'
+        tx_json_assert "$missing_lock" '.data.failed==1 and .data.skipped==0 and .data.processed==0 and .data.results[0].scan.results[0].error_code=="unsupported_scan"' 'The dry-run CLI never counts an unverifiable project as current'
+        assert_dir_not_exists "$manifest_only/node_modules" 'Refused manifest-only discovery leaves the checkout uninstalled'
+        assert_equals '' "$(git -C "$manifest_only" status --porcelain)" 'Refused manifest-only discovery preserves the clean checkout'
+    fi
     plan=$(check_outdated_deps "$repo" npm) || return 1
     tx_json_assert "$plan" '.total_outdated==1 and .results[0].outdated==[{name:"alpha",project:".",current:"1.0.0",latest:"1.1.0"}]' 'Discovery uses the locked version and the registry latest'
     if [[ "$mode" == native-success ]]; then

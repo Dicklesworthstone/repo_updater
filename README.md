@@ -3013,7 +3013,7 @@ standalone Python requirements files with exact pins.
 
 | Manager | Detection Files | Discovery |
 |---------|-----------------|-----------|
-| npm | `package.json`, `npm-shrinkwrap.json`, `package-lock.json` | Native lockfile inventory and `npm view` for locked projects. `npm outdated --json` for standalone manifest-only previews. |
+| npm | `package.json`, `npm-shrinkwrap.json`, `package-lock.json` | Native lockfile inventory, `npm view`, and npm semantic-version comparison |
 | cargo | `Cargo.toml` | `cargo outdated --workspace --root-deps-only --format json` |
 | go | `go.mod` | Direct, unreplaced requirements from `go list -m -u -json all` |
 | composer | `composer.json` | `composer outdated --direct --locked --format=json` |
@@ -3086,6 +3086,9 @@ For standalone npm projects and workspaces with a tracked v2 or v3 lockfile,
 `ru dep-update --manager=npm --dry-run` reads direct dependency versions from
 the lock even when `node_modules` is missing or stale. A root
 `npm-shrinkwrap.json` takes precedence over `package-lock.json`.
+The manifest, lockfile, and package-manager configuration must be tracked.
+A missing or inconsistent lock fails discovery, including a manifest-only
+preview; an installed tree cannot establish the version an update would replace.
 In workspaces, native `npm query` and
 `npm pkg` inventories must agree on the workspace members, and every member
 manifest, package-manager configuration file and shared v2/v3 root lock must be
