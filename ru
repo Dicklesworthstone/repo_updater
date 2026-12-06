@@ -7319,15 +7319,15 @@ except (ValueError, KeyError, TypeError, UnicodeError) as error:
 #------------------------------------------------------------------------------
 
 # Stage files and create a commit.
-# Args: repo_path, commit_index, message, expected_head, approved_tree, full_plan, base_head, source, files...
+# Args: repo_path, commit_index, message, expected_head, approved_tree, full_plan, base_head, source, checkout selection, files...
 # Returns: 0=success, 1=failure
 commit_plan_stage_and_commit() {
     local repo_path="$1"
     local commit_index="$2"
     local message="$3"
     local expected_head="$4" approved_tree="$5" full_plan="$6"
-    local base_head="$7" commit_source="$8"
-    shift 8
+    local base_head="$7" commit_source="$8" checkout_selection="$9"
+    shift 9
     local -a candidate_paths=("$@")
 
     if [[ -z "$repo_path" || ! -d "$repo_path" ]]; then
@@ -7447,6 +7447,9 @@ if [[ "$actual_tree" != "$RU_COMMIT_EXPECTED_TREE" || "$actual_head" != "$RU_COM
     exit 1
 fi' > "$candidate_dir/hooks/pre-commit"
     chmod +x "$candidate_dir/hooks/pre-commit" || return 1
+    if [[ -n "$checkout_selection" ]]; then
+        ai_sync_selection_matches "$repo_path" "$checkout_selection" || return 1
+    fi
     local commit_output commit_exit
     if commit_output=$(GIT_INDEX_FILE="$candidate_index" \
         RU_COMMIT_ORIGINAL_HOOK="$original_hooks/pre-commit" \
@@ -7693,7 +7696,7 @@ fi' > "$guard_dir/hooks/pre-push"
 execute_commit_plan() {
     local plan_json="$1"
     local repo_path="$2"
-    local checkpoint_publication="${3:-false}"
+    local checkpoint_publication="${3:-false}" checkout_selection="${4:-}"
 
     if [[ -z "$plan_json" ]]; then
         log_error "Commit plan is empty"
@@ -7756,7 +7759,7 @@ execute_commit_plan() {
         fi
 
         log_info "Applying commit $commit_index..."
-        if ! commit_plan_stage_and_commit "$repo_path" "$commit_index" "$message" "$expected_head" "$approved_tree" "$plan_json" "$COMMIT_PLAN_BASE_HEAD" "$commit_source" "${commit_files[@]}"; then
+        if ! commit_plan_stage_and_commit "$repo_path" "$commit_index" "$message" "$expected_head" "$approved_tree" "$plan_json" "$COMMIT_PLAN_BASE_HEAD" "$commit_source" "$checkout_selection" "${commit_files[@]}"; then
             return 1
         fi
         next_head=$(git -C "$repo_path" rev-parse --verify HEAD) || return 1
@@ -32916,13 +32919,15 @@ cs_extract_task_id() {
 }
 
 # Process a single repository for commit-sweep
-# Args: repo_path repo_name execute_mode respect_staging
+# Args: repo_path repo_name execute_mode respect_staging checkout_selection
 # Outputs plan/results to stdout (JSON fragments) and logs to stderr
 cs_process_repo() {
     local repo_path="$1"
     local repo_name="$2"
     local execute_mode="$3"
-    local respect_staging="$4"
+    local respect_staging="$4" checkout_selection="$5"
+
+    ai_sync_selection_matches "$repo_path" "$checkout_selection" || return 1
 
     if ! repo_is_dirty "$repo_path"; then
         return 0
@@ -33018,7 +33023,7 @@ cs_process_repo() {
     local before created rc=0
     before=$(git -C "$repo_path" rev-parse HEAD) || return 1
     local AGENT_SWEEP_EXECUTION_MODE=agent
-    execute_commit_plan "$plan_json" "$repo_path" || rc=$?
+    execute_commit_plan "$plan_json" "$repo_path" false "$checkout_selection" || rc=$?
     created=$(git -C "$repo_path" rev-list --count "$before..HEAD") || created=0
     CS_TOTAL_COMMITS=$((CS_TOTAL_COMMITS + created))
     if [[ "$rc" -ne 0 || "$created" -ne "$commit_count" ]]; then
@@ -33064,8 +33069,8 @@ cmd_commit_sweep() {
     # ordering, and direct callers may also supply the flag through ARGS.
     [[ "$dry_run" != true ]] || execute_mode=false
 
-    local configured_repos
-    if ! configured_repos=$(get_all_repos); then
+    local -a configured_repos=() conflicts=() winners=()
+    if ! get_all_repos --physical configured_repos conflicts winners; then
         log_error "Could not read configured repositories; commit-sweep was not started"
         if [[ "$JSON_OUTPUT" == true ]]; then
             emit_structured "$(build_json_envelope commit-sweep '{"error":"config_read_failed"}' '{"exit_code":3}')"
@@ -33086,19 +33091,32 @@ cmd_commit_sweep() {
         log_info "Commit-sweep (executing commits)"
     fi
 
-    # Iterate repos
-    while IFS= read -r spec; do
+    # Verify the configured fleet before any repository can be committed.
+    local spec url branch custom_name local_path repo_id repo_name selection
+    local -a paths=()
+    local -A selections=()
+    for spec in "${conflicts[@]}" "${winners[@]}"; do
+        resolve_repo_spec "$spec" "$PROJECTS_DIR" "$LAYOUT" url branch custom_name local_path repo_id || return 3
+        # shellcheck disable=SC2254
+        case "${local_path##*/}" in
+            ${repos_pattern:-*})
+                log_error "Conflicting commit-sweep destination: $local_path"
+                if [[ "$JSON_OUTPUT" == true ]]; then
+                    emit_structured "$(build_json_envelope commit-sweep '{"error":"conflicting_destinations"}' '{"exit_code":3}')"
+                fi
+                return 3 ;;
+        esac
+    done
+    for spec in "${configured_repos[@]}"; do
         [[ -z "$spec" ]] && continue
 
-        local url branch custom_name local_path repo_id
         if ! resolve_repo_spec "$spec" "$PROJECTS_DIR" "$LAYOUT" url branch custom_name local_path repo_id; then
             continue
         fi
 
         # Filter by pattern if specified
         if [[ -n "$repos_pattern" ]]; then
-            local repo_name
-            repo_name=$(basename "$local_path")
+            repo_name=${local_path##*/}
             # shellcheck disable=SC2254
             case "$repo_name" in
                 $repos_pattern) ;;
@@ -33106,20 +33124,27 @@ cmd_commit_sweep() {
             esac
         fi
 
-        # Skip if not a local git repo
-        [[ ! -d "$local_path/.git" ]] && continue
+        [[ -e "$local_path/.git" || -L "$local_path/.git" ]] || continue
+        if ! selection=$(ai_sync_checkout_selection "$local_path" "$url" "$branch"); then
+            if [[ "$JSON_OUTPUT" == true ]]; then
+                emit_structured "$(build_json_envelope commit-sweep '{"error":"checkout_mismatch"}' '{"exit_code":3}')"
+            fi
+            return 3
+        fi
+        paths+=("$local_path")
+        selections["$local_path"]="$selection"
+    done
 
+    for local_path in "${paths[@]}"; do
         ((repos_scanned++))
-
-        local repo_name
-        repo_name=$(basename "$local_path")
+        repo_name=${local_path##*/}
 
         local failures_before="$CS_FAILED_COMMITS"
-        if ! cs_process_repo "$local_path" "$repo_name" "$execute_mode" "$respect_staging" &&
+        if ! cs_process_repo "$local_path" "$repo_name" "$execute_mode" "$respect_staging" "${selections[$local_path]}" &&
            [[ "$CS_FAILED_COMMITS" -eq "$failures_before" ]]; then
             CS_FAILED_COMMITS=$((CS_FAILED_COMMITS + 1))
         fi
-    done < <(printf '%s\n' "$configured_repos")
+    done
 
     local clean_repos=$((repos_scanned - CS_DIRTY_REPOS))
     local exit_code=0

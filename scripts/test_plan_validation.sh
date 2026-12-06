@@ -102,6 +102,7 @@ create_commit_sweep_cli_fixture() {
     git -C "$repo_path" init --quiet
     git -C "$repo_path" config user.email "test@test.com"
     git -C "$repo_path" config user.name "Test User"
+    git -C "$repo_path" remote add origin https://github.com/owner/repo.git
     printf 'initial content\n' > "$repo_path/README.md"
     git -C "$repo_path" add README.md
     git -C "$repo_path" commit -q -m 'CLI fixture baseline'
@@ -924,7 +925,7 @@ test_publication_scans_each_actual_push_receiver() {
         git init --bare -q "$fetch_repo"
         git init --bare -q "$first_repo"
         git init --bare -q "$second_repo"
-        git -C "$repo_path" remote add origin "$fetch_repo"
+        git -C "$repo_path" remote set-url origin "$fetch_repo"
         git -C "$repo_path" push -q -u origin HEAD:refs/heads/main
         git -C "$repo_path" push -q "$first_repo" HEAD:refs/heads/main
         git -C "$repo_path" push -q "$second_repo" HEAD:refs/heads/main
@@ -1004,7 +1005,7 @@ test_publication_binds_advertised_tip_and_preserves_project_hook() {
         repo_path=$(create_commit_sweep_cli_fixture "$env_root")
         remote_path="$env_root/remote.git"
         git init --bare -q "$remote_path"
-        git -C "$repo_path" remote add origin "$remote_path"
+        git -C "$repo_path" remote set-url origin "$remote_path"
         git -C "$repo_path" push -q -u origin HEAD:refs/heads/main
         base=$(git -C "$repo_path" rev-parse HEAD)
         printf 'already published history\n' > "$repo_path/history.txt"
@@ -1398,6 +1399,62 @@ test_index_source_rejects_invalid_source_types() {
     assert_success "Valid index-source control executes after all refusals" execute_commit_plan "$plan" "$repo_path"
     assert_equals 'approved staged bytes' "$(git -C "$repo_path" show HEAD:README.md)" "Valid source commits the staged content"
     assert_contains "$(cat "$repo_path/README.md")" 'unstaged operator work' "Valid source leaves later work untouched"
+}
+
+test_commit_sweep_cli_binds_selected_checkouts() {
+    local env_root repo_path before linked list rc
+    env_root=$(create_test_env)
+    repo_path=$(create_commit_sweep_cli_fixture "$env_root")
+    list="$env_root/config/ru/repos.d/public.txt"
+    before=$(git -C "$repo_path" rev-parse HEAD)
+    printf 'pending source\n' > "$repo_path/source.rs"
+
+    git -C "$repo_path" remote set-url origin https://github.com/other/repo.git
+    rc=0
+    run_commit_sweep_cli_fixture "$env_root" wrong-origin || rc=$?
+    assert_equals 3 "$rc" "Reject a different repository occupying a configured destination"
+    assert_equals "$before" "$(git -C "$repo_path" rev-parse HEAD)" "Wrong-origin work remains uncommitted"
+    git -C "$repo_path" remote set-url origin https://github.com/owner/repo.git
+    printf '%s\n' 'owner/repo@different' > "$list"
+    rc=0
+    run_commit_sweep_cli_fixture "$env_root" wrong-branch || rc=$?
+    assert_equals 3 "$rc" "Reject a different branch at the configured checkout"
+    assert_equals "$before" "$(git -C "$repo_path" rev-parse HEAD)" "Wrong-branch work remains uncommitted"
+
+    linked="$env_root/projects/linked"
+    git -C "$repo_path" worktree add -q -b feature/linked "$linked" "$before"
+    printf 'linked change\n' > "$linked/linked.rs"
+    ln -s "$linked" "$env_root/projects/alias"
+    printf '%s\n' 'owner/repo@feature/linked as linked' 'owner/repo@feature/linked as alias' > "$list"
+    rc=0
+    run_commit_sweep_cli_fixture "$env_root" ambiguous --repos=linked || rc=$?
+    assert_equals 3 "$rc" "Reject competing configuration for the same physical worktree"
+    assert_equals "$before" "$(git -C "$linked" rev-parse HEAD)" "No commit at a conflicting physical destination"
+    printf '%s\n' 'owner/repo@feature/linked as linked' 'other/repo as repo' > "$list"
+    rc=0
+    run_commit_sweep_cli_fixture "$env_root" mixed || rc=$?
+    assert_equals 3 "$rc" "Validate selected repositories before the first commit"
+    assert_equals "$before" "$(git -C "$linked" rev-parse HEAD)" "Later invalid checkout leaves the earlier worktree untouched"
+    rc=0
+    run_commit_sweep_cli_fixture "$env_root" selected --repos=linked || rc=$?
+    assert_equals 0 "$rc" "Selected linked worktree is eligible for a local commit"
+    assert_equals 1 "$(jq -r '.data.summary.commits_succeeded' "$env_root/selected.stdout")" "Report the linked worktree commit"
+    assert_equals 'linked change' "$(git -C "$linked" show HEAD:linked.rs 2>/dev/null)" "Commit the selected linked worktree bytes"
+    assert_equals "$before" "$(git -C "$repo_path" rev-parse HEAD)" "Leave the ordinary checkout at its original commit"
+
+    # A project hook can change repository configuration between commit groups.
+    printf 'new feature\n' > "$linked/source.rs"
+    printf 'new documentation\n' >> "$linked/README.md"
+    local hook
+    hook=$(git -C "$linked" rev-parse --path-format=absolute --git-path hooks/post-commit)
+    printf '%s\n' '#!/usr/bin/env bash' 'git remote set-url origin https://github.com/other/repo.git' > "$hook"
+    chmod +x "$hook"
+    before=$(git -C "$linked" rev-parse HEAD)
+    rc=0
+    run_commit_sweep_cli_fixture "$env_root" retargeted --repos=linked || rc=$?
+    assert_equals 1 "$rc" "Stop the remaining plan after a project hook changes the origin"
+    assert_equals 1 "$(git -C "$linked" rev-list --count "$before..HEAD")" "Only the original bound group completed"
+    assert_equals README.md "$(git -C "$linked" diff --name-only)" "Leave the next group in the working tree"
 }
 
 test_commit_sweep_cli_dry_run_overrides_execution() {
@@ -2086,6 +2143,7 @@ run_test test_index_lock_refusal_preserves_exact_peer_state
 run_test test_real_remote_push_failure_preserves_local_candidate
 run_test test_index_source_commits_exact_staged_blob
 run_test test_index_source_rejects_invalid_source_types
+run_test test_commit_sweep_cli_binds_selected_checkouts
 run_test test_commit_sweep_cli_dry_run_overrides_execution
 run_test test_commit_sweep_cli_requires_readable_repo_policy
 run_test test_config_parser_only_installations

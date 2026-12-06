@@ -2593,6 +2593,10 @@ on a planned path is refused. Validation binds the complete candidate tree and
 HEAD, and is repeated before each commit and publication. Normal project hooks
 still run; a pre-commit hook that changes the candidate stops the commit.
 
+Before committing, `commit-sweep` verifies the origin and any configured branch
+or tag for each selected checkout. It accepts linked worktrees and refuses
+conflicting destinations. A repository excluded by `--repos` stays outside the sweep.
+
 `commit-sweep --execute` uses the same executor and leaves existing staged work
 alone. `--respect-staging` explicitly adds a staged group using its exact index
 blobs; a different unstaged version stays in the worktree. In JSON mode, dry runs
