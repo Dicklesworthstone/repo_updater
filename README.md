@@ -931,6 +931,11 @@ JSON collision records include `configured_spec` for the skipped request and
 does not satisfy a conflicting pin during resume. Resolving the configuration
 conflict causes resume to recheck the configured destinations.
 
+Configured sync and status also check the directories on disk. Two names for
+one checkout, or two group directories linked to the same clone destination,
+produce a collision before workers start. Separate linked Git worktrees have
+their own working directories and can be synced independently.
+
 **Resolution options:**
 - Use `owner-repo` layout: `ru config --set LAYOUT=owner-repo`
 - Use custom names: `user2/myapp as myapp-user2`

@@ -13449,6 +13449,23 @@ resolve_repo_spec() {
     return 0
 }
 
+# Use the device and inode of the deepest existing directory. This compares
+# linked directories even before a worker has cloned into their missing tail.
+sync_destination_key() {
+    local head="$1" tail="" identity
+    while [[ ! -d "$head" ]]; do
+        [[ "$head" != . && "$head" != / ]] || return 1
+        tail="/${head##*/}$tail"
+        case "$head" in
+            /*) head=${head%/*}; head=${head:-/} ;;
+            */*) head=${head%/*} ;;
+            *) head=. ;;
+        esac
+    done
+    identity=$(_prune_identity_keys "$head") || return 1
+    printf '%s%s\n' "$identity" "$tail"
+}
+
 # Deduplicate repos by resolved local path
 # Also drops a repo that is listed again with the same local name but in a
 # different group (e.g. once plain and once with 'in <group>'), which would
@@ -13459,11 +13476,13 @@ resolve_repo_spec() {
 # selected specs, conflicting specs, and the selected spec for each conflict.
 # Conflicting identities/pins must remain visible to sync/status after dedupe.
 dedupe_repos() {
+    local physical=false
+    if [[ "${1:-}" == --physical ]]; then physical=true; shift; fi
     if [[ $# -ne 0 && $# -ne 3 ]]; then return 1; fi
     local _dr_output spec
     for _dr_output; do _is_valid_var_name "$_dr_output" || return 1; done
     if [[ $# -eq 3 && ( "$1" == "$2" || "$1" == "$3" || "$2" == "$3" ) ]]; then return 1; fi
-    local -A _dr_seen_paths=() _dr_path_ids=() _dr_path_refs=() _dr_seen_ids=()
+    local -A _dr_seen_paths=() _dr_path_ids=() _dr_path_refs=() _dr_seen_ids=() _dr_physical_paths=()
     local -a _dr_selected=() _dr_conflicts=() _dr_winners=()
 
     while IFS= read -r spec; do
@@ -13474,7 +13493,13 @@ dedupe_repos() {
             continue
         fi
 
-        local id_key="${repo_id}|${local_name}|${branch}"
+        local id_key="${repo_id}|${local_name}|${branch}" physical_key=""
+        if [[ "$physical" == true ]]; then
+            if ! physical_key=$(sync_destination_key "$path"); then
+                log_error "Could not verify the destination of $spec: $path"
+                return 1
+            fi
+        fi
         if [[ -n "${_dr_seen_paths[$path]:-}" ]]; then
             if [[ "${_dr_path_ids[$path]}" != "$repo_id" || "${_dr_path_refs[$path]}" != "$branch" ]]; then
                 log_warn "Collision detected: $path"
@@ -13486,6 +13511,11 @@ dedupe_repos() {
             else
                 log_verbose "Skipping duplicate: $spec (same repository and ref at this path)"
             fi
+        elif [[ -n "$physical_key" ]] && [[ -n "${_dr_physical_paths[$physical_key]:-}" ]]; then
+            local first_path="${_dr_physical_paths[$physical_key]}"
+            log_warn "Collision detected: $path and $first_path refer to the same destination"
+            _dr_conflicts+=("$spec")
+            _dr_winners+=("${_dr_seen_paths[$first_path]}")
         elif [[ -n "${_dr_seen_ids[$id_key]:-}" ]]; then
             log_warn "Skipping duplicate: $spec (already configured as: ${_dr_seen_ids[$id_key]})"
         else
@@ -13493,6 +13523,7 @@ dedupe_repos() {
             _dr_path_ids[$path]="$repo_id"
             _dr_path_refs[$path]="$branch"
             _dr_seen_ids[$id_key]="$spec"
+            if [[ -n "$physical_key" ]]; then _dr_physical_paths[$physical_key]="$path"; fi
             _dr_selected+=("$spec")
         fi
     done
@@ -15817,7 +15848,7 @@ cmd_sync() {
     # Load all repos from config (checks all .txt files in repos.d/)
     local repo_spec
     local -a repos=() collision_specs=() collision_winners=()
-    if ! get_all_repos repos collision_specs collision_winners; then
+    if ! get_all_repos --physical repos collision_specs collision_winners; then
         log_error "Could not read configured repositories; sync was not started"
         [[ "$JSON_OUTPUT" != true ]] || emit_structured "$(build_json_envelope sync '{"error":{"reason":"config_read_failed"}}' '{"exit_code":3}')"
         return 3
@@ -16058,7 +16089,7 @@ cmd_status() {
 
     # Load all repos from config (reads from all *.txt files in repos.d/)
     local -a repos=() collision_specs=() collision_winners=()
-    if ! get_all_repos repos collision_specs collision_winners; then
+    if ! get_all_repos --physical repos collision_specs collision_winners; then
         log_error "Could not read configured repositories; status is incomplete"
         [[ "$JSON_OUTPUT" != true ]] || emit_structured "$(build_json_envelope status '{"error":{"reason":"config_read_failed"}}' '{"exit_code":3}')"
         return 3

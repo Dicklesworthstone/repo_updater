@@ -1900,6 +1900,35 @@ test_failed_sync_resumes_only_pending_repos() {
     done
 }
 
+test_sync_reserves_aliased_destinations_before_dispatch() {
+    sync_test_setup
+    create_test_remote first project 2
+    create_test_remote second project 1
+    mkdir "$RU_PROJECTS_DIR/group" || return 1
+    ln -s group "$RU_PROJECTS_DIR/alias" || return 1
+    configure_ru_repos 'first/project in group' 'second/project in alias'
+    sync_test_finalize_mock
+
+    run_ru_sync -j2 --json
+    assert_equals 2 "$RU_EXIT_CODE" "Parallel sync reports an aliased destination before cloning"
+    assert_equals 1 "$(jq -r '.data.summary.cloned' <<< "$RU_STDOUT")" "Only one worker clones into the shared group"
+    assert_equals 'first/project in group' "$(jq -r '.data.repos[] | select(.status=="collision") | .selected_spec' <<< "$RU_STDOUT")" "The conflict identifies the selected repository"
+    local checkout="$RU_PROJECTS_DIR/group/project"
+    assert_equals "$(git -C "${REMOTE_REGISTRY[first/project]}" rev-parse HEAD)" "$(git -C "$checkout" rev-parse HEAD)" "The first repository owns the resulting checkout"
+
+    ln -s "$checkout" "$RU_PROJECTS_DIR/second-name" || return 1
+    configure_ru_repos 'first/project as second-name'
+    local rc=0 report
+    report=$("$RU_SCRIPT" status --no-fetch --json) || rc=$?
+    assert_equals 2 "$rc" "Status exposes existing aliases too"
+    assert_equals 2 "$(jq '[.data.repos[] | select(.status=="collision")] | length' <<< "$report")" "Both aliased paths remain visible"
+    run_ru_sync -j2 --resume --json
+    assert_equals 2 "$RU_EXIT_CODE" "Resume continues to report unresolved aliases"
+    assert_equals 2 "$(jq '.data.summary.conflicts' <<< "$RU_STDOUT")" "Each losing alias has a conflict result"
+    e2e_preserve_on_failure
+    e2e_cleanup
+}
+
 test_sync_collisions_remain_visible_through_resume() {
     local parallel remote expected state status_json status_rc clone_calls
     for parallel in 1 2; do
@@ -2071,6 +2100,7 @@ run_test test_sync_previews_preserve_pending_run
 run_test test_serial_sync_requires_worker_receipts
 run_test test_failed_sync_resumes_only_pending_repos
 run_test test_sync_collisions_remain_visible_through_resume
+run_test test_sync_reserves_aliased_destinations_before_dispatch
 run_test test_parallel_interruption_checkpoints_completed_work
 run_test test_resume_rechecks_changed_pin_and_clone_mode
 run_test test_fresh_sync_to_empty_directory
