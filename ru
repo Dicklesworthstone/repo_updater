@@ -24122,7 +24122,9 @@ stop_governor_background() {
 # Dashboard state (global for event loop access)
 declare -gA DASHBOARD_STATE=(
     [selected_index]=0
+    [selected_question_key]=""
     [expanded_question]=""
+    [expanded_question_key]=""
     [scroll_offset]=0
     [panel_focus]="questions"
     [filter_query]=""
@@ -25262,6 +25264,12 @@ render_question_entry() {
     fi
 }
 
+render_dashboard_panel_heading() {
+    local panel="$1" title="$2" focus_marker=""
+    [[ "${DASHBOARD_STATE[panel_focus]:-questions}" != "$panel" ]] || focus_marker=" [active]"
+    printf '  %s%s%s%s\n' "$DASH_BOLD" "$title" "$focus_marker" "$DASH_RESET"
+}
+
 # Render questions panel
 # Args: $1=cols, $2=max_rows, $3=questions_json_array
 render_questions_panel() {
@@ -25269,25 +25277,55 @@ render_questions_panel() {
     local max_rows="$2"
     local questions_json="$3"
 
-    local count
-    count=$(echo "$questions_json" | jq 'length' 2>/dev/null) || count=0
-    [[ -z "$count" || ! "$count" =~ ^[0-9]+$ ]] && count=0
-    local selected_idx="${DASHBOARD_STATE[selected_index]}"
+    # Reconcile positions with the identities that were displayed previously.
+    # A provider can remove or reorder other questions between refreshes.
+    local selection count selected_idx selected_key expanded_idx expanded_key
+    selection=$(run_with_input "$questions_json" jq -r \
+        --arg selected_key "${DASHBOARD_STATE[selected_question_key]:-}" \
+        --arg expanded_key "${DASHBOARD_STATE[expanded_question_key]:-}" \
+        --argjson selected_index "${DASHBOARD_STATE[selected_index]}" \
+        --arg expanded_index "${DASHBOARD_STATE[expanded_question]}" '
+        map(if (.id // "") == "" then "" else [.id, (.session_id // "")] | tojson end) as $keys |
+        (if $selected_key == "" then null else ($keys | index($selected_key)) end) as $found |
+        (if length == 0 then 0 elif $found != null then $found
+         else [0, ([$selected_index, (length - 1)] | min)] | max end) as $selected |
+        (if $expanded_key != "" then ($keys | index($expanded_key))
+         elif $expanded_index != "" then ($expanded_index | tonumber) else null end) as $expanded |
+        (if $expanded != null and $expanded >= 0 and $expanded < length then $expanded else null end) as $expanded |
+        [length, $selected, (if ($keys[$selected] // "") == "" then "-" else $keys[$selected] end),
+         ($expanded // -1), (if $expanded == null or $keys[$expanded] == "" then "-" else $keys[$expanded] end)] |
+        join("\t")') || return 1
+    IFS=$'\t' run_with_input "$selection" read -r count selected_idx selected_key expanded_idx expanded_key || return 1
+    DASHBOARD_STATE[selected_index]="$selected_idx"
+    DASHBOARD_STATE[selected_question_key]=""
+    [[ "$selected_key" == - ]] || DASHBOARD_STATE[selected_question_key]="$selected_key"
+    DASHBOARD_STATE[expanded_question]=""
+    DASHBOARD_STATE[expanded_question_key]=""
+    if [[ "$expanded_idx" -ge 0 ]]; then
+        DASHBOARD_STATE[expanded_question]="$expanded_idx"
+        [[ "$expanded_key" == - ]] || DASHBOARD_STATE[expanded_question_key]="$expanded_key"
+    fi
 
     # Panel header
-    printf '\n  %sPENDING QUESTIONS (%d)%s\n' "${DASH_BOLD}" "$count" "${DASH_RESET}"
+    printf '\n'
+    render_dashboard_panel_heading questions "PENDING QUESTIONS ($count)"
     printf '  %s' "${DASH_DIM}"
     draw_hline $((cols - 4))
     printf '%s\n' "${DASH_RESET}"
 
     if [[ "$count" -eq 0 ]]; then
+        DASHBOARD_STATE[scroll_offset]=0
         printf '  %sNo pending questions%s\n' "${DASH_DIM}" "${DASH_RESET}"
         return
     fi
 
     # Render visible questions
     local visible_rows=$((max_rows - 4))
+    [[ "$visible_rows" -gt 0 ]] || visible_rows=1
     local scroll_offset="${DASHBOARD_STATE[scroll_offset]}"
+    local max_offset=$((count - visible_rows))
+    [[ "$max_offset" -ge 0 ]] || max_offset=0
+    [[ "$scroll_offset" -le "$max_offset" ]] || scroll_offset="$max_offset"
     if (( selected_idx < scroll_offset )); then
         scroll_offset=$selected_idx
     elif (( selected_idx >= scroll_offset + visible_rows )); then
@@ -25311,7 +25349,7 @@ render_questions_panel() {
 
     # Scroll indicator
     if [[ $count -gt $visible_rows ]]; then
-        printf '  %s[%d more below]%s\n' "${DASH_DIM}" "$((count - end_idx))" "${DASH_RESET}"
+        printf '  %s[%d more above, %d more below]%s\n' "${DASH_DIM}" "$scroll_offset" "$((count - end_idx))" "${DASH_RESET}"
     fi
 }
 
@@ -25326,7 +25364,8 @@ render_sessions_panel() {
     [[ -z "$count" || ! "$count" =~ ^[0-9]+$ ]] && count=0
 
     # Panel header
-    printf '\n  %sACTIVE SESSIONS%s\n' "${DASH_BOLD}" "${DASH_RESET}"
+    printf '\n'
+    render_dashboard_panel_heading sessions "ACTIVE SESSIONS"
     printf '  %s' "${DASH_DIM}"
     draw_hline $((cols - 4))
     printf '%s\n' "${DASH_RESET}"
@@ -25379,7 +25418,7 @@ render_summary_panel() {
     draw_hline $((cols - 4))
     printf '%s\n' "${DASH_RESET}"
 
-    printf '  %sSUMMARY%s\n' "${DASH_BOLD}" "${DASH_RESET}"
+    render_dashboard_panel_heading summary "SUMMARY"
     printf '  Completed: %s%d%s | Issues: %d | PRs: %d | Commits: %d\n' \
         "${DASH_GREEN}" "$completed_count" "${DASH_RESET}" "$issues" "$prs" "$commits"
     if [[ -n "${DASHBOARD_STATE[last_status_message]:-}" ]]; then
@@ -25454,18 +25493,20 @@ handle_dashboard_keypress() {
 
         # Navigation
         j|$'\x1b[B')  # j or down arrow
+            DASHBOARD_STATE[selected_question_key]=""
             if [[ $((selected + 1)) -lt $questions_count ]]; then
                 DASHBOARD_STATE[selected_index]=$((selected + 1))
             fi
             key_action=refresh
             ;;
         k|$'\x1b[A')  # k or up arrow
+            DASHBOARD_STATE[selected_question_key]=""
             if [[ $selected -gt 0 ]]; then
                 DASHBOARD_STATE[selected_index]=$((selected - 1))
             fi
             key_action=refresh
             ;;
-        $'\t'|$'\x1b[C'|$'\x1b[D')  # tab or left/right arrows
+        $'\t'|$'\x1b[C')  # tab or right arrow
             case "${DASHBOARD_STATE[panel_focus]}" in
                 questions) DASHBOARD_STATE[panel_focus]="sessions" ;;
                 sessions) DASHBOARD_STATE[panel_focus]="summary" ;;
@@ -25473,10 +25514,19 @@ handle_dashboard_keypress() {
             esac
             key_action=refresh
             ;;
+        $'\x1b[D')  # left arrow
+            case "${DASHBOARD_STATE[panel_focus]}" in
+                questions) DASHBOARD_STATE[panel_focus]="summary" ;;
+                summary) DASHBOARD_STATE[panel_focus]="sessions" ;;
+                *) DASHBOARD_STATE[panel_focus]="questions" ;;
+            esac
+            key_action=refresh
+            ;;
 
         # Expand/collapse
         ''|$'\x0a'|$'\x0d')  # read -n1 consumes the newline delimiter on Enter
-            if [[ "${DASHBOARD_STATE[expanded_question]}" == "$selected" ]]; then
+            DASHBOARD_STATE[expanded_question_key]=""
+            if [[ "$questions_count" -eq 0 || "${DASHBOARD_STATE[expanded_question]}" == "$selected" ]]; then
                 DASHBOARD_STATE[expanded_question]=""
             else
                 DASHBOARD_STATE[expanded_question]="$selected"
@@ -25942,10 +25992,10 @@ run_dashboard() {
 
             local filtered_questions
             filtered_questions=$(filter_questions_json "$questions_json")
-            render_dashboard "$run_id" "$start_time" "$filtered_questions" "$sessions_json" "$stats_json"
-
+            # A resize during rendering must survive into the next iteration.
             DASHBOARD_STATE[refresh_needed]="false"
             DASHBOARD_STATE[last_refresh]="$now"
+            render_dashboard "$run_id" "$start_time" "$filtered_questions" "$sessions_json" "$stats_json"
         fi
 
         # Wait for keypress with timeout (for periodic tick + refresh)
@@ -26043,13 +26093,17 @@ run_dashboard() {
                     query=$(dashboard_prompt_line "Search: ")
                     DASHBOARD_STATE[filter_query]="$query"
                     DASHBOARD_STATE[selected_index]=0
+                    DASHBOARD_STATE[selected_question_key]=""
                     DASHBOARD_STATE[expanded_question]=""
+                    DASHBOARD_STATE[expanded_question_key]=""
                     DASHBOARD_STATE[refresh_needed]="true"
                     ;;
                 cancel)
                     DASHBOARD_STATE[filter_query]=""
                     DASHBOARD_STATE[selected_index]=0
+                    DASHBOARD_STATE[selected_question_key]=""
                     DASHBOARD_STATE[expanded_question]=""
+                    DASHBOARD_STATE[expanded_question_key]=""
                     DASHBOARD_STATE[refresh_needed]="true"
                     ;;
             esac

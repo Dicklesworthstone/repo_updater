@@ -686,6 +686,186 @@ test_plain_review_tick_presents_pending_questions() {
     assert_equals $'session-plain\tYes' "$(cat "$TEST_DIR/deliveries")" "The ordinary orchestration tick routes the selected answer"
 }
 
+test_dashboard_pty_navigation_and_actions() {
+    if ! command -v python3 >/dev/null || ! command -v jq >/dev/null; then
+        skip_test "python3 and jq are required for dashboard PTY navigation"
+        return 0
+    fi
+    setup_question_test
+    local runner="$TEST_DIR/dashboard.sh" transcript="$TEST_DIR/dashboard.log" rc=0
+    cat > "$runner" <<'SH'
+#!/usr/bin/env bash
+source "$1"
+NAV_DIR="$2"
+RU_STATE_DIR="$NAV_DIR/state"
+CLI_NON_INTERACTIVE_EXPLICIT=false
+REVIEW_NON_INTERACTIVE=false
+DASHBOARD_TICK_CALLBACK=""
+write_questions_queue "$(jq -nc '[range(0;8) as $i | {
+    id:("q"+($i|tostring)),session_id:("session"+($i|tostring)),
+    repo:("owner/repo"+($i|tostring)),prompt:("Question "+($i|tostring)),
+    options:["Yes","No"],status:"pending"}]')" || exit 1
+# Keep the event loop and renderer real. A fixed clock removes unrelated
+# periodic frames; queue refresh and provider callbacks stay local to this test.
+date() {
+    if [[ "${1:-}" == +%s ]]; then printf '0\n'; else command date "$@"; fi
+}
+get_terminal_size() { printf '120 26\n'; }
+dashboard_refresh_state() {
+    DASHBOARD_QUESTIONS=$(load_questions_queue)
+    DASHBOARD_SESSIONS='[]'
+    DASHBOARD_STATS='{}'
+}
+render_footer() { printf '\n__FRAME_END__\n'; }
+driver_send_to_session() { printf '%s\t%s\n' "$1" "$2" >> "$NAV_DIR/deliveries"; }
+dashboard_prompt_choice() { printf 'Yes\n'; }
+dashboard_prompt_line() { printf 'owner/repo7\n'; }
+pick_review_template() { printf 'Use the minimal fix\n'; }
+open_drilldown() { printf 'drill:%s\n' "$(question_get_id "$1")" >> "$NAV_DIR/actions"; }
+dashboard_selected_plan_action() { printf '%s:%s\n' "$2" "$1" >> "$NAV_DIR/actions"; DASHBOARD_STATE[refresh_needed]=true; }
+dashboard_bulk_apply_safe() { printf 'bulk:%s\n' "$1" >> "$NAV_DIR/actions"; DASHBOARD_STATE[refresh_needed]=true; }
+review_scheduler_pause() { printf 'pause\n' >> "$NAV_DIR/actions"; DASHBOARD_STATE[paused]=true; }
+review_scheduler_resume() { printf 'resume\n' >> "$NAV_DIR/actions"; DASHBOARD_STATE[paused]=false; }
+review_scheduler_is_paused() { [[ "${DASHBOARD_STATE[paused]}" == true ]]; }
+run_dashboard navigation-test 0
+SH
+    python3 - "$runner" "$(get_project_dir)/ru" "$TEST_DIR" "$transcript" <<'PY' || rc=$?
+import json, os, pty, re, select, signal, subprocess, sys, termios, time
+
+runner, ru_script, fixture, transcript = sys.argv[1:]
+primary, terminal = pty.openpty()
+before = termios.tcgetattr(terminal)
+env = dict(os.environ, TERM="xterm-256color")
+proc = subprocess.Popen(["bash", runner, ru_script, fixture], stdin=terminal,
+                        stdout=terminal, stderr=terminal, env=env, close_fds=True)
+pending = bytearray()
+record = bytearray()
+marker = b"__FRAME_END__"
+checks = 0
+
+def check(condition, message):
+    global checks
+    assert condition, message
+    checks += 1
+
+def frame(key=None):
+    if key is not None:
+        os.write(primary, key)
+    deadline = time.monotonic() + 12
+    while marker not in pending:
+        assert proc.poll() is None, "dashboard exited before rendering a frame"
+        ready, _, _ = select.select([primary], [], [], 0.1)
+        if ready:
+            chunk = os.read(primary, 65536)
+            pending.extend(chunk)
+            record.extend(chunk)
+        assert time.monotonic() < deadline, "dashboard did not redraw after key " + repr(key)
+    current, _, remaining = pending.partition(marker)
+    pending[:] = remaining
+    return re.sub(r"\x1b\[[0-?]*[ -/]*[@-~]", "", current.decode("utf-8", "replace"))
+
+def selected(number, rendered, message):
+    check(f"[{number + 1}] ●" in rendered, message)
+
+def refresh_questions(questions):
+    queue = os.path.join(fixture, "state", "review", "review-questions.json")
+    with open(queue) as source:
+        payload = json.load(source)
+    payload["questions"] = questions
+    with open(queue + ".refresh", "w") as output:
+        json.dump(payload, output)
+    os.replace(queue + ".refresh", queue)
+    proc.send_signal(signal.SIGWINCH)
+    return frame()
+
+try:
+    initial = frame()
+    selected(0, initial, "initial question is selected")
+    selected(1, frame(b"j"), "j moves the selection in the live event loop")
+    with open(os.path.join(fixture, "state", "review", "review-questions.json")) as source:
+        questions = json.load(source)["questions"]
+    reordered = [questions[1], questions[0], *questions[2:]]
+    selected(0, refresh_questions(reordered), "refresh retains the selected question when the queue reorders")
+    frame(b"d")
+    check(open(os.path.join(fixture, "actions")).read() == "drill:q1\n",
+          "an action after refresh still targets the selected session")
+    selected(1, refresh_questions(questions), "selection follows its question back to the original position")
+    selected(2, frame(b"\x1b[B"), "Down moves the selection")
+    selected(1, frame(b"\x1b[A"), "Up moves the selection")
+    selected(0, frame(b"k"), "k moves the selection")
+    selected(0, frame(b"k"), "selection stops at the first question")
+
+    check("ACTIVE SESSIONS [active]" in frame(b"\t"), "Tab visibly focuses sessions")
+    check("SUMMARY [active]" in frame(b"\x1b[C"), "Right visibly focuses summary")
+    check("ACTIVE SESSIONS [active]" in frame(b"\x1b[D"), "Left returns to sessions")
+    check("SUMMARY [active]" in frame(b"\t"), "Tab continues through panels")
+    check("PENDING QUESTIONS (8) [active]" in frame(b"\t"), "Tab wraps to questions")
+
+    frame(b"\r")
+    expanded = frame(b"j")
+    check("Context: Question 0" in expanded and "Context: Question 1" in expanded,
+          "Enter retains the expanded question after moving selection")
+    expanded = refresh_questions(reordered)
+    selected(0, expanded, "expanded queue refresh also retains the selected question")
+    check("Context: Question 0" in expanded and "Context: Question 1" in expanded,
+          "the expanded question follows its own identity after reorder")
+    refresh_questions(questions)
+    frame(b"k")
+    frame(b"\n")
+    collapsed = frame(b"j")
+    check("Context: Question 0" not in collapsed and "Context: Question 1" in collapsed,
+          "newline Enter collapses the retained question")
+
+    for index in range(2, 8):
+        selected(index, frame(b"j"), "moving down keeps the selected question visible")
+    last = frame(b"j")
+    selected(7, last, "selection stops at the last question")
+    check("more above" in last, "scrolling reports hidden earlier questions")
+    frame(b"d")
+    check(open(os.path.join(fixture, "actions")).read().splitlines()[-1] == "drill:q7",
+          "drill-down receives the moved selection")
+    after_skip = frame(b"s")
+    selected(6, after_skip, "removing the selected last question clamps and redraws selection")
+    check(open(os.path.join(fixture, "deliveries")).read() == "session7\tskip\n",
+          "Skip is delivered to the selected session")
+
+    for key in (b"f", b"a", b"b", b"p", b"r"):
+        frame(key)
+    actions = open(os.path.join(fixture, "actions")).read().splitlines()
+    check(actions == ["drill:q1", "drill:q7", "patch:navigation-test", "apply:navigation-test",
+                      "bulk:navigation-test", "pause", "resume"],
+          "view, apply, bulk apply, pause, and resume retain their action routing")
+
+    after_answer = frame(b"2")
+    check("PENDING QUESTIONS (6)" in after_answer, "number key answers its numbered question")
+    selected(5, after_answer, "answering an earlier question preserves the selected last session")
+    check(open(os.path.join(fixture, "deliveries")).read().splitlines()[-1] == "session1\tYes",
+          "numbered answer routes to the displayed question")
+    empty = frame(b"/")
+    check("No pending questions" in empty, "search can produce an empty question panel")
+    check("No pending questions" in frame(b"\r"), "Enter on an empty panel stays harmless")
+    restored = frame(b"\x1b")
+    selected(0, restored, "Escape clears search and restores a visible selection")
+    os.write(primary, b"q")
+    check(proc.wait(timeout=12) == 0, "Quit exits cleanly")
+    check(termios.tcgetattr(terminal) == before, "Quit restores the terminal settings")
+    print(f"Dashboard PTY checks passed: {checks}")
+finally:
+    if proc.poll() is None:
+        proc.terminate()
+        try:
+            proc.wait(timeout=3)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait()
+    with open(transcript, "wb") as output:
+        output.write(record)
+    os.close(primary)
+    os.close(terminal)
+PY
+    assert_equals 0 "$rc" "Real dashboard PTY navigation, expansion, focus, scrolling, and actions succeed"
+}
+
 #==============================================================================
 # Run All Tests
 #==============================================================================
@@ -706,6 +886,7 @@ run_test test_dashboard_answer_and_template_preserve_refused_questions
 run_test test_basic_mode_routes_answer_and_skip
 run_test test_dashboard_skip_preserves_failed_deliveries
 run_test test_plain_review_tick_presents_pending_questions
+run_test test_dashboard_pty_navigation_and_actions
 
 # Answer routing test
 run_test test_answer_routing
