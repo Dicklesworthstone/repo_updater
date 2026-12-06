@@ -615,6 +615,16 @@ test_actual_populated_and_dry_schemas() {
     create_structured_local_repo repo0 || { fail "Could not create real Git control"; cleanup_structured_conformance; return; }
     printf 'owner/repo0\n' > "$RU_CONFIG_DIR/repos.d/public.txt"
     local repo="$RU_PROJECTS_DIR/repo0" before_head before_index
+    printf '%s\n' '{"name":"structured-demo","dependencies":{"fixture":"^1.0.0"}}' > "$repo/package.json"
+    cat > "$repo/package-lock.json" <<'LOCK'
+{"name":"structured-demo","lockfileVersion":3,"packages":{
+  "":{"name":"structured-demo","dependencies":{"fixture":"^1.0.0"}},
+  "node_modules/fixture":{"version":"1.0.0","resolved":"https://registry.npmjs.org/fixture/-/fixture-1.0.0.tgz"}
+}}
+LOCK
+    git -C "$repo" add package.json package-lock.json && git -C "$repo" commit -qm 'Track npm fixture inputs' || {
+        fail "Could not commit the npm fixture"; cleanup_structured_conformance; return;
+    }
     before_head=$(git -C "$repo" rev-parse HEAD)
     before_index=$(git -C "$repo" ls-files --stage -z | git hash-object --stdin)
     printf '%s\n' "$before_head" > "$E2E_LOG_DIR/head.before"
@@ -639,16 +649,21 @@ test_actual_populated_and_dry_schemas() {
     assert_success "AI preview preserves the real dirty path" jq -e --arg path "$repo" '.data.total == 1 and .data.repos == [{path:$path,status:"pending"}]' "$E2E_LOG_DIR/dry-ai-sync.stdout"
     assert_success "Sweep format flag preserves dirty repository selection" jq -e '.data.mode == "dry-run" and .data.repos == ["owner/repo0"]' "$E2E_LOG_DIR/dry-sweep.stdout"
 
-    printf '{"name":"fixture","dependencies":{"fixture":"1.0.0"}}\n' > "$repo/package.json"
     cat > "$E2E_MOCK_BIN/npm" <<'MOCK'
 #!/usr/bin/env bash
-[[ "${1:-}" == outdated && "${2:-}" == --json ]] || { printf 'Unexpected npm invocation\n' >&2; exit 91; }
-printf '{"fixture":{"current":"1.0.0","wanted":"1.0.1","latest":"1.0.1","type":"dependencies"}}\n'
-exit 1
+case "$*" in
+    'ls --package-lock-only --depth=0 --json --long --ignore-scripts --include=dev --include=optional --include=peer --workspaces=false --global=false')
+        jq -c --arg path "$PWD" '{name,path:$path,dependencies:{fixture:{version:.packages["node_modules/fixture"].version,path:($path + "/node_modules/fixture")}}}' package-lock.json ;;
+    'view --json --workspaces=false --global=false --tag=latest -- fixture version')
+        printf '"1.0.1"\n' ;;
+    'query [name="fixture"]:semver(1.0.1, [version], lt) --package-lock-only --ignore-scripts --workspaces=false --global=false')
+        jq -c '[.packages["node_modules/fixture"] | select(.version == "1.0.0") | {name:"fixture",version}]' package-lock.json ;;
+    *) printf 'Unexpected npm invocation: %s\n' "$*" >&2; exit 91 ;;
+esac
 MOCK
     chmod +x "$E2E_MOCK_BIN/npm"
     assert_cli_schema dry-dep-update 0 dep-update dep-update --dry-run --repo="$repo" --format json
-    assert_success "Dependency preview preserves actual controlled outdated result" jq -e '.data.processed == 1 and .data.updated == 0 and .data.results[0].status == "pending" and .data.results[0].outdated.results[0].outdated[0].name == "fixture"' "$E2E_LOG_DIR/dry-dep-update.stdout"
+    assert_success "Dependency preview reports the locked and available versions" jq -e '.data.processed == 1 and .data.updated == 0 and .data.results[0].status == "pending" and (.data.results[0].outdated.results[0].outdated | map({name,current,latest}) == [{name:"fixture",current:"1.0.0",latest:"1.0.1"}])' "$E2E_LOG_DIR/dry-dep-update.stdout"
     assert_file_contains "$E2E_LOG_DIR/dry-dep-update.stderr" 'Would update 1 deps' "Dependency dry-run prose remains on stderr"
     # Default discovery (no --repo) must reach the configured clone and report
     # a configured but uncloned repo as skipped with its reason (issue #17).
@@ -1110,7 +1125,7 @@ case "$(basename "$0"):$*" in
         printf '%s\n' '{"data":{"rateLimit":{"remaining":5000,"resetAt":"2099-01-01T00:00:00Z"},"repo_0":{"issues":{"nodes":[],"pageInfo":{"hasNextPage":false,"endCursor":null}},"pullRequests":{"nodes":[],"pageInfo":{"hasNextPage":false,"endCursor":null}}}}}'
         exit 0 ;;
     gh:*) exit 1 ;;
-    npm:outdated*) printf '{}\n'; exit 0 ;;
+    npm:ls\ --package-lock-only*) jq -c --arg path "$PWD" '{name,path:$path,dependencies:{}}' package-lock.json ;;
     *) exit 1 ;;
 esac
 STUB
@@ -1124,7 +1139,8 @@ STUB
     git -C "$demo_repo" config user.name "Test"
     git -C "$demo_repo" config user.email "test@example.com"
     printf '{"name":"demo","version":"1.0.0"}\n' > "$demo_repo/package.json"
-    git -C "$demo_repo" add package.json && git -C "$demo_repo" commit -m "init" >/dev/null 2>&1
+    printf '%s\n' '{"name":"demo","lockfileVersion":3,"packages":{"":{"name":"demo","version":"1.0.0"}}}' > "$demo_repo/package-lock.json"
+    git -C "$demo_repo" add package.json package-lock.json && git -C "$demo_repo" commit -m "init" >/dev/null 2>&1
 
     local repo_root
     repo_root=$(cd "$SCRIPT_DIR/.." && pwd)
