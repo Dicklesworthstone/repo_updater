@@ -137,6 +137,15 @@ MOCK
     "$E2E_RU_SCRIPT" robot-docs schemas > "$E2E_LOG_DIR/schema.stdout" 2> "$E2E_LOG_DIR/schema.stderr"
 }
 
+# Keep the configured GitHub identity while routing Git to an offline receiver.
+set_structured_origin() {
+    local repo="$1" name="$2" receiver="$E2E_TEMP_DIR/$2.git"
+    local url="https://github.com/owner/$name.git"
+    git clone -q --bare "$repo" "$receiver" || return 1
+    git -C "$repo" config remote.origin.url "$url" || return 1
+    git -C "$repo" config "url.$receiver.insteadOf" "$url"
+}
+
 create_structured_local_repo() {
     local repo="$RU_PROJECTS_DIR/$1"
     mkdir -p "$repo"
@@ -144,6 +153,7 @@ create_structured_local_repo() {
     printf 'original bytes\n' > "$repo/tracked.txt"
     git -C "$repo" add tracked.txt || return 1
     git -C "$repo" commit -m 'structured output control' > "$E2E_LOG_DIR/git-commit.stdout" 2> "$E2E_LOG_DIR/git-commit.stderr" || return 1
+    set_structured_origin "$repo" "$1"
 }
 
 cleanup_structured_conformance() {
@@ -564,6 +574,7 @@ test_actual_fork_schemas() {
     git -C "$seed" -c user.name=Fork -c user.email=fork@example.invalid commit -qm one
     git -C "$seed" push -q origin HEAD:main 2>/dev/null
     git clone -q "$upstream" "$fork" 2>/dev/null
+    set_structured_origin "$fork" forkrepo || return 1
     git -C "$fork" remote add upstream "$upstream"
     printf 'two\n' >> "$seed/README.md"
     git -C "$seed" -c user.name=Fork -c user.email=fork@example.invalid commit -qam two
@@ -1013,7 +1024,7 @@ test_help_robot_docs_readme_parity_and_denylist_schema() {
     local cmd missing_help=""
     while IFS= read -r cmd; do
         [[ -n "$cmd" ]] || continue
-        if ! printf '%s\n' "$help_out" | grep -qE "^[[:space:]]+${cmd}([[:space:]]|$)"; then
+        if ! printf '%s\n' "$help_out" | grep -E "^[[:space:]]+${cmd}([[:space:]]|$)" >/dev/null; then
             missing_help+=" $cmd"
         fi
     done < <(printf '%s\n' "$commands_out" | jq -r '.data.content.commands[].name')
@@ -1049,6 +1060,9 @@ prepare_readme_agent_sweep_fixture() {
     mkdir -p "$config_dir/repos.d" "$projects_dir" || return 1
     printf 'test_owner/myproject\n' > "$config_dir/repos.d/public.txt" || return 1
     git clone --quiet -- "$seed_repo" "$projects_dir/myproject" || return 1
+    local url="https://github.com/test_owner/myproject.git"
+    git -C "$projects_dir/myproject" remote set-url origin "$url" || return 1
+    git -C "$projects_dir/myproject" config "url.$seed_repo.insteadOf" "$url" || return 1
 
     if [[ "$resumable" == true ]]; then
         (
