@@ -1195,26 +1195,82 @@ test_ai_sync_cli_interrupts_initial_publication() {
 }
 
 test_ai_cli_dry_run_is_read_only() {
-    local command env_root repo_path before index_before rc result
+    local command env_root repo_path before index_before rc result payload_bytes package_prefix
+    local build_metadata current_version latest_version
     for command in ai-sync dep-update; do
-        env_root=$(create_ai_cli_fixture "$command" manifest-only) || return 1
+        env_root=$(create_ai_cli_fixture "$command") || return 1
         repo_path="$env_root/projects/repo"
+        if [[ "$command" == dep-update ]]; then
+            # Long, valid npm names retain the >128 KiB result probe without
+            # thousands of registry calls. Discovery must use a coherent lock.
+            printf -v package_prefix 'long-dependency-%0180d' 0
+            printf -v build_metadata '%0230d' 0
+            current_version="1.0.0+$build_metadata"
+            latest_version="1.1.0+$build_metadata"
+            jq -cn --arg prefix "$package_prefix" --arg current "$current_version" '{name:"fixture",dependencies:
+                (reduce range(200) as $i ({}; .[$prefix + "-" + ($i|tostring)] = $current))}' \
+                > "$repo_path/package.json" || return 1
+            jq -c '{name,lockfileVersion:3,requires:true,packages:
+                ({"":{name,dependencies}} + (.dependencies | with_entries(
+                    .key = "node_modules/" + .key | .value = {version:.value})))}' \
+                "$repo_path/package.json" > "$repo_path/package-lock.json" || return 1
+            jq -c --arg latest "$latest_version" '.dependencies | with_entries(.value =
+                {current:.value,wanted:$latest,latest:$latest,type:"dependencies"})' "$repo_path/package.json" \
+                > "$env_root/ntm.state.outdated" || return 1
+            git -C "$repo_path" add -- package.json package-lock.json || return 1
+            git -C "$repo_path" commit -qm 'Large coherent dependency discovery fixture' || return 1
+            cat > "$env_root/controlled-bin/npm" <<'LARGE_DISCOVERY_NPM'
+#!/usr/bin/env bash
+set -uo pipefail
+printf -v build_metadata '%0230d' 0
+current="1.0.0+$build_metadata"
+latest="1.1.0+$build_metadata"
+case "${1:-}" in
+    ls)
+        [[ " $* " == *' --package-lock-only '* ]] || exit 2
+        jq -c --arg root "$PWD" '.packages as $packages | {name,path:$root,dependencies:
+            (.packages[""].dependencies | with_entries(.value = {
+                version:$packages["node_modules/" + .key].version,
+                path:($root + "/node_modules/" + .key)}))}' package-lock.json ;;
+    view|query)
+        if [[ "$1" == view ]]; then
+            [[ "${@: -1}" == version ]] || exit 2
+            name="${@: -2:1}"
+        else
+            selector_prefix='[name="'
+            selector_suffix="\"]:semver($latest, [version], lt)"
+            [[ "${2:-}" == "$selector_prefix"*"$selector_suffix" ]] || exit 2
+            name="${2#"$selector_prefix"}"
+            name="${name%"$selector_suffix"}"
+        fi
+        printf -v prefix 'long-dependency-%0180d' 0
+        number="${name#"$prefix-"}"
+        [[ "$name" == "$prefix-$number" && "$number" =~ ^(0|[1-9][0-9]*)$ ]] || exit 2
+        (( number < 200 )) || exit 2
+        if [[ "$1" == view ]]; then printf '"%s"\n' "$latest";
+        else printf '[{"name":"%s","version":"%s"}]\n' "$name" "$current"; fi ;;
+    outdated) cat "$NTM_MOCK_STATE_FILE.outdated"; exit 1 ;;
+    *) exit 2 ;;
+esac
+LARGE_DISCOVERY_NPM
+        fi
         before=$(git -C "$repo_path" rev-parse HEAD)
         index_before=$(git hash-object "$repo_path/.git/index")
-        if [[ "$command" == dep-update ]]; then
-            jq -cn 'reduce range(2000) as $i ({}; .["package-" + ($i|tostring)] =
-                {current:"1.0.0",wanted:"1.1.0",latest:"1.1.0",type:"dependencies"})' \
-                > "$env_root/ntm.state.outdated" || return 1
-        fi
         rc=0
         run_ai_cli_fixture "$env_root" "$command" session_work false --dry-run || rc=$?
         if [[ "$rc" -ne 0 ]]; then tail -20 "$env_root/cli.stderr" >&2; fi
         result=$(cat "$env_root/cli.stdout")
         assert_equals 0 "$rc" "$command dry-run returns success"
         if [[ "$command" == dep-update ]]; then
-            assert_success "Large dry-run discovery returns every requested update" jq -e \
-                '.data.results[0] | .status == "pending" and .outdated.total_outdated == 2000 and
-                 (.outdated.results[0].outdated | length) == 2000' "$env_root/cli.stdout"
+            assert_success "Large dry-run discovery returns every locked update" jq -e \
+                --slurpfile manifest "$repo_path/package.json" --arg current "$current_version" --arg latest "$latest_version" '
+                .data.results[0] | .status == "pending" and .outdated.total_outdated == 200 and
+                (.outdated.results[0].outdated | length) == 200 and
+                (.outdated.results[0].outdated | map(.name) | sort) == ($manifest[0].dependencies | keys | sort) and
+                all(.outdated.results[0].outdated[]; .current == $current and .latest == $latest and .project == ".")' \
+                "$env_root/cli.stdout"
+            payload_bytes=$(jq -c '.data.results[0].outdated.results[0].outdated' "$env_root/cli.stdout" | wc -c)
+            assert_true "(( payload_bytes > 131072 ))" "Actual outdated rows exceed the single-argument payload limit ($payload_bytes bytes)"
         fi
         assert_success "$command dry-run stdout is exactly one JSON value" jq -e -s 'length == 1' <<< "$result"
         assert_equals "$before" "$(git -C "$repo_path" rev-parse HEAD)" "$command dry-run preserves actual HEAD"

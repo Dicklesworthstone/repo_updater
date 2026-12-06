@@ -347,6 +347,15 @@ dir_lock_pid_is_dead() {
     [[ "$diagnostic" == *'No such process' ]]
 }
 
+# A worker's descendants can retain its process group after its PID exits.
+# Permission and unknown probe failures cannot establish that the group ended.
+dir_lock_process_group_is_dead() {
+    local group="$1" diagnostic
+    [[ "$group" =~ ^[1-9][0-9]{0,9}$ ]] && (( group <= 2147483647 )) || return 1
+    diagnostic=$(LC_ALL=C kill -0 -- "-$group" 2>&1) && return 1
+    [[ "$diagnostic" == *'No such process' ]]
+}
+
 dir_lock_lifecycle_release() {
     local _dlr_guard="$1" _dlr_expected="${2:-}"
     local _dlr_caller="${BASHPID:-$$}" _dlr_record _dlr_pid _dlr_token
@@ -478,11 +487,14 @@ dir_lock_release() {
 # Retire an ordinary PID-only lock after its owner died. Bare try-lock
 # callers manage their own recovery policy (some retain shutdown evidence).
 dir_lock_reap_dead_owner() {
-    local lock_dir="$1" dead_pid retired guard rc=0
+    local lock_dir="$1" expected_pid="${2:-}" require_dead_group="${3:-false}" dead_pid retired guard rc=0
+    [[ "$require_dead_group" == true || "$require_dead_group" == false ]] || return 1
     [[ "$lock_dir" == /* ]] || lock_dir="$PWD/$lock_dir"
     [[ -d "$lock_dir" && ! -L "$lock_dir" && -f "$lock_dir/owner" && ! -L "$lock_dir/owner" ]] || return 1
     IFS= read -r dead_pid < "$lock_dir/owner" || return 1
+    [[ -z "$expected_pid" || "$dead_pid" == "$expected_pid" ]] || return 1
     dir_lock_pid_is_dead "$dead_pid" || return 1
+    if [[ "$require_dead_group" == true ]]; then dir_lock_process_group_is_dead "$dead_pid" || return 1; fi
 
     guard="${lock_dir}.lifecycle"
     retired=$(mktemp -d "${lock_dir}.retired.XXXXXXXXXXXX") || return 1
@@ -499,6 +511,7 @@ dir_lock_reap_dead_owner() {
         # The rename is the guard-owning process itself: if it is killed,
         # no surviving mv can later move a replacement holder. Retire the
         # complete directory so a crash never leaves an anonymous main lock.
+        if [[ "$require_dead_group" == true ]]; then dir_lock_process_group_is_dead "$dead_pid" || exit 1; fi
         exec mv -- "$lock_dir" "$retired/lock"
     ) || rc=$?
     # After exec the guard identifies the exited mv PID. The existing
@@ -3796,19 +3809,81 @@ capture_ai_session_work() {
     [[ "$status" == success ]]
 }
 
+# A deadline worker can exit before its external provider has stopped. Keep its
+# dispatch evidence until both the process group and owned session are finished.
+# Never infer absence from a failed tmux probe during recovery.
+ai_session_ownership_finished() {
+    local receipt="$1" evidence session worker
+    [[ -f "$receipt" && ! -L "$receipt" ]] || return 1
+    jq -es 'length == 1 and (.[0] | .schema == 1 and
+        (.session | type == "string" and length > 0) and
+        (.evidence_dir | type == "string" and startswith("/")) and
+        (.provider_started | type == "boolean") and (.cleanup_confirmed | type == "boolean") and
+        (.worker_pid | type == "number" and . > 0 and . == floor))' "$receipt" >/dev/null || return 1
+    evidence=$(jq -r '.evidence_dir' "$receipt") || return 1
+    session=$(jq -r '.session' "$receipt") || return 1
+    worker=$(jq -r '.worker_pid' "$receipt") || return 1
+    [[ "$worker" =~ ^[1-9][0-9]*$ ]] || return 1
+    # supervise_ai_deadline makes this worker a process-group leader. A live
+    # descendant must still exclude contenders after the worker shell dies.
+    dir_lock_pid_is_dead "$worker" && dir_lock_process_group_is_dead "$worker" || return 1
+    # Normal cleanup and pre-dispatch failures remain recoverable after /tmp
+    # artifacts expire. Missing artifacts never prove an active provider stopped.
+    if jq -e '.cleanup_confirmed == true or .provider_started == false' "$receipt" >/dev/null; then return 0; fi
+    [[ -d "$evidence" && ! -L "$evidence" ]] || return 1
+    [[ ! -L "$evidence/session.started" && ! -L "$evidence/cleanup.status" ]] || return 1
+    [[ -f "$evidence/session.started" && -f "$evidence/cleanup.status" ]] || return 1
+    [[ "$(cat "$evidence/session.started")" == "$session" && "$(cat "$evidence/cleanup.status")" == confirmed ]]
+}
+
+# Bind the directory inode before updating its receipt. Provider shutdown is
+# independent of later origin/ref or candidate validation, but a replacement
+# Git directory or another owner's receipt must never inherit this confirmation.
+ai_session_confirm_cleanup() (
+    local common_dir="$1" common_id="$2" worker="$3" session="$4" evidence="$5" current_id owner receipt
+    cd -- "$common_dir" || return 1
+    current_id=$(_prune_identity_keys .) || return 1
+    [[ "$current_id" == "$common_id" && -d ru-ai-publication.lock && ! -L ru-ai-publication.lock &&
+       -f ru-ai-publication.lock/owner && ! -L ru-ai-publication.lock/owner &&
+       -f ru-ai-session.json && ! -L ru-ai-session.json ]] || return 1
+    owner=$(cat ru-ai-publication.lock/owner) || return 1
+    [[ "$owner" == "$worker" ]] || return 1
+    receipt=$(jq -ce --arg session "$session" --arg evidence "$evidence" --argjson worker "$worker" \
+        'select(.schema == 1 and .worker_pid == $worker and .session == $session and
+            .evidence_dir == $evidence and .provider_started == true) | .cleanup_confirmed = true' \
+        ru-ai-session.json) || return 1
+    write_json_atomic ru-ai-session.json "$receipt"
+)
+
 # Live work and recovery run in isolated deadline workers. Their common Git
 # directory lock also excludes linked worktrees through receiver confirmation.
 acquire_ai_publication_lock() {
-    local repo="$1" common_dir lock lock_cleanup
+    local repo="$1" common_dir lock lock_owner lock_cleanup receipt
     git_routing_environment_safe || return 1
     common_dir=$(git -C "$repo" rev-parse --git-common-dir) || return 1
     [[ "$common_dir" == /* ]] || common_dir="$repo/$common_dir"
     common_dir=$(cd -- "$common_dir" && pwd -P) || return 1
     lock="$common_dir/ru-ai-publication.lock"
+    receipt="$common_dir/ru-ai-session.json"
     [[ ! -L "$lock" && ! -L "$lock/owner" ]] || return 1
-    if ! dir_lock_acquire "$lock" 0; then
+    if [[ -f "$lock/owner" ]] && IFS= read -r lock_owner < "$lock/owner" &&
+       dir_lock_pid_is_dead "$lock_owner" && dir_lock_process_group_is_dead "$lock_owner"; then
+        dir_lock_reap_dead_owner "$lock" "$lock_owner" true || return 1
+    fi
+    # Generic acquisition may reap any dead PID. AI work additionally requires
+    # its old process group and external provider ownership to be resolved.
+    if ! dir_lock_try_acquire "$lock"; then
         log_error "Another AI run or publisher owns this repository"
         return 1
+    fi
+    if [[ -e "$receipt" || -L "$receipt" ]]; then
+        if [[ ! -f "$receipt" || -L "$receipt" ]] ||
+           ! jq -e --arg common_dir "$common_dir" '.common_dir == $common_dir' "$receipt" >/dev/null ||
+           ! ai_session_ownership_finished "$receipt" || ! rm -f -- "$receipt"; then
+            log_error "Prior AI session ownership remains unresolved; inspect $receipt and its retained evidence"
+            dir_lock_release "$lock" || true
+            return 1
+        fi
     fi
     printf -v lock_cleanup 'dir_lock_release %q' "$lock"
     # Capture the lock path before these locals leave scope.
@@ -4267,7 +4342,7 @@ run_ai_session_workflow() {
     local transport=failed transport_exit=2 status=failed result_exit=2 error='spawn failed' cleanup_status=not_started cleanup_exit=0
     local dependency_request="${session_dependency_request:-null}" dependency_before=null dependency_json=null dependency_exit=0
     local dep_update_python_context="${dep_update_python_context:-}" dependency_python_env=""
-    local selected_head
+    local selected_head ownership_common ownership_common_id ownership_json ownership_worker_pid="${BASHPID:-$$}"
     printf 'preflight\n' > "$artifact_dir/phase"
     if [[ "$dependency_request" != null ]] && ! git_routing_environment_safe; then
         run_with_input "$dependency_request" jq -c \
@@ -4278,6 +4353,15 @@ run_ai_session_workflow() {
     ai_sync_selection_matches "$repo_path" "$session_checkout_selection" "$selected_head" || return 4
     acquire_ai_publication_lock "$repo_path" || return 1
     ai_sync_selection_matches "$repo_path" "$session_checkout_selection" "$selected_head" || return 4
+    ownership_common=$(run_with_input "$session_checkout_selection" jq -er '.common_dir') || return 2
+    ownership_common_id=$(run_with_input "$session_checkout_selection" jq -er '.common_dir_id') || return 2
+    ownership_json=$(jq -cn --arg repo "$repo_path" --arg common_dir "$ownership_common" \
+        --arg session "$session_name" --arg evidence "$artifact_dir" --argjson worker "$ownership_worker_pid" \
+        '{schema:1,repo:$repo,common_dir:$common_dir,session:$session,evidence_dir:$evidence,
+          worker_pid:$worker,provider_started:false,cleanup_confirmed:false}') || return 2
+    # Reserve durable ownership before any external provider can start. A
+    # completed receipt is reclaimed by the next session or publication retry.
+    ( set -C; printf '%s\n' "$ownership_json" > "$ownership_common/ru-ai-session.json" ) || return 2
     printf '%s\n' "$session_checkout_selection" > "$artifact_dir/checkout.json" || return 2
     before_head=$(git -C "$repo_path" rev-parse --verify HEAD) || return 2
     printf '%s\n' "$before_head" > "$artifact_dir/before.head"
@@ -4342,7 +4426,9 @@ run_ai_session_workflow() {
         ai_sync_selection_matches "$repo_path" "$session_checkout_selection" "$selected_head" || return 4
     fi
     printf 'spawn\n' > "$artifact_dir/phase"
-    printf '%s\n' "$session_name" > "$artifact_dir/session.started"
+    ( set -C; printf '%s\n' "$session_name" > "$artifact_dir/session.started" ) || return 2
+    ownership_json=$(run_with_input "$ownership_json" jq -c '.provider_started = true') || return 2
+    write_json_atomic "$ownership_common/ru-ai-session.json" "$ownership_json" || return 2
     log_info "Spawning $agent_type in $repo_path: $session_name"
     GIT_ALLOW_PROTOCOL='' NTM_PROJECTS_BASE="$repo_parent" \
         ntm "${spawn_args[@]}" --pane-env GIT_ALLOW_PROTOCOL= > "$artifact_dir/spawn.stdout" 2> "$artifact_dir/spawn.stderr" || spawn_exit=$?
@@ -4381,7 +4467,10 @@ run_ai_session_workflow() {
     fi
     # A failed spawn may already have created part of our uniquely owned session.
     printf 'stop\n' > "$artifact_dir/phase"
-    if stop_owned_ai_session "$session_name" "$artifact_dir"; then cleanup_status=confirmed;
+    if stop_owned_ai_session "$session_name" "$artifact_dir"; then
+        cleanup_status=confirmed
+        ai_session_confirm_cleanup "$ownership_common" "$ownership_common_id" "$ownership_worker_pid" \
+            "$session_name" "$artifact_dir" || return 2
     else cleanup_exit=$?; cleanup_status=failed; transport=failed; status=failed; error='Owned session could not be stopped; final state remains unstable'; fi
     local work_json work_exit=0 publication_status=not_requested tests_json tests_exit=0
     tests_json=$(jq -cn --argjson required "$session_tests_requested" --arg command "$session_test_command" \
@@ -4394,7 +4483,9 @@ run_ai_session_workflow() {
     elif ! ai_sync_selection_matches "$repo_path" "$session_checkout_selection"; then
         work_json=$(jq -cen --arg before "$before_head" --arg before_ref "$before_ref" '{status:"failed",verified:false,error:"Selected checkout, branch or repository identity changed during AI work",before_head:$before,after_head:"",before_ref:$before_ref,after_ref:"",commits:[],remaining_paths:[],remaining_paths_verified:false}') || return 2
         work_exit=1
-    else work_json=$(capture_ai_session_work "$repo_path" "$before_head" "$before_ref" "$artifact_dir" "$requested_content" "$requested_content_policy" "$requested_tree") || work_exit=$?; fi
+    else
+        work_json=$(capture_ai_session_work "$repo_path" "$before_head" "$before_ref" "$artifact_dir" "$requested_content" "$requested_content_policy" "$requested_tree") || work_exit=$?
+    fi
     printf '%s\n' "$work_json" > "$artifact_dir/work.json"
     if [[ "$transport" == idle && "$work_exit" -eq 0 && "$cleanup_status" == confirmed ]]; then
         if [[ "$dependency_request" != null ]]; then
@@ -4673,6 +4764,10 @@ spawn_ai_session() {
         ai_session_preflight_failure 2 'session artifacts could not be created'
         return 2
     fi
+    artifact_dir=$(cd -- "$artifact_dir" && pwd -P) || {
+        ai_session_preflight_failure 2 'session artifacts could not be resolved'
+        return 2
+    }
     session_label="${session_prefix//[^a-zA-Z0-9_-]/_}-${BASHPID:-$$}-${RANDOM}"
     session_name="${repo_name}--${session_label}"
 

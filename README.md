@@ -3007,6 +3007,14 @@ attempt. Receipts must include the original revision and complete checkout
 identity; older receipts without that binding cannot authorize recovery. For
 those runs, verify the saved commit, branch and receiver manually before publishing.
 
+Provider ownership is also retained in `ru-ai-session.json` in the common Git
+directory. New sessions and publication retries require the previous worker and
+its child processes to have stopped, with confirmed provider cleanup or proof
+that no provider was dispatched. Completed ownership can be reclaimed even after
+temporary diagnostics expire. If cleanup remains uncertain, ru preserves the
+receipt and refuses further work; inspect the recorded session and retained
+evidence before manually resolving that ownership record.
+
 Before starting the agent, ru retains the original index and raw dirty files. AI sync asks the agent to commit existing work without editing it, so ru checks that the final Git tree matches the original working snapshot, including additions, deletions, renames and file modes. A single commit of the working version is valid for partially staged files; the original staged version remains recovery evidence. Discarded, rewritten, subsequently reverted or additional unrequested changes fail validation, retain useful local commits and snapshots, and block host publication. Dependency updates retain the same recovery snapshots but use an editing policy, which does not claim original-content preservation.
 
 `--timeout` covers the entire operation, including readiness, prompt delivery, completion, Git inspection, and requested publication. Cleanup after interruption has a separate two-second budget and termination grace. An unfinished inspection or uncertain publication is reported explicitly.

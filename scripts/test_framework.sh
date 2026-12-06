@@ -1490,6 +1490,8 @@ source_ru_function() {
         local lock_body
         lock_body=$(sed -n '/^dir_lock_pid_is_dead()/,/^}/p' "$project_dir/ru")
         eval "$lock_body"
+        lock_body=$(sed -n '/^dir_lock_process_group_is_dead()/,/^}/p' "$project_dir/ru")
+        eval "$lock_body"
         lock_body=$(sed -n '/^dir_lock_lifecycle_release()/,/^}/p' "$project_dir/ru")
         eval "$lock_body"
         lock_body=$(sed -n '/^dir_lock_lifecycle_try_acquire()/,/^}/p' "$project_dir/ru")
