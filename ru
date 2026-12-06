@@ -27743,8 +27743,38 @@ ensure_clean_or_fail() {
     return 0
 }
 
+# Bind review preparation to the configured selector and fetch source without
+# recording URL credentials. The source checkout may legitimately move to an
+# unrelated branch or detached HEAD while the isolated candidate is reviewed.
+review_checkout_selection() {
+    local repo_id="$1" main_repo_path="$2" spec="${3:-}"
+    local url branch custom_name local_path resolved_repo_id group main_real configured_real
+    git_routing_environment_safe || return 1
+    if [[ -z "$spec" ]]; then
+        spec=$(find_repo_spec_for_repo_id "$repo_id") || return 1
+    fi
+    if ! resolve_repo_spec "$spec" "$PROJECTS_DIR" "$LAYOUT" \
+            url branch custom_name local_path resolved_repo_id group ||
+       ! main_real=$(cd "$main_repo_path" && pwd -P) ||
+       ! configured_real=$(cd "$local_path" && pwd -P) ||
+       [[ "$resolved_repo_id" != "$repo_id" || "$configured_real" != "$main_real" ]]; then
+        return 1
+    fi
+
+    local origin_status=0 raw_origin effective_origin=""
+    raw_origin=$(git -C "$main_real" config --get-all remote.origin.url) || origin_status=$?
+    [[ "$origin_status" -eq 0 || "$origin_status" -eq 1 ]] || return 1
+    if [[ "$origin_status" -eq 0 ]]; then
+        effective_origin=$(git -C "$main_real" remote get-url --all origin) || return 1
+    fi
+    # Explicit pushurl can stay unchanged while origin.url or insteadOf moves
+    # the fetch source. Both the raw and effective source belong to the review.
+    printf '%s\0' "$url" "$branch" "$custom_name" "$group" "$local_path" "$main_real" \
+        "$origin_status" "$raw_origin" "$effective_origin" | git -C "$main_real" hash-object --stdin
+}
+
 # Record worktree mapping to JSON file
-# Args: repo_id, worktree_path, branch_name, base_ref, main_repo_path, base_sha, base_ref_full
+# Args: repo_id, worktree_path, branch_name, base_ref, main_repo_path, base_sha, base_ref_full, [checkout_selection]
 record_worktree_mapping() {
     local repo_id="$1"
     local wt_path="$2"
@@ -27753,6 +27783,15 @@ record_worktree_mapping() {
     local main_repo_path="${5:-}"
     local base_sha="${6:-}"
     local base_ref_full="${7:-}"
+    local checkout_selection="${8:-}" current_selection
+    if [[ -n "$main_repo_path" && -n "$base_sha" ]]; then
+        if ! current_selection=$(review_checkout_selection "$repo_id" "$main_repo_path") ||
+           [[ -n "$checkout_selection" && "$checkout_selection" != "$current_selection" ]]; then
+            log_error "Configured checkout or fetch source changed during review preparation for $repo_id"
+            return 1
+        fi
+        checkout_selection="$current_selection"
+    fi
     local origin_push_urls='[]' push_urls
     if [[ -n "$main_repo_path" ]] && git -C "$main_repo_path" config --get remote.origin.url >/dev/null; then
         if ! push_urls=$(git -C "$main_repo_path" remote get-url --push --all origin) ||
@@ -27809,10 +27848,11 @@ record_worktree_mapping() {
               --arg main "$main_repo_path" \
               --arg sha "$base_sha" \
               --arg full "$base_ref_full" \
+              --arg selection "$checkout_selection" \
               --argjson targets "$origin_push_urls" \
               --arg run "${REVIEW_RUN_ID:-}" \
               --arg created "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
-              '.[$repo] = {"repo": $repo, "run_id": $run, "worktree_path": $path, "main_repo_path": $main, "branch": $branch, "base_ref": $base, "base_ref_full": $full, "base_sha": $sha, "origin_push_urls": $targets, "created_at": $created}' \
+              '.[$repo] = {"repo": $repo, "run_id": $run, "worktree_path": $path, "main_repo_path": $main, "branch": $branch, "base_ref": $base, "base_ref_full": $full, "base_sha": $sha, "checkout_selection": $selection, "origin_push_urls": $targets, "created_at": $created}' \
  > "$tmp_file"; then
             if [[ -n "$main_repo_path" && -n "$base_sha" ]]; then
                 local original_mapping anchor_sha anchor_ref
@@ -28019,6 +28059,26 @@ prepare_review_worktrees() {
         local wt_branch="ru/review/${REVIEW_RUN_ID:-unknown}/${repo_id//\//-}"
         log_debug "Creating worktree for $repo_id at $wt_path"
 
+        # Reuse only the original selection, before fetching or restarting an
+        # agent. Never stamp a new mapping onto an existing review candidate.
+        if [[ -d "$wt_path" ]]; then
+            if ! review_mapped_candidate "$repo_id" "$wt_path" >/dev/null; then
+                log_error "Existing worktree no longer matches its prepared checkout: $wt_path"
+                ((failed++))
+                continue
+            fi
+            log_info "Reusing mapped worktree: $wt_path"
+            ((prepared++))
+            continue
+        fi
+
+        local checkout_selection
+        if ! checkout_selection=$(review_checkout_selection "$repo_id" "$local_path" "$repo_spec"); then
+            log_error "Cannot capture the selected review checkout for $repo_id"
+            ((failed++))
+            continue
+        fi
+
         # The clone already fetched its refs. Avoid a second network request
         # before selecting its pinned review base.
         if [[ "$cloned" != true ]]; then
@@ -28088,29 +28148,13 @@ prepare_review_worktrees() {
             continue
         fi
 
-        # Check if worktree already exists
-        if [[ -d "$wt_path" ]]; then
-            # Reusing a run must retain its original base, not stamp a new
-            # mapping onto an agent's already-modified worktree.
-            local saved_mapping
-            if ! saved_mapping=$(jq -ce --arg repo "$repo_id" '.[$repo]' "$worktrees_dir/mapping.json" 2>/dev/null) ||
-               [[ "$(run_with_input "$saved_mapping" jq -r '.worktree_path')" != "$wt_path" ]]; then
-                log_error "Existing worktree lacks its original mapping: $wt_path"
+        # Create worktree with new branch
+        if ! git -C "$local_path" worktree add -b "$wt_branch" "$wt_path" "$base_ref_create" >/dev/null 2>&1; then
+            # Branch may already exist from previous run, try without -b
+            if ! git -C "$local_path" worktree add "$wt_path" "$base_ref_create" >/dev/null 2>&1; then
+                log_error "Failed to create worktree for $repo_id"
                 ((failed++))
                 continue
-            fi
-            log_info "Reusing mapped worktree: $wt_path"
-            ((prepared++))
-            continue
-        else
-            # Create worktree with new branch
-            if ! git -C "$local_path" worktree add -b "$wt_branch" "$wt_path" "$base_ref_create" >/dev/null 2>&1; then
-                # Branch may already exist from previous run, try without -b
-                if ! git -C "$local_path" worktree add "$wt_path" "$base_ref_create" >/dev/null 2>&1; then
-                    log_error "Failed to create worktree for $repo_id"
-                    ((failed++))
-                    continue
-                fi
             fi
         fi
 
@@ -28121,7 +28165,7 @@ prepare_review_worktrees() {
         prepare_repo_digest_for_worktree "$repo_id" "$wt_path" || true
 
         # Record mapping for later phases
-        if ! record_worktree_mapping "$repo_id" "$wt_path" "$wt_branch" "$base_ref" "$main_repo_path" "$base_sha" "$base_ref_create"; then
+        if ! record_worktree_mapping "$repo_id" "$wt_path" "$wt_branch" "$base_ref" "$main_repo_path" "$base_sha" "$base_ref_create" "$checkout_selection"; then
             log_error "Worktree created but mapping failed for $repo_id"
             ((failed++))
             continue
@@ -30690,6 +30734,12 @@ review_mapped_candidate() {
     if ! original_mapping=$(git -C "$main_real" cat-file blob "$anchor_ref" 2>/dev/null) ||
        [[ "$original_mapping" != "$mapping" ]]; then
         log_error "Review mapping changed from its original preparation snapshot for $repo_id"
+        return 1
+    fi
+    local checkout_selection
+    if ! checkout_selection=$(review_checkout_selection "$repo_id" "$main_real" "$spec") ||
+       [[ "$checkout_selection" != "$(run_with_input "$mapping" jq -r '.checkout_selection // empty')" ]]; then
+        log_error "Configured checkout or fetch source changed since review preparation for $repo_id"
         return 1
     fi
     local origin_push_urls='[]' push_urls

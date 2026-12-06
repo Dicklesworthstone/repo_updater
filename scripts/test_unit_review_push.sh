@@ -132,6 +132,11 @@ _prepare_review_checkout_fixture() {
     local origin="$env_root/origin.git" main_repo="$PROJECTS_DIR/repo"
     _create_bare_remote "$origin" || return 1
     _init_main_repo_with_origin "$origin" "$main_repo" || return 1
+    if [[ "${3:-}" == fixed-push ]]; then
+        # A fetch-only rewrite must not move the effective push destination.
+        git -C "$main_repo" config remote.origin.url "file://$origin" || return 1
+        git -C "$main_repo" config remote.origin.pushurl "$origin" || return 1
+    fi
     local base_sha wt_branch="ru/review/${REVIEW_RUN_ID}/owner-repo"
     local wt_path="$RU_STATE_DIR/worktrees/$REVIEW_RUN_ID/owner_repo"
     base_sha=$(git -C "$main_repo" rev-parse HEAD) || return 1
@@ -165,6 +170,65 @@ test_committed_patch_uses_review_mapping() {
     jq '.["owner/repo"].base_sha = .["owner/repo"].branch' "$mapping" > "$mapping.changed"
     mv "$mapping.changed" "$mapping"
     assert_exit_code 1 "Patch inspection refuses a changed review mapping" show_review_candidate_diff owner/repo "$wt_path" patch
+}
+
+test_review_checkout_selection_drift_is_rejected() {
+    local scenario
+    for scenario in configured-ref fetch-origin fetch-rewrite; do
+        local env_root
+        env_root=$(create_test_env)
+        _prepare_review_checkout_fixture "$env_root" "selection-$scenario" fixed-push || return 1
+        local main_repo="$PROJECTS_DIR/repo" origin="$env_root/origin.git" foreign="$env_root/foreign.git"
+        local wt_path="$RU_STATE_DIR/worktrees/$REVIEW_RUN_ID/owner_repo"
+        local mapping="$RU_STATE_DIR/worktrees/$REVIEW_RUN_ID/mapping.json"
+        local base_sha candidate_sha original_mapping
+        base_sha=$(git -C "$main_repo" rev-parse HEAD)
+        candidate_sha=$(git -C "$wt_path" rev-parse HEAD)
+        original_mapping=$(cat "$mapping")
+        git clone --bare --quiet "$origin" "$foreign" || return 1
+        git -C "$main_repo" branch selected-other "$base_sha" || return 1
+        if [[ "$scenario" == configured-ref ]]; then
+            printf 'resumed provider work\n' >> "$wt_path/file.txt"
+            assert_exit_code 0 "Original selection permits resuming uncommitted provider work" prepare_review_worktrees 'owner/repo|issue|42'
+            assert_file_contains "$wt_path/file.txt" 'resumed provider work' "Reuse preserves the provider's uncommitted changes"
+            git -C "$wt_path" commit -am 'Complete resumed provider work' --quiet || return 1
+            _write_bound_push_plan "$wt_path" "$(git -C "$wt_path" symbolic-ref --short HEAD)" "$base_sha" || return 1
+            candidate_sha=$(git -C "$wt_path" rev-parse HEAD)
+        fi
+        assert_exit_code 0 "$scenario: original mapped candidate is valid" validate_review_identity owner/repo "$wt_path" "$wt_path/.ru/review-plan.json"
+
+        case "$scenario" in
+            configured-ref) printf 'owner/repo@selected-other\n' > "$RU_CONFIG_DIR/repos.d/public.txt" ;;
+            fetch-origin) git -C "$main_repo" config remote.origin.url "file://$foreign" || return 1 ;;
+            fetch-rewrite) git -C "$main_repo" config "url.file://$foreign.insteadOf" "file://$origin" || return 1 ;;
+        esac
+        assert_equals "$origin" "$(git -C "$main_repo" remote get-url --push origin)" "$scenario: original effective publication target remains unchanged"
+        if [[ "$scenario" == fetch-rewrite ]]; then
+            assert_equals "file://$origin" "$(git -C "$main_repo" config remote.origin.url)" "Fetch rewrite leaves the stored origin untouched"
+            assert_equals "file://$foreign" "$(git -C "$main_repo" remote get-url origin)" "Fetch rewrite changes only the effective fetch source"
+        fi
+        assert_exit_code 1 "$scenario: identity drift revokes the prepared candidate" validate_review_identity owner/repo "$wt_path" "$wt_path/.ru/review-plan.json"
+        assert_exit_code 1 "$scenario: patch inspection refuses the stale selection" show_review_candidate_diff owner/repo "$wt_path" patch
+        printf 'preserved before resume\n' > "$main_repo/.git/FETCH_HEAD"
+        assert_exit_code 1 "$scenario: preparation refuses to reuse the stale candidate" prepare_review_worktrees 'owner/repo|issue|42'
+        assert_equals 'preserved before resume' "$(cat "$main_repo/.git/FETCH_HEAD")" "$scenario: stale reuse is refused before fetching"
+        assert_exit_code 1 "$scenario: publication refuses the stale candidate" push_worktree_changes owner/repo "$wt_path"
+        assert_equals "$base_sha" "$(git -C "$main_repo" rev-parse HEAD)" "$scenario: refusal preserves the source checkout"
+        assert_equals "$base_sha" "$(git -C "$origin" rev-parse refs/heads/main)" "$scenario: refusal preserves the original receiver"
+        assert_equals "$base_sha" "$(git -C "$foreign" rev-parse refs/heads/main)" "$scenario: refusal preserves the other receiver"
+        assert_equals "$candidate_sha" "$(git -C "$wt_path" rev-parse HEAD)" "$scenario: refusal retains the exact candidate for retry"
+        assert_equals "$original_mapping" "$(cat "$mapping")" "$scenario: reuse cannot replace the original preparation snapshot"
+
+        case "$scenario" in
+            configured-ref) printf 'owner/repo\n' > "$RU_CONFIG_DIR/repos.d/public.txt" ;;
+            fetch-origin) git -C "$main_repo" config remote.origin.url "file://$origin" || return 1 ;;
+            fetch-rewrite) git -C "$main_repo" config --unset "url.file://$foreign.insteadOf" || return 1 ;;
+        esac
+        assert_exit_code 0 "$scenario: restoring the original selection permits reuse" prepare_review_worktrees 'owner/repo|issue|42'
+        assert_exit_code 0 "$scenario: restored selection publishes the retained candidate" push_worktree_changes owner/repo "$wt_path"
+        assert_equals "$candidate_sha" "$(git -C "$origin" rev-parse refs/heads/main)" "$scenario: permitted retry publishes the same reviewed commit"
+        assert_equals "$base_sha" "$(git -C "$foreign" rev-parse refs/heads/main)" "$scenario: permitted retry leaves the other receiver untouched"
+    done
 }
 
 test_review_publication_restores_exact_checkout() {
@@ -471,6 +535,7 @@ run_test test_verify_push_safe_rejects_unanswered_questions
 run_test test_push_worktree_changes_ff_only_and_records_state
 run_test test_push_worktree_changes_rejects_wrong_commit_order_then_accepts_correct_plan
 run_test test_committed_patch_uses_review_mapping
+run_test test_review_checkout_selection_drift_is_rejected
 run_test test_review_publication_restores_exact_checkout
 run_test test_review_rejected_push_restores_detached_checkout_and_retries
 run_test test_review_checkout_hook_failure_restores_detached_checkout

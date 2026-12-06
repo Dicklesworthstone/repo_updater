@@ -31,6 +31,17 @@ log_step() { :; }
 # Source required functions
 source_ru_function "_is_valid_var_name"
 source_ru_function "_set_out_var"
+source_ru_function "_is_safe_path_segment"
+source_ru_function "_is_safe_group_path"
+source_ru_function "parse_repo_url"
+source_ru_function "parse_repo_spec"
+source_ru_function "resolve_repo_spec"
+source_ru_function "load_repo_list"
+source_ru_function "dedupe_repos"
+source_ru_function "get_all_repos"
+source_ru_function "find_repo_spec_for_repo_id"
+source_ru_function "git_routing_environment_safe"
+source_ru_function "review_checkout_selection"
 source_ru_function "ensure_dir"
 source_ru_function "json_get_field"
 source_ru_function "json_escape"
@@ -68,6 +79,7 @@ setup_real_review_candidate() {
     local base_ref="${1:-main}" base_full="${2:-refs/heads/main}" tag_kind="${3:-lightweight}"
     export RU_STATE_DIR="$E2E_TEMP_DIR/state"
     export REVIEW_RUN_ID="gate-test"
+    export PROJECTS_DIR="$RU_PROJECTS_DIR" LAYOUT=flat
     APPLY_MAIN="$RU_PROJECTS_DIR/test-repo"
     APPLY_WT="$RU_STATE_DIR/worktrees/$REVIEW_RUN_ID/owner_test-repo"
     APPLY_PLAN="$APPLY_WT/.ru/review-plan.json"
@@ -1103,6 +1115,54 @@ exit 0
     e2e_cleanup
 }
 
+test_cli_changed_checkout_selection_refuses() {
+    local scenario
+    for scenario in configured-ref fetch-origin; do
+        e2e_setup
+        setup_real_review_candidate
+        local calls="$E2E_TEMP_DIR/selection-calls" gate="$E2E_TEMP_DIR/selection-gates" rc=0
+        local foreign="$E2E_TEMP_DIR/foreign.git" candidate
+        git clone --bare -q "$E2E_TEMP_DIR/remote.git" "$foreign"
+        git -C "$APPLY_MAIN" branch selected-other "$APPLY_BASE"
+        git -C "$APPLY_MAIN" config remote.origin.pushurl "$E2E_TEMP_DIR/remote.git"
+        git -C "$APPLY_WT" -c user.name=Apply -c user.email=apply@example.invalid commit -q --allow-empty -m Candidate
+        candidate=$(git -C "$APPLY_WT" rev-parse HEAD)
+        e2e_create_mock_gh_custom "
+case \"\$*\" in *'api '*|*'issue '*|*'pr '*) printf '%s\\n' \"\$*\" >> '$calls' ;; esac
+exit 0
+"
+        printf 'TEST_COMMAND=printf gate >> %s\nLINT_COMMAND=exit 0\nREVIEW_ALLOW_PUSH=true\n' "$gate" > "$RU_CONFIG_DIR/review-policies.d/_default"
+        write_real_review_plan '[{"op":"comment","target":"issue#42","body":"apply only the original checkout selection"}]'
+        approve_real_review_plan
+        case "$scenario" in
+            configured-ref) printf 'owner/test-repo@selected-other\n' > "$RU_CONFIG_DIR/repos.d/public.txt" ;;
+            fetch-origin) git -C "$APPLY_MAIN" config remote.origin.url "$foreign" ;;
+        esac
+        assert_equals "$E2E_TEMP_DIR/remote.git" "$(git -C "$APPLY_MAIN" remote get-url --push origin)" "$scenario: push target stays unchanged"
+        "$E2E_RU_SCRIPT" review --apply --push --json --non-interactive > "$E2E_LOG_DIR/selection.stdout" 2> "$E2E_LOG_DIR/selection.stderr" || rc=$?
+        assert_equals 4 "$rc" "$scenario: changed selection revokes the previously approved review"
+        assert_file_not_exists "$gate" "$scenario: refusal runs no quality-gate commands"
+        assert_file_not_exists "$calls" "$scenario: refusal performs no GitHub action"
+        assert_equals "$APPLY_BASE" "$(git -C "$APPLY_MAIN" rev-parse HEAD)" "$scenario: refusal preserves the source checkout"
+        assert_equals "$APPLY_BASE" "$(git -C "$E2E_TEMP_DIR/remote.git" rev-parse main)" "$scenario: refusal preserves the original receiver"
+        assert_equals "$APPLY_BASE" "$(git -C "$foreign" rev-parse main)" "$scenario: refusal preserves the alternate source"
+        assert_equals "$candidate" "$(git -C "$APPLY_WT" rev-parse HEAD)" "$scenario: refusal retains the reviewed candidate"
+        case "$scenario" in
+            configured-ref) printf 'owner/test-repo\n' > "$RU_CONFIG_DIR/repos.d/public.txt" ;;
+            fetch-origin) git -C "$APPLY_MAIN" config remote.origin.url "$E2E_TEMP_DIR/remote.git" ;;
+        esac
+        rc=0
+        "$E2E_RU_SCRIPT" review --apply --push --json --non-interactive > "$E2E_LOG_DIR/restored-selection.stdout" 2> "$E2E_LOG_DIR/restored-selection.stderr" || rc=$?
+        assert_equals 0 "$rc" "$scenario: restoring the approved selection permits application"
+        assert_file_exists "$gate" "$scenario: permitted application runs its quality gates"
+        assert_equals "$candidate" "$(git -C "$E2E_TEMP_DIR/remote.git" rev-parse main)" "$scenario: permitted application publishes the same approved candidate"
+        assert_equals "$APPLY_BASE" "$(git -C "$foreign" rev-parse main)" "$scenario: permitted application preserves the alternate source"
+        assert_equals 1 "$(wc -l < "$calls" | tr -d ' ')" "$scenario: permitted application performs its intended action once"
+        e2e_preserve_on_failure
+        e2e_cleanup
+    done
+}
+
 test_cli_publication_freezes_receiver_at_push() {
     local scenario
     for scenario in stable late-config alias-rewrite; do
@@ -1310,6 +1370,7 @@ run_test test_cli_plan_change_during_actions_stops_remaining_actions
 run_test test_cli_comment_only_optional_git_contract
 run_test test_cli_commit_pin_review
 run_test test_cli_changed_publication_target_refuses
+run_test test_cli_changed_checkout_selection_refuses
 run_test test_cli_publication_freezes_receiver_at_push
 run_test test_cli_documented_close_reason
 run_test test_cli_tag_review_preserves_ref_namespace

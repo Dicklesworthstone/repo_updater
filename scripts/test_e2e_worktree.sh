@@ -36,11 +36,22 @@ source_ru_function "_is_valid_var_name"
 source_ru_function "_set_out_var"
 source_ru_function "_is_path_under_base"
 source_ru_function "_is_safe_path_segment"
+source_ru_function "_is_safe_group_path"
+source_ru_function "parse_repo_url"
+source_ru_function "parse_repo_spec"
+source_ru_function "resolve_repo_spec"
+source_ru_function "load_repo_list"
+source_ru_function "dedupe_repos"
+source_ru_function "get_all_repos"
+source_ru_function "find_repo_spec_for_repo_id"
 source_ru_function "ensure_dir"
 source_ru_function "dir_lock_try_acquire"
 source_ru_function "dir_lock_release"
 source_ru_function "dir_lock_acquire"
 source_ru_function "get_worktrees_dir"
+source_ru_function "review_checkout_selection"
+source_ru_function "get_main_repo_path_from_worktree"
+source_ru_function "review_mapped_candidate"
 source_ru_function "record_worktree_mapping"
 source_ru_function "get_worktree_path"
 source_ru_function "worktree_exists"
@@ -54,36 +65,6 @@ source_ru_function "prepare_review_worktrees"
 
 # prepare_review_worktrees calls digest helpers; keep tests focused on worktrees.
 prepare_repo_digest_for_worktree() { :; }
-
-# resolve_repo_spec is large; stub just enough for worktree tests.
-# Supports branch/ref pinning via "owner/repo@ref".
-resolve_repo_spec() {
-    local spec="$1"
-    local projects_dir="$2"
-    local layout="$3"  # unused (tests assume flat)
-    local url_var="$4"
-    local branch_var="$5"
-    local custom_var="$6"
-    local path_var="$7"
-    local repo_id_var="$8"
-
-    local repo_spec="$spec"
-    local ref=""
-    if [[ "$repo_spec" == *"@"* ]]; then
-        ref="${repo_spec##*@}"
-        repo_spec="${repo_spec%@*}"
-    fi
-
-    local owner="${repo_spec%%/*}"
-    local repo="${repo_spec##*/}"
-
-    _set_out_var "$url_var" "https://github.com/$owner/$repo" || return 1
-    _set_out_var "$branch_var" "$ref" || return 1
-    _set_out_var "$custom_var" "" || return 1
-    _set_out_var "$path_var" "$projects_dir/$repo" || return 1
-    _set_out_var "$repo_id_var" "$owner/$repo" || return 1
-    return 0
-}
 
 create_git_repo_with_commits() {
     local repo_path="$1"
@@ -126,6 +107,7 @@ test_worktree_create_from_head() {
     local repo_id="acme/alpha"
     local repo_path="$PROJECTS_DIR/alpha"
     create_git_repo_with_commits "$repo_path" 1
+    printf '%s\n' "$repo_id" > "$RU_CONFIG_DIR/repos.d/public.txt"
 
     local item="${repo_id}|issue|1"
     local rc=0
@@ -179,6 +161,7 @@ test_worktree_create_from_specific_commit() {
 
     # Pinned ref in spec; resolved repo id should still be repo_id without @ref.
     local item="${repo_id}@${first_commit}|issue|1"
+    printf '%s@%s\n' "$repo_id" "$first_commit" > "$RU_CONFIG_DIR/repos.d/public.txt"
     local rc=0
     prepare_review_worktrees "$item" >/dev/null 2>&1 || rc=$?
     assert_equals "0" "$rc" "prepare_review_worktrees succeeds with pinned ref"
@@ -223,6 +206,7 @@ test_worktree_respects_custom_state_dir() {
     local repo_id="acme/gamma"
     local repo_path="$PROJECTS_DIR/gamma"
     create_git_repo_with_commits "$repo_path" 1
+    printf '%s\n' "$repo_id" > "$RU_CONFIG_DIR/repos.d/public.txt"
 
     local item="${repo_id}|issue|1"
     prepare_review_worktrees "$item" >/dev/null 2>&1 || true
@@ -249,6 +233,7 @@ test_worktree_list_and_validate() {
     local repo_b="acme/epsilon"
     create_git_repo_with_commits "$PROJECTS_DIR/delta" 1
     create_git_repo_with_commits "$PROJECTS_DIR/epsilon" 1
+    printf '%s\n' "$repo_a" "$repo_b" > "$RU_CONFIG_DIR/repos.d/public.txt"
 
     prepare_review_worktrees "${repo_a}|issue|1" "${repo_b}|pr|2" >/dev/null 2>&1 || true
 
@@ -278,6 +263,7 @@ test_worktree_cleanup_removes_all() {
     local repo_id="acme/zeta"
     local repo_path="$PROJECTS_DIR/zeta"
     create_git_repo_with_commits "$repo_path" 1
+    printf '%s\n' "$repo_id" > "$RU_CONFIG_DIR/repos.d/public.txt"
 
     prepare_review_worktrees "${repo_id}|issue|1" >/dev/null 2>&1 || true
 
@@ -311,6 +297,7 @@ test_worktree_refuses_corrupted_repo() {
 
     local repo_id="acme/broken"
     local repo_path="$PROJECTS_DIR/broken"
+    printf '%s\n' "$repo_id" > "$RU_CONFIG_DIR/repos.d/public.txt"
     ensure_dir "$repo_path"
     printf '%s\n' "not a repo" > "$repo_path/README.txt"
 
@@ -331,7 +318,7 @@ test_worktree_refuses_corrupted_repo() {
 }
 
 # Exercise the complete configuration, transport, clone, and worktree code in a
-# child shell, leaving the existing focused tests' parser stub unchanged.
+# child shell, while the earlier fixtures exercise isolated worktree helpers.
 prepare_native_review_worktrees() {
     bash -c '
         source "$1"
@@ -503,6 +490,7 @@ test_worktree_mapping_concurrent_updates() {
     local repo_b="acme/conb"
     create_git_repo_with_commits "$PROJECTS_DIR/cona" 1
     create_git_repo_with_commits "$PROJECTS_DIR/conb" 1
+    printf '%s\n' "$repo_a" "$repo_b" > "$RU_CONFIG_DIR/repos.d/public.txt"
 
     (
         prepare_review_worktrees "${repo_a}|issue|1" >/dev/null 2>&1 || true
