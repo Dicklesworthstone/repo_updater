@@ -31828,18 +31828,19 @@ cmd_fork_status() {
     for repo_spec in "${repos[@]}"; do
         resolve_repo_spec "$repo_spec" "$PROJECTS_DIR" "$LAYOUT" url branch custom_name local_path repo_id || continue
         _fork_matches_pattern "$repo_id" "$repos_pattern" || continue
-        if [[ ! -d "$local_path" ]] || ! is_git_repo "$local_path"; then
+        if [[ ! -d "$local_path" ]] || { [[ ! -e "$local_path/.git" ]] && ! is_git_repo "$local_path"; }; then
             ((skipped+=1))
             continue
         fi
-        if ! has_upstream_remote "$local_path" "$upstream_remote"; then
+        up_branch="" reason="" rc=0
+        if ! checkout_error=$(validate_configured_checkout "$local_path" "$url" "$branch" 2>&1); then
+            reason=checkout_preflight_failed
+            log_warn "Cannot check fork status for $repo_id: $checkout_error"
+        elif ! has_upstream_remote "$local_path" "$upstream_remote"; then
             ((skipped+=1))
             [[ "$JSON_OUTPUT" == true || "$VERBOSE" != true ]] || printf "%-${max_repo_len}s  no upstream\n" "$repo_id" >&2
             continue
-        fi
-        ((checked+=1))
-        up_branch="" reason="" rc=0
-        if [[ "$do_fetch" == true ]] && ! checkout_error=$(fork_check_checkout "$local_path"); then
+        elif [[ "$do_fetch" == true ]] && ! checkout_error=$(fork_check_checkout "$local_path"); then
             reason=checkout_preflight_failed
             log_warn "Cannot fetch fork status for $repo_id: $checkout_error"
         elif [[ "$do_fetch" == true ]] && ! run_network_command git -C "$local_path" fetch --quiet -- "$upstream_remote" 2>/dev/null; then
@@ -31855,6 +31856,11 @@ cmd_fork_status() {
                 2) reason=worktree_status_failed ;;
                 *) reason=comparison_failed ;;
             esac
+        fi
+        ((checked+=1))
+        if [[ -z "$reason" ]] && ! checkout_error=$(validate_configured_checkout "$local_path" "$url" "$branch" 2>&1); then
+            reason=checkout_preflight_failed
+            log_warn "Fork checkout changed while checking $repo_id: $checkout_error"
         fi
         if [[ "$JSON_OUTPUT" == true ]]; then
             safe_id=$(json_escape "$repo_id")

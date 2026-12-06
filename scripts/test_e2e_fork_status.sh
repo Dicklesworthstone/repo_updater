@@ -22,7 +22,7 @@ source "$SCRIPT_DIR/test_e2e_framework.sh"
 # Args: $1=repo_name
 # Outputs: sets UPSTREAM_DIR, ORIGIN_DIR, LOCAL_DIR in caller
 setup_fork_env() {
-    local repo_name="$1"
+    local repo_name="$1" repo_owner="${2:-test_owner}"
 
     UPSTREAM_DIR="$E2E_TEMP_DIR/remotes/${repo_name}_upstream.git"
     ORIGIN_DIR="$E2E_TEMP_DIR/remotes/${repo_name}_origin.git"
@@ -43,6 +43,8 @@ setup_fork_env() {
 
     # Clone from origin and add upstream remote
     git clone "$ORIGIN_DIR" "$LOCAL_DIR" --quiet 2>/dev/null
+    git -C "$LOCAL_DIR" remote set-url origin "https://github.com/$repo_owner/$repo_name.git"
+    git -C "$LOCAL_DIR" config "url.$ORIGIN_DIR.insteadOf" "https://github.com/$repo_owner/$repo_name.git"
     git -C "$LOCAL_DIR" remote add upstream "$UPSTREAM_DIR"
     git -C "$LOCAL_DIR" fetch upstream --quiet 2>/dev/null
 
@@ -100,6 +102,8 @@ test_no_upstream_skips() {
     git -C "$clone" add file.txt
     git -C "$clone" commit -m "init" --quiet
 
+    git -C "$clone" remote set-url origin "https://github.com/test_owner/nofork.git"
+    git -C "$clone" config "url.$bare.insteadOf" "https://github.com/test_owner/nofork.git"
     init_fork_config "test_owner/nofork"
 
     local output exit_code=0
@@ -248,9 +252,9 @@ test_repos_filter() {
     mkdir -p "$E2E_TEMP_DIR/remotes"
 
     local UPSTREAM_DIR ORIGIN_DIR LOCAL_DIR
-    setup_fork_env "matchrepo"
+    setup_fork_env "matchrepo" match_owner
     local UPSTREAM_DIR2 ORIGIN_DIR2 LOCAL_DIR2
-    setup_fork_env "nomatchrepo"
+    setup_fork_env "nomatchrepo" other_owner
 
     init_fork_config "match_owner/matchrepo"
     echo "other_owner/nomatchrepo" >> "$XDG_CONFIG_HOME/ru/repos.d/public.txt"
@@ -310,9 +314,9 @@ test_fetch_failure_mixed_with_synced() {
     e2e_setup
     mkdir -p "$E2E_TEMP_DIR/remotes"
     local UPSTREAM_DIR ORIGIN_DIR LOCAL_DIR output rc=0 rows
-    setup_fork_env "unreachable"
+    setup_fork_env "unreachable" owner
     git -C "$LOCAL_DIR" remote set-url upstream "$E2E_TEMP_DIR/unavailable.git"
-    setup_fork_env "reachable"
+    setup_fork_env "reachable" owner
     init_fork_config "owner/unreachable"
     printf '%s\n' 'owner/reachable' >> "$XDG_CONFIG_HOME/ru/repos.d/public.txt"
 
@@ -341,7 +345,7 @@ test_nested_branch_and_failed_worktree_inspection() {
     e2e_setup
     mkdir -p "$E2E_TEMP_DIR/remotes"
     local UPSTREAM_DIR ORIGIN_DIR LOCAL_DIR output rc=0 rows
-    setup_fork_env "nested"
+    setup_fork_env "nested" owner
     git -C "$LOCAL_DIR" branch release/stable main
     git -C "$LOCAL_DIR" push --quiet upstream refs/heads/release/stable
     git --git-dir="$UPSTREAM_DIR" symbolic-ref HEAD refs/heads/release/stable
@@ -354,12 +358,63 @@ test_nested_branch_and_failed_worktree_inspection() {
     rows=$(jq -c '.data.repos[0] | [.upstream_branch,.status,.dirty,.polluted]' <<< "$output")
     assert_equals '["release/stable","synced",true,false]' "$rows" "Slashed branch names and untracked work are preserved"
 
-    printf '%s\n' 'invalid index fixture' > "$E2E_TEMP_DIR/invalid-index"
+    mv "$LOCAL_DIR/.git/index" "$E2E_TEMP_DIR/valid-index" || return 1
+    printf '%s\n' 'invalid index fixture' > "$LOCAL_DIR/.git/index"
     rc=0
-    output=$(GIT_INDEX_FILE="$E2E_TEMP_DIR/invalid-index" "$E2E_RU_SCRIPT" fork-status --no-fetch --json 2>/dev/null) || rc=$?
+    output=$("$E2E_RU_SCRIPT" fork-status --no-fetch --json 2>/dev/null) || rc=$?
     assert_equals 1 "$rc" "Unreadable Git index fails the check"
     rows=$(jq -c '.data.repos[0] | [.status,.reason,.dirty]' <<< "$output")
     assert_equals '["failed","worktree_status_failed",null]' "$rows" "Failed Git worktree inspection never claims clean or dirty"
+    e2e_cleanup
+}
+
+test_status_refuses_another_origin_or_pin() {
+    e2e_setup
+    mkdir -p "$E2E_TEMP_DIR/remotes"
+    local UPSTREAM_DIR ORIGIN_DIR LOCAL_DIR output rc mode cached
+    setup_fork_env project
+    init_fork_config test_owner/project@main
+    add_upstream_commit "$UPSTREAM_DIR" 'unfetched upstream work'
+    local tip fetch_file
+    tip=$(git -C "$LOCAL_DIR" rev-parse refs/remotes/upstream/main)
+    fetch_file=$(git hash-object "$LOCAL_DIR/.git/FETCH_HEAD")
+    for mode in origin pin; do
+        if [[ "$mode" == origin ]]; then
+            git -C "$LOCAL_DIR" remote set-url origin https://github.com/other/project.git
+        else
+            git -C "$LOCAL_DIR" remote set-url origin https://github.com/test_owner/project.git
+            git -C "$LOCAL_DIR" checkout -qb other
+        fi
+        for cached in true false; do
+            local -a args=(--json)
+            [[ "$cached" != true ]] || args+=(--no-fetch)
+            rc=0
+            output=$("$E2E_RU_SCRIPT" fork-status "${args[@]}" 2>"$E2E_LOG_DIR/$mode-$cached.stderr") || rc=$?
+            assert_equals 1 "$rc" "Wrong $mode fails fork status (cached=$cached)"
+            assert_success "Wrong $mode cannot produce counts for the configured fork" jq -e \
+                '.data.failed == 1 and .data.repos[0].reason == "checkout_preflight_failed" and
+                 .data.repos[0].ahead == null and .data.repos[0].behind == null' <<< "$output"
+            assert_equals "$tip" "$(git -C "$LOCAL_DIR" rev-parse refs/remotes/upstream/main)" "Wrong $mode leaves upstream refs untouched"
+            assert_equals "$fetch_file" "$(git hash-object "$LOCAL_DIR/.git/FETCH_HEAD")" "Wrong $mode never fetches"
+        done
+    done
+    # A fetch transport can finish after the configured origin has changed.
+    # Observe the actual fetch, then require the comparison to refuse its row.
+    git -C "$LOCAL_DIR" checkout -q main || return 1
+    local upload_pack="$E2E_TEMP_DIR/change-origin"
+    cat > "$upload_pack" <<'HOOK'
+#!/usr/bin/env bash
+git -C "$RU_STATUS_FIXTURE" remote set-url origin https://github.com/other/project.git || exit 1
+exec git-upload-pack "$@"
+HOOK
+    chmod +x "$upload_pack"
+    git -C "$LOCAL_DIR" config remote.upstream.uploadpack "$upload_pack" || return 1
+    rc=0
+    output=$(RU_STATUS_FIXTURE="$LOCAL_DIR" "$E2E_RU_SCRIPT" fork-status --json 2>"$E2E_LOG_DIR/drift.stderr") || rc=$?
+    assert_equals "$(git -C "$UPSTREAM_DIR" rev-parse main)" "$(git -C "$LOCAL_DIR" rev-parse refs/remotes/upstream/main)" "Controlled transport completes the upstream fetch"
+    assert_equals 1 "$rc" "A checkout that changes origin during the fetch cannot report success"
+    assert_success "Changed checkout yields no cached or fresh measurements" jq -e \
+        '.data.repos[0] | .reason == "checkout_preflight_failed" and .ahead == null and .behind == null' <<< "$output"
     e2e_cleanup
 }
 
@@ -377,6 +432,8 @@ test_verbose_no_upstream() {
     git -C "$clone" add file.txt
     git -C "$clone" commit -m "init" --quiet
 
+    git -C "$clone" remote set-url origin "https://github.com/test_owner/plain.git"
+    git -C "$clone" config "url.$bare.insteadOf" "https://github.com/test_owner/plain.git"
     init_fork_config "test_owner/plain"
 
     local output exit_code=0
@@ -406,7 +463,7 @@ test_fetch_requires_the_configured_checkout_root() {
     assert_equals 1 "$rc" "Online status refuses a configured ordinary subdirectory"
     assert_success "Failed checkout ownership never reports parent status as child status" jq -e \
         '.data.failed == 1 and .data.repos[0].status == "failed" and .data.repos[0].reason == "checkout_preflight_failed" and .data.repos[0].ahead == null and .data.repos[0].behind == null' <<< "$out"
-    assert_contains "$(cat "$E2E_LOG_DIR/nested.stderr")" 'root of a Git checkout' "Diagnostic identifies the exact checkout problem"
+    assert_contains "$(cat "$E2E_LOG_DIR/nested.stderr")" 'Git worktree root' "Diagnostic identifies the exact checkout problem"
     assert_equals "$fetched" "$(git -C "$LOCAL_DIR" rev-parse refs/remotes/upstream/main)" "Parent remote-tracking ref is not fetched"
     assert_equals "$fetch_file" "$(git hash-object "$LOCAL_DIR/.git/FETCH_HEAD")" "Parent FETCH_HEAD remains untouched"
     assert_equals "$before" "$(git -C "$LOCAL_DIR" rev-parse HEAD)" "Parent checkout and HEAD remain unchanged"
@@ -439,6 +496,7 @@ run_test test_dry_run
 run_test test_repos_filter
 run_test test_json_output
 run_test test_json_without_config_or_repos
+run_test test_status_refuses_another_origin_or_pin
 run_test test_verbose_no_upstream
 run_test test_fetch_failure_mixed_with_synced
 run_test test_nested_branch_and_failed_worktree_inspection
