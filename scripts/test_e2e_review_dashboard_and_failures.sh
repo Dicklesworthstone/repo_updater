@@ -1307,7 +1307,7 @@ for d in env.get("PATH", "").split(":"):
 env["PATH"] = no_gum_bin
 
 proc = subprocess.Popen(
-    [ru_script, "review", "--apply", "--dashboard", "--push"],
+    [ru_script, "review", "--apply", "--dashboard", "--push", *sys.argv[7:]],
     stdin=slave_fd, stdout=slave_fd, stderr=slave_fd, env=env, close_fds=True,
 )
 os.close(slave_fd)
@@ -1332,6 +1332,11 @@ def wait_for(needle, timeout=15):
 try:
   assert wait_for("SUMMARY", 15), "dashboard did not render SUMMARY"
   os.write(master_fd, action_key.encode())
+  if approval_reply == "excluded":
+      assert wait_for(expected_status), f"expected selection result {expected_status!r}"
+      assert b"Approve this plan" not in buf, "out-of-scope repository prompted for approval"
+      os.write(master_fd, b"q")
+      sys.exit(proc.wait(timeout=15))
   assert wait_for("Approve this plan", 15), "shared ensure_review_approval prompt did not appear"
   before_prompt = bytes(buf).split(b"Approve this plan", 1)[0]
   assert b"+candidate fix" in before_prompt, "first candidate hunk missing before approval"
@@ -1356,6 +1361,17 @@ finally:
   with open(out_log, "wb") as f:
       f.write(buf)
 PYEND
+
+    local excluded_rc=0
+    python3 "$pty_apply" "$E2E_RU_SCRIPT" "$RU_STATE_DIR" a excluded "no completed review plans ready" \
+        "$E2E_LOG_DIR/apply_excluded.txt" --repos 'other/*' || excluded_rc=$?
+    assert_equals "0" "$excluded_rc" "dashboard single apply honors --repos"
+    excluded_rc=0
+    python3 "$pty_apply" "$E2E_RU_SCRIPT" "$RU_STATE_DIR" b excluded "no safe candidates eligible" \
+        "$E2E_LOG_DIR/bulk_excluded.txt" 'other/*' || excluded_rc=$?
+    assert_equals "0" "$excluded_rc" "dashboard bulk apply honors positional selectors"
+    assert_file_not_exists "$wt_path/.ru/review-approval.json" "excluded repository was never approved"
+    assert_equals "$base_head" "$(git -C "$bare_path" rev-parse refs/heads/main)" "out-of-scope dashboard actions leave the receiver unchanged"
 
     # Case 1 (Planted Negative): 'a' + default-No approval -> exit 2, zero mutation
     local rc_no=0
@@ -1385,7 +1401,7 @@ PYEND
         > "$wt_path/.ru/review-plan.json"
 
     local rc_ok=0
-    python3 "$pty_apply" "$E2E_RU_SCRIPT" "$RU_STATE_DIR" "b" "y" "Bulk apply safe: 1 applied, 0 failed" "$E2E_LOG_DIR/apply_ok.txt" 2>"$E2E_LOG_DIR/apply_ok.err" || rc_ok=$?
+    python3 "$pty_apply" "$E2E_RU_SCRIPT" "$RU_STATE_DIR" "b" "y" "Bulk apply safe: 1 applied, 0 pending, 0 failed" "$E2E_LOG_DIR/apply_ok.txt" --repos 'owner/r*' 2>"$E2E_LOG_DIR/apply_ok.err" || rc_ok=$?
     if [[ "$rc_ok" -ne 0 ]]; then cat "$E2E_LOG_DIR/apply_ok.err" >&2 || true; fi
     assert_equals "0" "$rc_ok" "dashboard 'b' bulk apply safe with passing gate and approval exits 0"
     assert_equals "$cand_sha2" "$(git -C "$repo_path" rev-parse HEAD)" "approved passing bulk apply fast-forwards local main"

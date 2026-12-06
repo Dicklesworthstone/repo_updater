@@ -25403,17 +25403,16 @@ dashboard_list_applicable_repos() {
     local run_id="$1"
     local base="${RU_STATE_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/ru}/worktrees"
     local mapping_file="$base/$run_id/mapping.json"
-    [[ -f "$mapping_file" ]] || return 0
-    command -v jq &>/dev/null || return 0
-
-    local repo_id="" wt_path=""
+    local mapping selected repo_id="" wt_path=""
+    mapping=$(cat "$mapping_file") || return 4
+    selected=$(review_selected_mapping_repos "$mapping") || return $?
     while IFS= read -r repo_id; do
         [[ -z "$repo_id" ]] && continue
-        wt_path=$(jq -r --arg repo "$repo_id" ".[\$repo].worktree_path // \"\"" "$mapping_file" 2>/dev/null || echo "")
+        wt_path=$(run_with_input "$mapping" jq -r --arg repo "$repo_id" '.[$repo].worktree_path // ""') || return 4
         if [[ -n "$wt_path" && -f "$wt_path/.ru/review-plan.json" ]]; then
             printf "%s\n" "$repo_id"
         fi
-    done < <(jq -r "keys[]" "$mapping_file" 2>/dev/null)
+    done < <(printf '%s\n' "$selected")
 }
 
 dashboard_is_safe_bulk_candidate() {
@@ -25465,10 +25464,17 @@ dashboard_apply_selected() {
     fi
 
     local -a repos=()
-    local repo_line=""
+    local selected repo_line="" selection_rc=0
+    selected=$(dashboard_list_applicable_repos "$resolved_run_id") || selection_rc=$?
+    if [[ "$selection_rc" -ne 0 ]]; then
+        DASHBOARD_STATE[last_status_message]="Apply failed: could not read selected repositories"
+        dashboard_record_exit_code "$selection_rc"
+        DASHBOARD_STATE[refresh_needed]="true"
+        return "$selection_rc"
+    fi
     while IFS= read -r repo_line; do
         [[ -n "$repo_line" ]] && repos+=("$repo_line")
-    done < <(dashboard_list_applicable_repos "$resolved_run_id")
+    done < <(printf '%s\n' "$selected")
 
     if [[ ${#repos[@]} -eq 0 ]]; then
         DASHBOARD_STATE[last_status_message]="Apply: no completed review plans ready"
@@ -25537,6 +25543,14 @@ dashboard_bulk_apply_safe() {
 
     local base="${RU_STATE_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/ru}/worktrees"
     local mapping_file="$base/$resolved_run_id/mapping.json"
+    local selected selection_rc=0
+    selected=$(dashboard_list_applicable_repos "$resolved_run_id") || selection_rc=$?
+    if [[ "$selection_rc" -ne 0 ]]; then
+        DASHBOARD_STATE[last_status_message]="Bulk apply failed: could not read selected repositories"
+        dashboard_record_exit_code "$selection_rc"
+        DASHBOARD_STATE[refresh_needed]="true"
+        return "$selection_rc"
+    fi
     local saved_run_id="${REVIEW_RUN_ID:-}"
     REVIEW_RUN_ID="$resolved_run_id"
 
@@ -25548,7 +25562,7 @@ dashboard_bulk_apply_safe() {
         if [[ -n "$wt_path" ]] && dashboard_is_safe_bulk_candidate "$repo_id" "$wt_path" "$wt_path/.ru/review-plan.json"; then
             safe_repos+=("$repo_id")
         fi
-    done < <(dashboard_list_applicable_repos "$resolved_run_id")
+    done < <(printf '%s\n' "$selected")
 
     if [[ ${#safe_repos[@]} -eq 0 ]]; then
         REVIEW_RUN_ID="${saved_run_id:-$resolved_run_id}"
@@ -28393,6 +28407,34 @@ review_repo_matches_patterns() {
     return 1
 }
 
+# Resolve the same configured-spec, name and owner/repo patterns for every
+# application entry point, including single and bulk dashboard actions.
+review_selected_mapping_repos() {
+    local mapping="$1" repo_ids
+    repo_ids=$(run_with_input "$mapping" jq -r 'keys[]') || return 4
+    if [[ -z "${REVIEW_REPOS_PATTERN:-}" ]]; then
+        printf '%s\n' "$repo_ids"
+        return
+    fi
+
+    local -a patterns=()
+    local -A specs=()
+    local configured spec repo_id
+    run_with_input "$REVIEW_REPOS_PATTERN" read -ra patterns
+    configured=$(get_all_repos) || return 3
+    while IFS= read -r spec; do
+        [[ -n "$spec" ]] || continue
+        repo_id=$(repo_spec_to_github_id "$spec")
+        [[ -z "$repo_id" ]] || specs["$repo_id"]="$spec"
+    done < <(printf '%s\n' "$configured")
+    while IFS= read -r repo_id; do
+        [[ -n "$repo_id" ]] || continue
+        if review_repo_matches_patterns "$repo_id" "${specs[$repo_id]:-}" "${patterns[@]}"; then
+            printf '%s\n' "$repo_id"
+        fi
+    done < <(printf '%s\n' "$repo_ids")
+}
+
 # Discover work items from GitHub using GraphQL batching
 # Args: result_array_name, priority_filter, max_repos, allowed_repo_ids(optional)
 discover_work_items() {
@@ -29861,29 +29903,16 @@ cmd_review_apply() {
 
     local -a codes=()
     local -a mapped_repos=()
-    local -a repo_patterns=()
-    local -A repo_specs=()
-    if [[ -n "${REVIEW_REPOS_PATTERN:-}" ]]; then
-        run_with_input "$REVIEW_REPOS_PATTERN" read -ra repo_patterns
-        local configured_repos spec github_id
-        if ! configured_repos=$(get_all_repos); then
-            emit_review_apply_result 3 incomplete_configuration
-            return 3
-        fi
-        while IFS= read -r spec; do
-            [[ -n "$spec" ]] || continue
-            github_id=$(repo_spec_to_github_id "$spec")
-            [[ -n "$github_id" ]] && repo_specs["$github_id"]="$spec"
-        done < <(printf '%s\n' "$configured_repos")
+    local selected repo_id selection_rc=0
+    selected=$(review_selected_mapping_repos "$mapping_snapshot") || selection_rc=$?
+    if [[ "$selection_rc" -ne 0 ]]; then
+        emit_review_apply_result "$selection_rc" incomplete_configuration
+        return "$selection_rc"
     fi
-    local repo_id
     while IFS= read -r repo_id; do
         [[ -n "$repo_id" ]] || continue
-        if [[ -n "${REVIEW_REPOS_PATTERN:-}" ]]; then
-            review_repo_matches_patterns "$repo_id" "${repo_specs[$repo_id]:-}" "${repo_patterns[@]}" || continue
-        fi
         mapped_repos+=("$repo_id")
-    done < <(run_with_input "$mapping_snapshot" jq -r 'keys[]')
+    done < <(printf '%s\n' "$selected")
 
     if [[ ${#mapped_repos[@]} -eq 0 ]]; then
         log_info "No repositories in run $run_id match: $REVIEW_REPOS_PATTERN"
