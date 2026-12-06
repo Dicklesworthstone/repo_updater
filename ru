@@ -3740,10 +3740,17 @@ capture_ai_session_work() {
             fi
         fi
     fi
-    jq -cen --arg status "$status" --arg error "$error" --arg before "$before_head" --arg after "$after_head" \
-        --arg before_ref "$before_ref" --arg after_ref "$after_ref" --argjson commits "$commits" --argjson remaining "$remaining" \
-        --argjson requested "$requested_content" --argjson unpreserved "$unpreserved_requests" --argjson content_verified "$requested_content_verified" --arg content_policy "$requested_content_policy" --arg requested_tree "$requested_tree" --arg after_tree "$after_tree" \
-        '{status:$status,error:$error,before_head:$before,after_head:$after,before_ref:$before_ref,after_ref:$after_ref,commits:$commits,remaining_paths:$remaining,requested_content:$requested,unpreserved_requests:$unpreserved,requested_content_verified:$content_verified,requested_content_policy:$content_policy,requested_tree:$requested_tree,after_tree:$after_tree}'
+    # Commit lists and manifests can exceed the OS's limit on a single argv
+    # entry even when individual paths and Git object IDs are small.
+    printf '%s\n' "$commits" "$remaining" "$requested_content" "$unpreserved_requests" | jq -cen \
+        --arg status "$status" --arg error "$error" --arg before "$before_head" --arg after "$after_head" \
+        --arg before_ref "$before_ref" --arg after_ref "$after_ref" --argjson content_verified "$requested_content_verified" \
+        --arg content_policy "$requested_content_policy" --arg requested_tree "$requested_tree" --arg after_tree "$after_tree" \
+        'input as $commits | input as $remaining | input as $requested | input as $unpreserved |
+         {status:$status,error:$error,before_head:$before,after_head:$after,before_ref:$before_ref,after_ref:$after_ref,
+          commits:$commits,remaining_paths:$remaining,requested_content:$requested,unpreserved_requests:$unpreserved,
+          requested_content_verified:$content_verified,requested_content_policy:$content_policy,
+          requested_tree:$requested_tree,after_tree:$after_tree}' || return 2
     [[ "$status" == success ]]
 }
 
@@ -4197,8 +4204,10 @@ incomplete_ai_session_result() {
     else
         [[ ! -f "$artifact_dir/commits" ]] || commits=$(jq -Rsc 'split("\n") | map(select(length > 0))' "$artifact_dir/commits")
         [[ ! -f "$artifact_dir/remaining-paths" ]] || remaining=$(jq -Rsc 'split("\u0000") | map(select(length > 0)) | unique' "$artifact_dir/remaining-paths")
-        work=$(jq -cen --arg before "$before" --arg before_ref "$before_ref" --arg after "$after" --arg after_ref "$after_ref" --argjson commits "$commits" --argjson remaining "$remaining" \
-            '{status:"failed",verified:false,error:"Work inspection did not complete",before_head:$before,before_ref:$before_ref,after_head:$after,after_ref:$after_ref,commits:$commits,remaining_paths:$remaining,remaining_paths_verified:false}') || return 2
+        work=$(printf '%s\n' "$commits" "$remaining" | jq -cen --arg before "$before" --arg before_ref "$before_ref" --arg after "$after" --arg after_ref "$after_ref" \
+            'input as $commits | input as $remaining |
+             {status:"failed",verified:false,error:"Work inspection did not complete",before_head:$before,before_ref:$before_ref,
+              after_head:$after,after_ref:$after_ref,commits:$commits,remaining_paths:$remaining,remaining_paths_verified:false}') || return 2
     fi
     [[ "$cleanup_status" == confirmed || "$cleanup_status" == not_started ]] || error+='; owned-session cleanup remains uncertain'
     printf '%s\n' "$work" "$tests_json" "$dependency_json" | jq -cen --arg session "$session_name" --arg repo "$repo_path" --arg agent "$agent_type" --arg status "$status" --arg transport "$transport" \

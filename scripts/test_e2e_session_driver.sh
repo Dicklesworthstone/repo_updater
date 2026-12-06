@@ -901,6 +901,34 @@ test_ai_cli_host_publication_success_and_refusal() {
     done
 }
 
+test_ai_sync_large_manifest_survives_publication_recovery() {
+    local env_root repo component directory i evidence head rc=0
+    env_root=$(create_ai_cli_fixture ai-sync) || return 1
+    repo="$env_root/projects/repo"
+    # Keep each name below NAME_MAX and each path below 1 KiB while the
+    # complete JSON request exceeds Linux's 128 KiB single-argument limit.
+    printf -v component '%0192d' 1
+    directory="$component/$component/$component"
+    mkdir -p "$repo/$directory" || return 1
+    for ((i=0; i<220; i++)); do
+        printf 'requested file %s\n' "$i" > "$repo/$directory/file-$i" || return 1
+    done
+    git -C "$repo" add -- "$directory" || return 1
+    run_ai_cli_fixture "$env_root" ai-sync session_work true --timeout=120 || rc=$?
+    assert_equals 1 "$rc" "Controlled receiver rejects the first large-manifest publication"
+    evidence=$(jq -er '.data.repos[0].evidence_dir' "$env_root/cli.stdout") || return 1
+    head=$(git -C "$repo" rev-parse HEAD) || return 1
+    assert_success "All 221 requested files are verified before receiver refusal" jq -e --arg head "$head" \
+        '.data.repos[0] | .publication.status == "failed" and .work.after_head == $head and .work.requested_content_verified and
+         (.work.requested_content | length == 221 and (tojson | length) > 131072)' "$env_root/cli.stdout"
+    rc=0
+    run_ai_cli_fixture "$env_root" ai-sync session_work false "--retry-push=$evidence" --timeout=120 || rc=$?
+    assert_equals 0 "$rc" "The complete saved manifest can be verified again and published"
+    assert_success "The recovery result retains every requested path" jq -e \
+        '.data.repos[0] | .publication.status == "success" and (.work.requested_content | length) == 221' "$env_root/cli.stdout"
+    assert_equals "$head" "$(git -C "$env_root/receiver.git" rev-parse main)" "Receiver contains the exact verified large candidate"
+}
+
 test_ai_sync_first_push_respects_publication_lock() {
     local env_root repo before lock rc=0 evidence
     env_root=$(create_ai_cli_fixture ai-sync) || return 1
@@ -1352,6 +1380,7 @@ run_test test_dep_update_cli_common_results
 run_test test_dep_update_cli_native_pnpm
 run_test test_dep_update_cli_pnpm_refuses_ignored_inputs
 run_test test_ai_cli_host_publication_success_and_refusal
+run_test test_ai_sync_large_manifest_survives_publication_recovery
 run_test test_ai_sync_first_push_respects_publication_lock
 run_test test_ai_sync_cli_retry_preserves_verified_work_and_destination
 run_test test_ai_sync_cli_interrupts_initial_publication
