@@ -13866,8 +13866,12 @@ get_repo_status() {
 get_remote_url() {
     local repo_path="$1"
     local remote="${2:-origin}"
-    # Compare configured identity, before url.*.insteadOf transport rewriting.
-    git -C "$repo_path" config --get "remote.$remote.url" 2>/dev/null
+    # Fetch selects the first configured URL. "config --get" selects the
+    # last, and "remote get-url" expands insteadOf before identity comparison.
+    local fetch_url
+    IFS= read -r -d '' fetch_url < <(git -C "$repo_path" config --null --get-all "remote.$remote.url" 2>/dev/null) || return 1
+    [[ -n "$fetch_url" && "$fetch_url" != *$'\n'* && "$fetch_url" != *$'\r'* ]] || return 1
+    printf '%s\n' "$fetch_url"
 }
 
 # Check if local repo's remote matches expected URL

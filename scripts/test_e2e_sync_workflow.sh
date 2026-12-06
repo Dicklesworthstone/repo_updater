@@ -1276,13 +1276,23 @@ test_adhoc_sync_respects_destination_and_flags() {
     assert_equals skipped "$(jq -r '.data.repos[0].status' <<< "$RU_STDOUT")" "Clone-only skips an existing checkout"
     assert_equals "$before" "$(git -C "$clone" rev-parse HEAD)" "Clone-only preserves checkout HEAD"
 
+    # Git always fetches the first remote URL. The second entry is a distinct
+    # configured identity, even though "git config --get" returns it.
+    git -C "$clone" config --add remote.origin.url https://github.com/other/project
     run_ru_sync other/project --json
     assert_equals 2 "$RU_EXIT_CODE" "Ad-hoc sync refuses an unrelated origin at the same path"
     assert_equals mismatch "$(jq -r '.data.repos[0].status' <<< "$RU_STDOUT")" "Origin mismatch has a typed result"
     assert_equals "$before" "$(git -C "$clone" rev-parse "origin/$branch")" "Mismatched checkout is never fetched or pulled"
+    local status_result status_rc=0
+    status_result=$("$RU_SCRIPT" status --fetch --json) || status_rc=$?
+    assert_equals 0 "$status_rc" "The correct first URL authorizes a configured status fetch"
+    assert_equals behind "$(jq -r '.data.repos[0].status' <<< "$status_result")" "Status fetches the first remote even with another URL configured"
+    assert_equals "$before" "$(git -C "$clone" rev-parse HEAD)" "Only the tracking ref advanced"
+    local fetched
+    fetched=$(git -C "$clone" rev-parse "origin/$branch")
 
     run_ru_sync --dry-run real/project --json
-    assert_equals "$before" "$(git -C "$clone" rev-parse "origin/$branch")" "Dry-run leaves the tracking ref unchanged"
+    assert_equals "$fetched" "$(git -C "$clone" rev-parse "origin/$branch")" "Dry-run leaves the tracking ref unchanged"
     printf 'untracked work\n' > "$clone/personal.txt"
     run_ru_sync real/project --json
     assert_equals 2 "$RU_EXIT_CODE" "Ad-hoc sync refuses dirty work even when Git could fast-forward"
