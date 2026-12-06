@@ -886,7 +886,17 @@ test_sweep_replacement_cannot_receive_work_or_cleanup() {
                 assert_equals 'Complete instruction' "$(cat "$fixture_dir/delivered")" "The original pane receives the one complete instruction"
                 assert_contains "$(cat "$fixture_dir/ntm.calls")" '--panes=%101' "Delivery is restricted to the owned stable pane"
                 ;;
-            replace_wait) sweep_wait_completion "$session_name" 1 > "$fixture_dir/result" || rc=$? ;;
+            replace_wait)
+                (
+                    # The native wait replaces the session. Keep the deadline open
+                    # while the ownership checks run, even on a busy test host.
+                    date() { if [[ "$*" == +%s ]]; then printf '1000\n'; else command date "$@"; fi; }
+                    sweep_wait_completion "$session_name" 1
+                ) > "$fixture_dir/result" || rc=$?
+                assert_file_exists "$fixture_dir/replaced" "The session is replaced inside the native wait"
+                assert_success "Completion reports the changed session binding" jq -e \
+                    '.success == false and .error_code == "SESSION_NOT_FOUND"' "$fixture_dir/result"
+                ;;
             replace_capture)
                 sweep_capture_pane_output "$session_name" > "$fixture_dir/result" || rc=$?
                 assert_equals '' "$(cat "$fixture_dir/result")" "Replaced capture cannot release stale pane output"
