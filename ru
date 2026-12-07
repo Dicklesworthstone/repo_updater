@@ -12720,6 +12720,7 @@ COMMIT-SWEEP OPTIONS:
 
 IMPORT OPTIONS:
     --stars              Import the repos you starred on GitHub
+    --from-checkouts     Register existing checkouts under the projects directory
     --org=NAME           Import an organization'\''s repos (repeatable)
     --user=NAME          Import a user'\''s repos (repeatable)
     --limit=N            Read at most N repos from each GitHub source
@@ -15843,7 +15844,7 @@ parse_args() {
                 ARGS+=("$1")
                 shift
                 ;;
-            --stars|--org=*|--user=*|--limit=*)
+            --from-checkouts|--stars|--org=*|--user=*|--limit=*)
                 if [[ "$COMMAND" != "import" ]]; then
                     log_error "Unknown option: $1"
                     show_help
@@ -17200,11 +17201,89 @@ import_clone_url() {
     esac
 }
 
+# Reconstruct a spec and resolve it back to the checkout before offering it
+# to import. Never switch branches or fetch while inspecting an existing tree.
+import_checkout_spec() {
+    local dir="$1" root="$2" url host owner repo endpoint prefix rel group leaf spec
+    local branch default_ref tags ref="" checked_url checked_ref checked_name checked_path checked_id
+    local upstream
+    IFS= read -r -d '' url < <(_prune_git "$dir" config --null --get-all remote.origin.url) || return 1
+    [[ "$url" != *[[:space:]]* && "$url" != *'#'* && "$url" != *'?'* ]] || return 1
+    parse_repo_url "$url" host owner repo endpoint || return 1
+    spec=$(import_clone_url "$url" "$endpoint" "$owner" "$repo") || return 1
+    if branch=$(_prune_git "$dir" symbolic-ref --quiet HEAD); then
+        [[ "$branch" == refs/heads/* ]] || return 1
+        branch=${branch#refs/heads/}
+        # An unpinned default branch follows a future remote default on a
+        # fresh clone. Other branches need reproducible origin-backed pins.
+        _prune_git "$dir" show-ref --verify --quiet "refs/remotes/origin/$branch" || return 1
+        upstream=$(_prune_git "$dir" for-each-ref --format='%(upstream)' "refs/heads/$branch") || return 1
+        [[ -z "$upstream" || "$upstream" == "refs/remotes/origin/$branch" ]] || return 1
+        default_ref=$(_prune_git "$dir" symbolic-ref --quiet refs/remotes/origin/HEAD) || default_ref=""
+        if [[ -z "$upstream" || "$default_ref" != "$upstream" ]]; then
+            ref="$branch"
+        fi
+    else
+        tags=$(_prune_git "$dir" tag --points-at HEAD) || return 1
+        [[ -n "$tags" && "$tags" != *$'\n'* ]] || return 1
+        if _prune_git "$dir" show-ref --verify --quiet "refs/remotes/origin/$tags" ||
+           _prune_git "$dir" show-ref --verify --quiet "refs/heads/$tags"; then return 1; fi
+        ref="$tags"
+    fi
+    [[ -z "$ref" ]] || spec+="@$ref"
+    rel=${dir#"$root"/}
+    leaf=${dir##*/}
+    prefix=""
+    case "$LAYOUT" in
+        flat) ;;
+        owner-repo) prefix="$owner/" ;;
+        full) prefix="$host/$owner/" ;;
+        *) return 1 ;;
+    esac
+    # A top-level 'as' replaces the entire layout. Within its layout prefix,
+    # 'in' represents all intermediate directories, including nested groups.
+    if [[ -n "$prefix" && "$rel" != "$prefix"* ]]; then
+        [[ "$rel" != */* ]] || return 1
+        spec+=" as $leaf"
+    else
+        rel=${rel#"$prefix"}
+        if [[ "$rel" == */* ]]; then
+            group=${rel%/*}
+            spec+=" in $group"
+        fi
+        [[ "$leaf" == "$repo" ]] || spec+=" as $leaf"
+    fi
+    [[ "$spec" != *'#'* && "$spec" != *$'\n'* && "$spec" != *$'\r'* ]] || return 1
+    resolve_repo_spec "$spec" "$root" "$LAYOUT" checked_url checked_ref checked_name checked_path checked_id || return 1
+    [[ "$checked_path" == "$dir" && "$checked_ref" == "$ref" ]] || return 1
+    printf '%s\n' "$spec"
+}
+
+import_scan_checkouts() {
+    local parent="$1" root="$2" output="$3" dir spec
+    [[ -d "$parent" && -r "$parent" && -x "$parent" ]] || return 1
+    for dir in "$parent"/*; do
+        [[ -d "$dir" && ! -L "$dir" ]] || continue
+        if [[ -e "$dir/.git" || -L "$dir/.git" ]]; then
+            if spec=$(import_checkout_spec "$dir" "$root"); then
+                printf '%s\n' "$spec" >> "$output" || return 1
+            else
+                log_warn "Cannot represent checkout origin, ref or location: $dir"
+                invalid_repos+=("$dir")
+            fi
+        elif [[ ! -f "$dir/HEAD" || ! -d "$dir/objects" ]]; then
+            import_scan_checkouts "$dir" "$root" "$output" || return 1
+        fi
+    done
+    return 0
+}
+
 cmd_import() {
     local force_public="false"
     local force_private="false"
     local file_args=()
-    local import_stars="false" import_limit=""
+    local import_stars="false" import_limit="" from_checkouts=false
+    local -a invalid_repos=()
     local -a import_orgs=() import_users=()
 
     # Parse import-specific options from ARGS
@@ -17213,6 +17292,7 @@ cmd_import() {
             --public)  force_public="true" ;;
             --private) force_private="true" ;;
             --stars)   import_stars="true" ;;
+            --from-checkouts) from_checkouts=true ;;
             --org=*)   import_orgs+=("${arg#--org=}") ;;
             --user=*)  import_users+=("${arg#--user=}") ;;
             --limit=*) import_limit="${arg#--limit=}" ;;
@@ -17246,7 +17326,7 @@ cmd_import() {
         exit 4
     fi
 
-    if [[ ${#file_args[@]} -eq 0 && $github_sources -eq 0 ]]; then
+    if [[ ${#file_args[@]} -eq 0 && $github_sources -eq 0 && "$from_checkouts" == false ]]; then
         log_error "Usage: ru import [--dry-run] [--public|--private] [--stars] [--org=NAME] [--user=NAME] [--limit=N] [file ...]"
         log_info ""
         log_info "Import repositories from files or from GitHub into your ru configuration."
@@ -17355,19 +17435,19 @@ cmd_import() {
     fi
 
     local repos_dir="$RU_CONFIG_DIR/repos.d"
-    mkdir -p "$repos_dir"
+    if [[ "$DRY_RUN" != true ]]; then
+        mkdir -p "$repos_dir" || { emit_command_refusal import config_init_failed 3; return 3; }
+    fi
 
     local public_file="$repos_dir/public.txt"
     local private_file="$repos_dir/private.txt"
 
-    # Initialize files if needed
-    [[ ! -f "$public_file" ]] && touch "$public_file"
-    [[ ! -f "$private_file" ]] && touch "$private_file"
-
     # Index complete checkout selections, not just remote URLs. Imports share
     # add/sync's pin, custom-name and destination semantics across every list.
     local -a configured_specs=()
-    if ! load_configured_repo_specs configured_specs; then
+    if [[ "$DRY_RUN" == true && ! -e "$repos_dir" && ! -L "$repos_dir" ]]; then
+        : # A real import would create the missing list directory.
+    elif ! load_configured_repo_specs configured_specs; then
         log_error "Could not read configured repositories; nothing was imported"
         emit_command_refusal import config_read_failed 3
         return 3
@@ -17391,12 +17471,26 @@ cmd_import() {
     local imported_public=0
     local imported_private=0
     local skipped_duplicate=0
-    local skipped_invalid=0
+    if [[ "$from_checkouts" == true ]]; then
+        local scan_root="${PROJECTS_DIR%/}" discovered
+        [[ -n "$import_tmp_dir" ]] || import_tmp_dir=$(mktemp -d "${TMPDIR:-/tmp}/ru-import.XXXXXX") ||
+            { emit_command_refusal import temporary_directory_failed 3; return 3; }
+        discovered="$import_tmp_dir/checkouts.txt"
+        if [[ -z "$scan_root" ]] || ! : > "$discovered" ||
+           ! import_scan_checkouts "$scan_root" "$scan_root" "$discovered"; then
+            log_error "Could not inventory checkouts under $PROJECTS_DIR"
+            rm -rf "$import_tmp_dir"
+            emit_command_refusal import checkout_scan_failed 3
+            return 3
+        fi
+        inputs+=("$discovered")
+        input_labels+=("$scan_root")
+    fi
+    local skipped_invalid=${#invalid_repos[@]}
     local skipped_error=0
-    local total_lines=0
+    local total_lines=$skipped_invalid
 
     # Arrays for detailed reporting
-    local invalid_repos=()
     local error_repos=()
 
     # Process each input: GitHub listings first, then files
@@ -17463,6 +17557,12 @@ cmd_import() {
                 continue
             fi
             if [[ -n "${existing_repos[$selection_key]:-}" || -n "${existing_path_ids[$import_path]:-}" ]]; then
+                if [[ "$from_checkouts" == true && "$input_file" == "$discovered" && -z "${existing_path_ids[$import_path]:-}" ]]; then
+                    log_warn "Sync would select a different location for $import_path"
+                    ((skipped_invalid++))
+                    invalid_repos+=("$import_path")
+                    continue
+                fi
                 ((skipped_duplicate++))
                 continue
             fi
@@ -37286,6 +37386,7 @@ _robot_docs_commands() {
       "args": ["[file...]"],
       "flags": [
         {"flag": "--stars", "description": "Import the repos you starred on GitHub"},
+        {"flag": "--from-checkouts", "description": "Import existing local checkouts at their current paths"},
         {"flag": "--org=NAME", "description": "Import the repos of an organization (repeatable)"},
         {"flag": "--user=NAME", "description": "Import the repos of a user (repeatable)"},
         {"flag": "--limit=N", "description": "Read at most N repos from each GitHub source"},

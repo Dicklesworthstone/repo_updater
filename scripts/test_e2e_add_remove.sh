@@ -664,6 +664,33 @@ test_checkout_configuration_refuses_invalid_and_colliding_specs() {
     e2e_cleanup
 }
 
+test_import_existing_checkouts_in_place() {
+    e2e_setup
+    "$E2E_RU_SCRIPT" init >/dev/null 2>&1
+    local clone="$RU_PROJECTS_DIR/clients/east/app" list="$RU_CONFIG_DIR/repos.d/private.txt" result rc=0
+    mkdir -p "$clone"
+    git init -q --initial-branch=release "$clone" || return 1
+    git -C "$clone" -c user.name=Fixture -c user.email=fixture@example.test commit -q --allow-empty -m initial || return 1
+    git -C "$clone" remote add origin git@forge.example:team/product.git
+    git -C "$clone" update-ref refs/remotes/origin/release HEAD
+    printf 'local work\n' > "$clone/draft"
+    git -C "$clone" add draft
+    git init -q "$clone/nested"
+    ln -s "$clone" "$RU_PROJECTS_DIR/alias"
+    result=$("$E2E_RU_SCRIPT" import --from-checkouts --private --dry-run --json 2>/dev/null) || return 1
+    assert_equals 1 "$(jq -r '.data.imported.private' <<< "$result")" 'Preview finds only the outer checkout'
+    assert_false "grep -q 'product' '$list'" 'Preview leaves the configuration alone'
+    result=$("$E2E_RU_SCRIPT" import --from-checkouts --private --json 2>/dev/null) || return 1
+    assert_equals 1 "$(jq -r '.data.imported.private' <<< "$result")" 'The existing checkout is adopted'
+    assert_file_contains "$list" 'git@forge.example:team/product.git@release in clients/east as app' 'The origin, branch, nested group and name round-trip'
+    assert_equals "$clone" "$("$E2E_RU_SCRIPT" list --paths 2>/dev/null)" 'Ordinary sync selection resolves to the original directory'
+    assert_equals 'local work' "$(git -C "$clone" show :draft)" 'The original index contents survive import'
+    git init -q "$RU_PROJECTS_DIR/unpublished"
+    result=$("$E2E_RU_SCRIPT" import --from-checkouts --private --json 2>/dev/null) || rc=$?
+    assert_equals '1 1 1' "$rc $(jq -r '[.data.duplicates,(.data.invalid|length)]|join(" ")' <<< "$result")" 'Repeated import reports the duplicate and the unrepresentable checkout'
+    e2e_cleanup
+}
+
 test_import_preserves_clone_transport() {
     e2e_setup
     "$E2E_RU_SCRIPT" init >/dev/null 2>&1
@@ -754,6 +781,7 @@ run_test test_named_checkout_configuration_round_trip
 run_test test_checkout_configuration_refuses_invalid_and_colliding_specs
 run_test test_import_preserves_distinct_checkout_selections
 run_test test_import_preserves_clone_transport
+run_test test_import_existing_checkouts_in_place
 run_test test_add_invalid_format
 run_test test_add_and_remove_invalid_specs_fail
 run_test test_config_commands_print_one_json_result
