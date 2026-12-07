@@ -3999,7 +3999,6 @@ retry_ai_sync_publication_work() {
     ai_sync_selection_matches "$repo" "$selection" "$head" || return 1
     dep_update_repo_matches "$repo" "$head" "$ref" || return 1
     agent_sweep_operation_in_progress "$git_dir" && return 1
-    git -C "$repo" ls-files -v | LC_ALL=C awk '/^[a-zS] / { hidden=1 } END { exit hidden+0 }' || return 1
     changes=$(GIT_OPTIONAL_LOCKS=0 git -c core.fsmonitor=false -C "$repo" status --porcelain=v1 --ignore-submodules=none --untracked-files=all) || return 1
     [[ -z "$changes" ]] || return 1
     [[ "$(get_commit_publication_target "$repo")" == "$target" ]] || {
@@ -5605,8 +5604,11 @@ dep_update_repo_matches() {
     fi
     [[ "$(git -C "$path" rev-parse --verify HEAD)" == "$head" ]] || return 1
     [[ "$(git -C "$path" symbolic-ref --quiet HEAD)" == "$ref" ]] || return 1
-    git -C "$path" diff --quiet --exit-code -- >/dev/null || return 1
-    git -C "$path" diff --cached --quiet --exit-code HEAD -- >/dev/null || return 1
+    # Verify the checkout that would receive the tested commit, including
+    # paths a local index flag, fsmonitor or submodule config can hide.
+    git -C "$path" ls-files -v | LC_ALL=C awk '/^[a-zS] / { hidden=1 } END { exit hidden+0 }' || return 1
+    GIT_OPTIONAL_LOCKS=0 git -c core.fsmonitor=false -C "$path" diff --ignore-submodules=none --quiet --exit-code -- || return 1
+    git -C "$path" diff --cached --ignore-submodules=none --quiet --exit-code HEAD -- || return 1
     untracked=$(git -C "$path" ls-files --others --exclude-standard) || return 1
     [[ -z "$untracked" ]] || return 1
     for state in MERGE_HEAD CHERRY_PICK_HEAD REVERT_HEAD rebase-merge rebase-apply; do
@@ -5778,7 +5780,6 @@ retry_dep_update_publication_work() {
     trap "$lock_cleanup" EXIT
     dep_update_repo_matches "$repo" "$head" "$ref" || return 1
     agent_sweep_operation_in_progress "$git_dir" && return 1
-    git -C "$repo" ls-files -v | LC_ALL=C awk '/^[a-zS] / { hidden=1 } END { exit hidden+0 }' || return 1
     changes=$(GIT_OPTIONAL_LOCKS=0 git -c core.fsmonitor=false -C "$repo" status \
         --porcelain=v1 --ignore-submodules=none --untracked-files=all) || return 1
     [[ -z "$changes" && "$(git -C "$repo" rev-parse "$head^{tree}")" == "$tree" ]] || return 1

@@ -713,6 +713,52 @@ test_dep_transaction_git_environment() {
     [[ "$TF_ASSERTIONS_FAILED" -eq "$failures_before" ]]
 }
 
+test_dep_promotion_refuses_hidden_changes() {
+    local root repo candidate before next flag rc index_before
+    local failures_before=$TF_ASSERTIONS_FAILED
+    root=$(mktemp -d) || return 1
+    repo="$root/original"; candidate="$root/candidate"
+    git init -qb main "$repo" || return 1
+    git -C "$repo" config user.name "RU test"
+    git -C "$repo" config user.email fixture@example.invalid
+    printf 'tested suite\n' > "$repo/tests"
+    printf 'old version\n' > "$repo/manifest"
+    git -C "$repo" add tests manifest && git -C "$repo" commit -qm baseline || return 1
+    before=$(git -C "$repo" rev-parse HEAD) || return 1
+    dep_update_clone_attempt "$repo" "$before" refs/heads/main "$candidate" || return 1
+    printf 'new version\n' > "$candidate/manifest"
+    git -C "$candidate" commit -qam candidate || return 1
+    next=$(git -C "$candidate" rev-parse HEAD) || return 1
+    printf 'uncommitted local suite\n' > "$repo/tests"
+    for flag in assume-unchanged skip-worktree; do
+        git -C "$repo" update-index "--$flag" -- tests || return 1
+        index_before=$(git -C "$repo" hash-object .git/index)
+        assert_success "Ordinary diff misses $flag work" git -C "$repo" diff --quiet
+        rc=0; dep_update_promote_candidate "$repo" "$before" refs/heads/main "$candidate" "$next" || rc=$?
+        assert_not_equals 0 "$rc" "Dependency promotion detects $flag"
+        assert_equals "$before" "$(git -C "$repo" rev-parse HEAD)" "No candidate enters the original branch under $flag"
+        assert_equals "$index_before" "$(git -C "$repo" hash-object .git/index)" "Promotion preserves the $flag index"
+        assert_equals "uncommitted local suite" "$(cat "$repo/tests")" "The hidden local test survives"
+        git -C "$repo" update-index "--no-$flag" -- tests || return 1
+    done
+    printf 'tested suite\n' > "$repo/tests"
+    assert_success 'An identical, fully visible checkout receives the verified commit' dep_update_promote_candidate "$repo" "$before" refs/heads/main "$candidate" "$next"
+    local child="$root/sub" smbefore
+    git init -qb main "$child" && git -C "$child" config user.name "RU test" &&
+        git -C "$child" config user.email fixture@example.invalid || return 1
+    printf 'baseline\n' > "$child/input"
+    git -C "$child" add input && git -C "$child" commit -qm baseline || return 1
+    git -c protocol.file.allow=always -C "$repo" submodule add -q "$child" module || return 1
+    git -C "$repo" commit -qm 'Tracked submodule' || return 1
+    smbefore=$(git -C "$repo" rev-parse HEAD)
+    git -C "$repo" config submodule.module.ignore all
+    assert_success 'A clean submodule with a local ignore preference can be verified' dep_update_repo_matches "$repo" "$smbefore" refs/heads/main
+    printf 'local submodule changes\n' > "$repo/module/input"
+    assert_success 'Configured Git diff hides a dirty submodule' git -C "$repo" diff --quiet
+    assert_exit_code 1 'Dependency verification detects locally ignored submodule changes' dep_update_repo_matches "$repo" "$smbefore" refs/heads/main
+    [[ "$TF_ASSERTIONS_FAILED" -eq "$failures_before" ]]
+}
+
 tx_native_npm_case() (
     local mode="$1" root repo version package server_pid before after plan command result rc=0 attempt registry_port
     local failures_before=$TF_ASSERTIONS_FAILED
@@ -1484,6 +1530,7 @@ if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
         run_test test_dep_transaction_publication_recovery
         run_test test_dep_transaction_recovery_after_partial_timeout
         run_test test_dep_transaction_git_environment
+        run_test test_dep_promotion_refuses_hidden_changes
         run_test test_dep_cli_selected_checkout_identity
         run_test test_dep_cli_selected_checkout_promotion_and_recovery
         run_test test_dep_transaction_native_npm
