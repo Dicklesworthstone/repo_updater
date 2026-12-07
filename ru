@@ -17353,9 +17353,9 @@ cmd_import() {
     fi
 
     if [[ ${#file_args[@]} -eq 0 && $github_sources -eq 0 && "$from_checkouts" == false ]]; then
-        log_error "Usage: ru import [--dry-run] [--public|--private] [--stars] [--org=NAME] [--user=NAME] [--limit=N] [file ...]"
+        log_error "Usage: ru import [--dry-run] [--public|--private] [--from-checkouts] [--stars] [--org=NAME] [--user=NAME] [--limit=N] [file ...]"
         log_info ""
-        log_info "Import repositories from files or from GitHub into your ru configuration."
+        log_info "Import repositories from files, existing checkouts, or GitHub into your ru configuration."
         log_info "By default, uses GitHub API to auto-detect public/private status."
         log_info ""
         log_info "Options:"
@@ -17363,6 +17363,7 @@ cmd_import() {
         log_info "  --public      Force all repos to be added as public"
         log_info "  --private     Force all repos to be added as private"
         log_info "  --stars       Import the repos you starred on GitHub"
+        log_info "  --from-checkouts Register existing checkouts under the projects directory"
         log_info "  --org=NAME    Import an organization's repos (repeatable)"
         log_info "  --user=NAME   Import a user's repos (repeatable)"
         log_info "  --limit=N     Read at most N repos from each GitHub source"
@@ -17518,6 +17519,7 @@ cmd_import() {
 
     # Arrays for detailed reporting
     local error_repos=()
+    local -a selections=()
 
     # Process each input: GitHub listings first, then files
     local input_idx input_file input_label
@@ -17644,6 +17646,14 @@ cmd_import() {
             fi
 
             # Prevent duplicates within the same import run
+            local destination_list=public
+            [[ "$is_private" != true ]] || destination_list=private
+            if [[ "$JSON_OUTPUT" == true ]]; then
+                selections+=("$(printf '{"spec":"%s","path":"%s","list":"%s"}' \
+                    "$(json_escape "$output_spec")" "$(json_escape "$import_path")" "$destination_list")")
+            elif [[ "$DRY_RUN" == true ]]; then
+                log_info "Would add to $destination_list: $output_spec -> $import_path"
+            fi
             existing_repos["$selection_key"]=1
             existing_path_ids["$import_path"]="$import_id"
             existing_path_refs["$import_path"]="$import_ref"
@@ -17722,9 +17732,10 @@ cmd_import() {
         for item in ${error_repos[@]+"${error_repos[@]}"}; do
             error_list+="${error_list:+,}$(printf '{"repo":"%s","error":"%s"}' "$(json_escape "${item%%|*}")" "$(json_escape "${item#*|}")")"
         done
-        emit_structured "$(build_json_envelope import "$(printf '{"dry_run":%s,"imported":{"public":%d,"private":%d},"duplicates":%d,"invalid":[%s],"errors":[%s],"total_lines":%d}' \
+        local IFS=,
+        emit_structured "$(build_json_envelope import "$(printf '{"dry_run":%s,"imported":{"public":%d,"private":%d},"duplicates":%d,"invalid":[%s],"errors":[%s],"total_lines":%d,"selections":[%s]}' \
             "$([[ "$DRY_RUN" == true ]] && echo true || echo false)" "$imported_public" "$imported_private" \
-            "$skipped_duplicate" "$invalid_list" "$error_list" "$total_lines")" "{\"exit_code\":$exit_code}")"
+            "$skipped_duplicate" "$invalid_list" "$error_list" "$total_lines" "${selections[*]-}")" "{\"exit_code\":$exit_code}")"
     fi
     exit "$exit_code"
 }
@@ -38168,6 +38179,7 @@ _robot_docs_schemas() {
         "properties":{
           "dry_run":{"type":"boolean"},
           "imported":{"type":"object","required":["public","private"],"properties":{"public":{"type":"integer","minimum":0},"private":{"type":"integer","minimum":0}}},
+          "selections":{"type":"array","items":{"type":"object","required":["spec","path","list"],"properties":{"spec":{"type":"string"},"path":{"type":"string"},"list":{"enum":["public","private"]}}}},
           "duplicates":{"type":"integer","minimum":0},
           "invalid":{"type":"array","items":{"type":"string"}},
           "errors":{"type":"array","items":{"type":"object","required":["repo","error"],"properties":{"repo":{"type":"string"},"error":{"type":"string"}}}},

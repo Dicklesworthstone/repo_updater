@@ -655,6 +655,8 @@ ru sync owner/repo1 owner/repo2 https://github.com/owner/repo3
 | `--private` | Force all imported repos into the private list |
 | `--dry-run` | Preview import without modifying config |
 
+A preview shows each proposed repo spec, its checkout path, and the list that will receive it. Both preview and execution expose these rows in `data.selections` with `--json`. Duplicates, invalid inputs, and lookup failures have separate counts or diagnostics.
+
 To adopt an existing projects directory, run `ru import --from-checkouts --private --dry-run`, then repeat without `--dry-run` to save the list. Use `--public` for a public list, or omit both visibility flags to use the usual import lookup. RU reads the origin URL and current branch or tag without fetching or switching branches. Explicit SSH and HTTP transports are preserved. The remote default branch is left unpinned when known. Other branches need a matching origin-tracking ref, and a detached checkout needs one unambiguous tag.
 
 The scan follows visible directories and stops at each checkout, including linked worktrees. It skips directory symlinks, nested submodules and bare repositories. A checkout whose origin, ref or location cannot be expressed in the active layout is reported alongside the successful imports. Grouped paths and local names are checked against the ordinary sync resolver before they are saved.

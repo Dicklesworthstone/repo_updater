@@ -664,6 +664,32 @@ test_checkout_configuration_refuses_invalid_and_colliding_specs() {
     e2e_cleanup
 }
 
+test_import_linked_checkouts_with_full_layout() {
+    e2e_setup
+    export RU_LAYOUT=full
+    "$E2E_RU_SCRIPT" init >/dev/null 2>&1
+    local origin='ssh://deploy@forge.example/acme/lib.git' result rc=0
+    local clone="$RU_PROJECTS_DIR/forge.example/acme/libs/lib" tagged="$RU_PROJECTS_DIR/older"
+    mkdir -p "$clone"
+    git init -q --initial-branch=main "$clone" || return 1
+    git -C "$clone" -c user.name=Fixture -c user.email=fixture@example.test commit -q --allow-empty -m initial || return 1
+    git -C "$clone" remote add origin "$origin"
+    git -C "$clone" update-ref refs/remotes/origin/main HEAD
+    git -C "$clone" symbolic-ref refs/remotes/origin/HEAD refs/remotes/origin/main
+    git -C "$clone" branch --set-upstream-to=origin/main main >/dev/null || return 1
+    git -C "$clone" -c user.name=Fixture -c user.email=fixture@example.test tag -a v1.0 -m release || return 1
+    git -C "$clone" worktree add -q --detach "$tagged" HEAD || return 1
+    result=$("$E2E_RU_SCRIPT" import --from-checkouts --public --dry-run --json 2>/dev/null) || return 1
+    assert_equals "$origin in libs" "$(jq -r --arg p "$clone" '.data.selections[]|select(.path==$p)|.spec' <<< "$result")" 'The full-layout group retains its unpinned default branch'
+    assert_equals "$origin@v1.0 as older" "$(jq -r --arg p "$tagged" '.data.selections[]|select(.path==$p)|.spec' <<< "$result")" 'A linked, detached checkout retains its tag and local directory'
+    git -C "$clone" config branch.main.merge refs/heads/other
+    result=$("$E2E_RU_SCRIPT" import --from-checkouts --public --json 2>/dev/null) || rc=$?
+    assert_equals "1 $clone" "$rc $(jq -r '.data.invalid[]' <<< "$result")" 'An incompatible tracking branch is reported rather than repinned'
+    assert_equals "$tagged" "$(jq -r '.data.selections[].path' <<< "$result")" 'The independent tagged checkout remains eligible'
+    unset RU_LAYOUT
+    e2e_cleanup
+}
+
 test_import_existing_checkouts_in_place() {
     e2e_setup
     "$E2E_RU_SCRIPT" init >/dev/null 2>&1
@@ -679,15 +705,21 @@ test_import_existing_checkouts_in_place() {
     ln -s "$clone" "$RU_PROJECTS_DIR/alias"
     result=$("$E2E_RU_SCRIPT" import --from-checkouts --private --dry-run --json 2>/dev/null) || return 1
     assert_equals 1 "$(jq -r '.data.imported.private' <<< "$result")" 'Preview finds only the outer checkout'
-    assert_false "grep -q 'product' '$list'" 'Preview leaves the configuration alone'
+    local preview
+    preview=$(jq -c '.data.selections' <<< "$result")
+    assert_equals "$clone" "$(jq -r '.[0].path' <<< "$preview")" 'Preview identifies the physical checkout destination'
+    assert_equals private "$(jq -r '.[0].list' <<< "$preview")" 'Preview identifies the destination list'
+    assert_false "[ -f '$list' ] && grep -q 'product' '$list'" 'Preview leaves the configuration alone'
     result=$("$E2E_RU_SCRIPT" import --from-checkouts --private --json 2>/dev/null) || return 1
     assert_equals 1 "$(jq -r '.data.imported.private' <<< "$result")" 'The existing checkout is adopted'
+    assert_equals "$preview" "$(jq -c '.data.selections' <<< "$result")" 'Execution registers exactly what the preview selected'
     assert_file_contains "$list" 'git@forge.example:team/product.git@release in clients/east as app' 'The origin, branch, nested group and name round-trip'
     assert_equals "$clone" "$("$E2E_RU_SCRIPT" list --paths 2>/dev/null)" 'Ordinary sync selection resolves to the original directory'
     assert_equals 'local work' "$(git -C "$clone" show :draft)" 'The original index contents survive import'
     git init -q "$RU_PROJECTS_DIR/unpublished"
     result=$("$E2E_RU_SCRIPT" import --from-checkouts --private --json 2>/dev/null) || rc=$?
     assert_equals '1 1 1' "$rc $(jq -r '[.data.duplicates,(.data.invalid|length)]|join(" ")' <<< "$result")" 'Repeated import reports the duplicate and the unrepresentable checkout'
+    assert_equals '[]' "$(jq -c '.data.selections' <<< "$result")" 'A duplicate or rejected checkout is never reported as newly registered'
     e2e_cleanup
 }
 
@@ -782,6 +814,7 @@ run_test test_checkout_configuration_refuses_invalid_and_colliding_specs
 run_test test_import_preserves_distinct_checkout_selections
 run_test test_import_preserves_clone_transport
 run_test test_import_existing_checkouts_in_place
+run_test test_import_linked_checkouts_with_full_layout
 run_test test_add_invalid_format
 run_test test_add_and_remove_invalid_specs_fail
 run_test test_config_commands_print_one_json_result
