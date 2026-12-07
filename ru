@@ -18203,10 +18203,19 @@ _prune_inspect_orphan() {
         local entry admin pointer
         while IFS= read -r -d '' entry; do
             [[ -n "$entry" ]] || return 0   # find completed successfully
-            if [[ "$entry" == */gitdir ]]; then
-                admin=${entry%/gitdir}
-                [[ -f "$admin/HEAD" && -f "$admin/commondir" ]] || continue
-                printf 'location\tregistered linked worktree depends on the current repository location\n'
+            if [[ "$entry" == */worktrees ]]; then
+                admin=${entry%/worktrees}
+                [[ -f "$admin/HEAD" && -d "$admin/objects" ]] || continue
+                # Git follows links in its registry, including a worktrees
+                # directory or individual registration stored through a symlink.
+                if [[ ! -r "$entry" || ! -x "$entry" ]] ||
+                   ! out=$(_prune_git "$phys" --git-dir="$admin" worktree list --porcelain 2>/dev/null); then
+                    printf 'error\tcannot inspect registered worktrees\n'
+                elif [[ "$out" == *$'\nworktree '* ]]; then
+                    printf 'location\tregistered linked worktree depends on the current repository location\n'
+                else
+                    continue
+                fi
             elif [[ -L "$entry" ]]; then
                 printf 'location\tnested checkout uses a symbolic link for its Git directory\n'
             else
@@ -18223,7 +18232,8 @@ _prune_inspect_orphan() {
             fi
             return 0
         done < <(find "$phys" \( -path '*/.git/objects' -type d -prune \) -o \
-            \( -name .git -o -path '*/worktrees/*/gitdir' \) \( -type f -o -type l \) -print0 && printf '\0')
+            \( -name worktrees \( -type d -o -type l \) -print0 \) -o \
+            \( -name .git \( -type f -o -type l \) -print0 \) && printf '\0')
         printf 'error\tcannot finish checking worktree links\n'
         return 0
     fi

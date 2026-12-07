@@ -892,10 +892,20 @@ test_prune_archive_preserves_linked_worktrees() {
     mkdir "$projects/shortcut/nested"
     ln -s "$projects/owner/.git" "$projects/shortcut/nested/.git"
     create_pushed_orphan ordinary
+    mkdir "$projects/ordinary/worktrees"
+    # A relocated registry remains fully usable through its symlink, but
+    # find without link traversal cannot see the registration files there.
+    local alias_tree="$E2E_TEMP_DIR/linked-via-alias"
+    create_pushed_orphan alias-owner
+    prune_git -C "$projects/alias-owner" worktree add --quiet --detach "$alias_tree" HEAD || return 1
+    mv "$projects/alias-owner/.git/worktrees" "$projects/alias-owner/.git/relocated-admin"
+    ln -s relocated-admin "$projects/alias-owner/.git/worktrees"
+    assert_success "Git can read the relocated registry before prune" git -C "$alias_tree" rev-parse HEAD
     result=$("$E2E_RU_SCRIPT" prune --archive --json 2>/dev/null) || rc=$?
     assert_equals 1 "$rc" "A mixed archive reports the kept repositories"
-    assert_success "All three dependencies are kept and the unrelated checkout is archived" jq -e \
-        '.data.completed == 1 and .data.kept == 3 and ([.data.orphans[] | select(.archive_blocker)] | length) == 3' <<< "$result"
+    assert_success "All four dependencies are kept and the unrelated checkout is archived" jq -e \
+        '.data.completed == 1 and .data.kept == 4 and ([.data.orphans[] | select(.archive_blocker)] | length) == 4' <<< "$result"
+    assert_success "Linked checkout can still resolve HEAD through the relocated registry" git -C "$alias_tree" rev-parse HEAD
     assert_equals ' M README' "$(git -C "$external" status --short)" "External checkout still owns its modified file"
     assert_equals "$(git -C "$projects/owner" rev-parse HEAD)" "$(git -C "$projects/container/nested" rev-parse HEAD)" "Nested checkout can still resolve its commit"
     assert_dir_exists "$projects/owner/.git" "Owner remains in place"
