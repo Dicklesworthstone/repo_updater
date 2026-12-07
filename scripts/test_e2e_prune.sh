@@ -1017,6 +1017,32 @@ test_prune_delete_ignores_tags_on_commits_off_branches() {
     unset RU_LAYOUT
 }
 
+test_prune_preserves_reflog_only_history() {
+    setup_initialized_env
+    configure_placeholder_repo
+    create_pushed_orphan "recovery"
+    local path="$RU_PROJECTS_DIR/recovery" commit output code=0
+    prune_git -C "$path" checkout --quiet --detach || return 1
+    printf 'recoverable work\n' > "$path/work.txt"
+    prune_git -C "$path" add work.txt &&
+        prune_git -C "$path" commit --quiet -m 'unpublished detached work' || return 1
+    commit=$(prune_git -C "$path" rev-parse HEAD) || return 1
+    prune_git -C "$path" checkout --quiet main || return 1
+
+    output=$("$E2E_RU_SCRIPT" --json prune) || return 1
+    assert_contains "$output" "1 commit(s) reachable only from reflogs" "Inventory identifies the recovery history"
+    output=$(prune_delete) || code=$?
+    assert_equals "1" "$code" "Unattended delete keeps a clean checkout with recoverable work"
+    assert_equals "recoverable work" "$(prune_git -C "$path" show "$commit:work.txt")" "The original commit and blob remain readable"
+
+    output=$("$E2E_RU_SCRIPT" --json prune --archive) || return 1
+    local dest
+    dest=$(jq -er '.data.operations[] | select(.status == "archived") | .destination' <<< "$output") || return 1
+    assert_equals "recoverable work" "$(prune_git -C "$dest" show "$commit:work.txt")" "Archiving retains the recovery history at its new path"
+    e2e_cleanup
+    unset RU_LAYOUT
+}
+
 test_prune_archive_keeps_orphan_with_unreadable_config() {
     setup_initialized_env
     configure_placeholder_repo
@@ -1348,6 +1374,7 @@ run_test test_prune_keeps_clone_of_configured_repo_at_old_path
 run_test test_prune_keeps_clone_left_by_as_rename
 run_test test_prune_json_reports_unsaved_work
 run_test test_prune_delete_ignores_tags_on_commits_off_branches
+run_test test_prune_preserves_reflog_only_history
 run_test test_prune_archive_keeps_orphan_with_unreadable_config
 run_test test_prune_delete_keeps_ignored_nested_repo_with_unpushed_commits
 run_test test_prune_delete_keeps_submodule_with_unpushed_commits

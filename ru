@@ -18471,6 +18471,20 @@ _prune_inspect_refs() {
             printf 'unsaved\t%s%d commit(s) not on any remote branch\n' "$prefix" "$ahead"
         fi
     fi
+    # Switching away from a detached commit, resetting or rebasing can leave
+    # its only recovery handle in a reflog. Exclude every current ref here:
+    # ordinary branches were checked above and a fetched off-branch tag is
+    # still a named ref. Include diagnostics because Git can warn about
+    # missing reflog objects while returning a successful count.
+    local recoverable
+    if ! recoverable=$(_prune_git "$dir" ${gopts[@]+"${gopts[@]}"} rev-list --count \
+            --reflog --not --all 2>&1) || [[ ! "$recoverable" =~ ^[0-9]+$ ]]; then
+        printf 'error\t%scannot inspect reflog history\n' "$prefix"
+        return 1
+    fi
+    if ((recoverable > 0)); then
+        printf 'unsaved\t%s%d commit(s) reachable only from reflogs\n' "$prefix" "$recoverable"
+    fi
     return 0
 }
 
