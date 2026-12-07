@@ -494,7 +494,7 @@ test_review_resumes_from_checkpoint() {
   "repos_pending": 2,
   "questions_pending": 0,
   "completed_repos": ["owner/completed"],
-  "pending_repos": ["owner/repo", "owner/another"]
+  "pending_repos": ["OWNER/REPO", "owner/another"]
 }
 EOF
 
@@ -507,6 +507,28 @@ EOF
     assert_jq_filter "$out_json" '.data.checkpoint.run_id' "resume-test-123" "checkpoint has correct run_id"
     assert_jq_number "$out_json" '.data.checkpoint.repos_completed' "1" "checkpoint.repos_completed == 1"
     assert_jq_number "$out_json" '.data.checkpoint.repos_pending' "2" "checkpoint.repos_pending == 2"
+
+    local err_txt="$E2E_TEMP_DIR/resume-errors"
+    "$E2E_RU_SCRIPT" --json review --resume --dry-run --mode=local --non-interactive >"$out_json" 2>"$err_txt"
+    assert_equals "0" "$?" "Legacy pending ID resumes with the configured spelling"
+    assert_jq_number "$out_json" '.data.summary.items_found' "2" "Eligible legacy checkpoint items are discovered"
+    assert_jq_filter "$out_json" 'all(.data.items[]; .repo == "owner/repo")' "true" "Resumed items retain the configured identity"
+
+    # A distinct checkout of the same GitHub repository introduces a second
+    # possible spelling. The old checkpoint names neither checkout exactly.
+    printf '%s\n' 'Owner/Repo as second-copy' >> "$RU_CONFIG_DIR/repos.d/public.txt"
+    local checkpoint_before
+    checkpoint_before=$(cat "$checkpoint_file")
+    "$E2E_RU_SCRIPT" --json review --resume --dry-run --mode=local --non-interactive >"$out_json" 2>"$err_txt"
+    assert_equals "3" "$?" "Ambiguous legacy checkpoint cannot select a checkout"
+    assert_file_contains "$err_txt" "Ambiguous configured repository spelling" "Ambiguous spelling is diagnosed"
+    assert_equals "$checkpoint_before" "$(cat "$checkpoint_file")" "Failed resume retains the checkpoint"
+
+    jq '.pending_repos[0] = "owner/repo"' "$checkpoint_file" > "$checkpoint_file.tmp" &&
+        mv "$checkpoint_file.tmp" "$checkpoint_file"
+    "$E2E_RU_SCRIPT" --json review --resume --dry-run --mode=local --non-interactive >"$out_json" 2>"$err_txt"
+    assert_equals "0" "$?" "An exact saved spelling still selects its checkout"
+    assert_jq_number "$out_json" '.data.summary.items_found' "2" "Only the exact configured repository is queried"
 
     e2e_cleanup
 }

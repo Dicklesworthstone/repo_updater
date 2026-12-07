@@ -29106,14 +29106,6 @@ discover_work_items() {
     # recoverable. A selector or changed configuration must not consume it.
     REVIEW_RESUME_DEFERRED_REPOS="$allowed_repos"
 
-    local -A allowed_repo_map=()
-    if [[ -n "$allowed_repos" ]]; then
-        local allowed_repo
-        for allowed_repo in $allowed_repos; do
-            allowed_repo_map["$allowed_repo"]=1
-        done
-    fi
-
     _items_ref=()
 
     # Check for jq (required for parsing)
@@ -29153,12 +29145,20 @@ discover_work_items() {
 
     # Convert to GitHub IDs (filter non-GitHub repos)
     local -a github_repos=()
+    local -A exact_ids=() folded_ids=() resume_ids=()
+    local -a saved_ids=()
+    local github_id folded
     for spec in "${all_repos[@]}"; do
-        local github_id
         github_id=$(repo_spec_to_github_id "$spec")
         if [[ -n "$github_id" ]]; then
-            if [[ ${#allowed_repo_map[@]} -gt 0 && -z "${allowed_repo_map[$github_id]:-}" ]]; then
-                continue
+            if [[ -n "$allowed_repos" ]]; then
+                exact_ids["$github_id"]=1
+                folded="${github_id,,}"
+                if [[ -n "${folded_ids[$folded]:-}" && "${folded_ids[$folded]}" != "$github_id" ]]; then
+                    folded_ids["$folded"]=ambiguous
+                else
+                    folded_ids["$folded"]="$github_id"
+                fi
             fi
             if [[ ${#repo_patterns[@]} -gt 0 ]]; then
                 review_repo_matches_patterns "$github_id" "$spec" "${repo_patterns[@]}" || continue
@@ -29166,6 +29166,33 @@ discover_work_items() {
             github_repos+=("$github_id")
         fi
     done
+
+    # Older checkpoints may contain GitHub's casing. A case-insensitive
+    # fallback is valid only if it identifies one configured spelling across
+    # the entire fleet, including checkouts excluded by this run's selector.
+    if [[ -n "$allowed_repos" ]]; then
+        local saved_id matched_id
+        local -A admitted_ids=()
+        local -a admitted_repos=()
+        IFS=" " run_with_input "$allowed_repos" read -ra saved_ids
+        for saved_id in "${saved_ids[@]}"; do
+            matched_id="$saved_id"
+            if [[ -z "${exact_ids[$saved_id]:-}" ]]; then
+                matched_id="${folded_ids[${saved_id,,}]:-}"
+                if [[ "$matched_id" == ambiguous ]]; then
+                    log_error "Ambiguous configured repository spelling for checkpoint: $saved_id"
+                    return 1
+                fi
+                [[ -n "$matched_id" ]] || continue
+            fi
+            resume_ids["$saved_id"]="$matched_id"
+            admitted_ids["$matched_id"]=1
+        done
+        for repo in "${github_repos[@]}"; do
+            [[ -z "${admitted_ids[$repo]:-}" ]] || admitted_repos+=("$repo")
+        done
+        github_repos=("${admitted_repos[@]}")
+    fi
 
     if [[ ${#github_repos[@]} -eq 0 ]]; then
         if [[ ${#repo_patterns[@]} -gt 0 ]]; then
@@ -29258,12 +29285,13 @@ discover_work_items() {
 
         REVIEW_RESUME_DEFERRED_REPOS=""
         local pending_repo
-        for pending_repo in $allowed_repos; do
+        for pending_repo in "${saved_ids[@]}"; do
             # Only admitted repositories, or a complete query proving there
             # are no open items left, may leave the saved pending partition.
-            if [[ -n "${queried_repos[$pending_repo]:-}" ]] &&
-               { [[ -n "${selected_repos[$pending_repo]:-}" ]] ||
-                 [[ -z "${repos_with_items[$pending_repo]:-}" ]]; }; then
+            repo_id="${resume_ids[$pending_repo]:-$pending_repo}"
+            if [[ -n "${queried_repos[$repo_id]:-}" ]] &&
+               { [[ -n "${selected_repos[$repo_id]:-}" ]] ||
+                 [[ -z "${repos_with_items[$repo_id]:-}" ]]; }; then
                 continue
             fi
             REVIEW_RESUME_DEFERRED_REPOS+="${REVIEW_RESUME_DEFERRED_REPOS:+ }$pending_repo"
