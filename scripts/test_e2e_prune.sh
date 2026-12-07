@@ -396,19 +396,60 @@ test_prune_refuses_destructive_modes_with_unreadable_list() {
 
 test_prune_never_acts_on_newline_split_fragments() {
     setup_initialized_env
+    configure_placeholder_repo
 
-    # A clone folder whose name holds a newline reaches prune as two lines
-    # of find output; the relative fragment "bar" must not resolve against
-    # the current directory.
     create_orphan_repo $'x\nbar'
     local cwd="$E2E_TEMP_DIR/cwd"
     mkdir -p "$cwd/bar"
     git -C "$cwd/bar" init --quiet 2>/dev/null
 
-    (cd "$cwd" && "$E2E_RU_SCRIPT" prune --delete --non-interactive >/dev/null 2>&1)
-
+    local result rc=0
+    result=$(cd "$cwd" && "$E2E_RU_SCRIPT" prune --archive --json 2>/dev/null) || rc=$?
+    assert_equals 0 "$rc" "Archiving a multiline name succeeds"
+    assert_success "JSON preserves the exact source and destination" jq -e --arg path "$RU_PROJECTS_DIR/"$'x\nbar' \
+        '.data.completed == 1 and .data.operations[0].path == $path and (.data.operations[0].destination | contains("x\nbar_"))' <<< "$result"
+    assert_dir_exists "$(jq -r '.data.operations[0].destination' <<< "$result")/.git" "The named checkout was archived"
     assert_dir_exists "$cwd/bar/.git" "Repo in the current directory is untouched"
 
+    e2e_cleanup
+}
+
+test_prune_partial_inventory_preserves_repositories() {
+    setup_initialized_env
+    configure_placeholder_repo
+    create_orphan_repo visible
+    local result mode rc
+    # A list restored as a directory cannot tell us which clones it owns.
+    mkdir "$XDG_CONFIG_HOME/ru/repos.d/work.txt"
+    for mode in list --archive --delete; do
+        rc=0
+        local -a args=(prune --json --non-interactive)
+        [[ "$mode" == list ]] || args+=("$mode" --force)
+        result=$("$E2E_RU_SCRIPT" "${args[@]}" 2>/dev/null) || rc=$?
+        assert_equals 4 "$rc" "$mode refuses to certify incomplete configuration"
+        assert_success "Partial configuration is explicit" jq -e \
+            '.data.inventory_complete == false and .data.completed == 0 and .data.error.reason == "unresolved_configuration"' <<< "$result"
+        assert_dir_exists "$RU_PROJECTS_DIR/visible/.git" "$mode preserves the checkout"
+    done
+    mv "$XDG_CONFIG_HOME/ru/repos.d/work.txt" "$E2E_TEMP_DIR/bad-list"
+    # Simulate traversal finding a real checkout before another directory
+    # becomes inaccessible. The partial stdout must not be acted on.
+    cat > "$E2E_MOCK_BIN/find" <<'SH'
+#!/usr/bin/env bash
+/usr/bin/find "$@"
+exit 1
+SH
+    chmod +x "$E2E_MOCK_BIN/find"
+    for mode in list --archive --delete; do
+        rc=0
+        args=(prune --json --non-interactive)
+        [[ "$mode" == list ]] || args+=("$mode" --force)
+        result=$("$E2E_RU_SCRIPT" "${args[@]}" 2>/dev/null) || rc=$?
+        assert_equals 3 "$rc" "$mode reports the traversal failure"
+        assert_success "No operations run after partial find output" jq -e \
+            '.data.inventory_complete == false and .data.operations == [] and .data.error.reason == "repository_scan_failed"' <<< "$result"
+        assert_dir_exists "$RU_PROJECTS_DIR/visible/.git" "$mode preserves the discovered repository"
+    done
     e2e_cleanup
 }
 
@@ -1250,6 +1291,7 @@ run_test test_prune_refuses_destructive_modes_with_unlistable_list_dir
 run_test test_prune_refuses_destructive_modes_with_dangling_list_symlink
 run_test test_prune_refuses_destructive_modes_without_configured_repos
 run_test test_prune_never_acts_on_newline_split_fragments
+run_test test_prune_partial_inventory_preserves_repositories
 run_test test_prune_keeps_clone_of_deduped_repeat
 
 # Custom names

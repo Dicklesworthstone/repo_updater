@@ -17932,7 +17932,7 @@ cmd_config() {
 }
 
 #------------------------------------------------------------------------------
-# Print a comparison key for each directory path read from stdin (one per line):
+# Print a NUL-terminated comparison key for each NUL-terminated directory:
 # the physical path (symlinks and '.', '..', '//' resolved, and on macOS the
 # on-disk letter case with bash 5) folded to lower case. A path that does not
 # exist yet keeps its missing tail, appended to its deepest existing ancestor.
@@ -17946,7 +17946,7 @@ _prune_path_keys() {
     (
         CDPATH=""
         local p head tail here="$PWD"
-        while IFS= read -r p; do
+        while IFS= read -r -d '' p; do
             head="$p"
             tail=""
             while [[ -n "$head" && "$head" != "/" && ! -d "$head" ]]; do
@@ -17961,12 +17961,12 @@ _prune_path_keys() {
                 cd -- "$here" 2>/dev/null || true
             else
                 # Unreadable folder: no trustworthy key
-                printf '\n'
+                printf '\0'
                 continue
             fi
             head="${head%/}${tail}"
             head="${head:-/}"
-            printf '%s\n' "${head,,}"
+            printf '%s\0' "${head,,}"
         done
     )
 }
@@ -18061,10 +18061,13 @@ _prune_git() {
 _prune_inspect_orphan() {
     local dir="$1" depth="${2:-full}"
     local phys out rc line
-    if ! phys=$(cd -P -- "$dir" 2>/dev/null && pwd) || [[ -z "$phys" ]]; then
+    # The sentinel preserves trailing newlines in the physical directory name
+    # through command substitution. Never inspect a sibling with a shorter name.
+    if ! phys=$(cd -P -- "$dir" 2>/dev/null && printf '%s.' "$PWD"); then
         printf 'error\tcannot enter the folder\n'
         return 0
     fi
+    phys=${phys%.}
 
     # Origin as written in .git/config (read as a file, so this works even
     # when the repository itself is damaged), then as git rewrites it through
@@ -18392,11 +18395,8 @@ cmd_prune() {
         return 0
     fi
 
-    # Build list of expected paths from config
-    local configured_paths
-    configured_paths=$(mktemp_file) || { log_error "Failed to create temp file"; emit_prune_result 3 temporary_file_failed; return 3; }
-    # shellcheck disable=SC2064  # Immediate expansion is intentional - path is already known
-    trap "rm -f \"$configured_paths\"" RETURN
+    local -a configured_list=()
+    local list_contents
 
     # Read every list line directly rather than through get_all_repos: its
     # dedupe drops invalid lines and repeats (e.g. the same repo once plain and
@@ -18420,11 +18420,11 @@ cmd_prune() {
         if [[ ! -f "$list_file" ]]; then
             # A symlinked list whose target is missing (dotfiles checkout,
             # unmounted share) hides every clone it names, like an unreadable one
-            [[ -L "$list_file" && ! -e "$list_file" ]] && unreadable_lists+=("$list_file")
+            [[ -e "$list_file" || -L "$list_file" ]] && unreadable_lists+=("$list_file")
             continue
         fi
         # An unreadable list hides every clone it names
-        if [[ ! -r "$list_file" ]]; then
+        if [[ ! -r "$list_file" ]] || ! list_contents=$(load_repo_list "$list_file"); then
             unreadable_lists+=("$list_file")
             continue
         fi
@@ -18432,7 +18432,7 @@ cmd_prune() {
             [[ -z "$spec" ]] && continue
             local url branch custom_name local_path repo_id
             if resolve_repo_spec "$spec" "$PROJECTS_DIR" "$LAYOUT" url branch custom_name local_path repo_id; then
-                echo "$local_path" >> "$configured_paths"
+                configured_list+=("$local_path")
                 local url_host url_owner url_repo url_endpoint url_key
                 if parse_repo_url "$url" url_host url_owner url_repo url_endpoint; then
                     url_key="${url_endpoint,,}/${url_owner,,}/${url_repo,,}"
@@ -18441,9 +18441,8 @@ cmd_prune() {
             else
                 unresolved_specs+=("$spec")
             fi
-        done < <(load_repo_list "$list_file")
+        done < <(printf '%s\n' "$list_contents")
     done
-    sort -u -o "$configured_paths" "$configured_paths"
 
     if [[ ${#unresolved_specs[@]} -gt 0 || ${#unreadable_lists[@]} -gt 0 ]]; then
         local bad_spec
@@ -18470,7 +18469,7 @@ cmd_prune() {
     # No configured repos at all (empty lists, config dir of another user)
     # makes every clone under PROJECTS_DIR an orphan. Listing them is fine;
     # archiving or deleting all of them is never what was meant.
-    if [[ ! -s "$configured_paths" && ( "$archive_mode" == "true" || "$delete_mode" == "true" ) ]]; then
+    if [[ ${#configured_list[@]} -eq 0 && ( "$archive_mode" == "true" || "$delete_mode" == "true" ) ]]; then
         log_error "Refusing to archive or delete: no repos are configured in ${repos_dir}"
         log_info "Add repos (ru add) or check which config ru is reading, then re-run prune."
         emit_prune_result 4 no_configured_repositories
@@ -18492,39 +18491,38 @@ cmd_prune() {
         *)          depth_limit=4 ;;
     esac
 
-    local -a configured_list=()
     local -A group_dirs=()
     local cfg_path
-    while IFS= read -r cfg_path; do
-        [[ -z "$cfg_path" ]] && continue
-        configured_list+=("$cfg_path")
+    for cfg_path in ${configured_list[@]+"${configured_list[@]}"}; do
         local rel="${cfg_path#"$PROJECTS_DIR"/}"
         [[ "$rel" == "$cfg_path" ]] && continue
         local slashes="${rel//[^\/]/}"
         local cfg_depth=$(( ${#slashes} + 2 ))
         (( cfg_depth > depth_limit )) && group_dirs["${cfg_path%/*}"]=1
-    done < "$configured_paths"
+    done
 
     # Candidates: every .git directory at layout depth, plus one level inside
     # the folders that hold grouped repos.
     local -a candidates=()
-    local group_dir repo_path
-    while IFS= read -r repo_path; do
-        # find output is line-based: a folder name holding a newline splits
-        # into fragments that must never reach rm/mv (a relative fragment would
-        # resolve against the current directory). Keep only real clones under
-        # PROJECTS_DIR.
-        [[ "$repo_path" == "${PROJECTS_DIR%/}"/* && -d "$repo_path/.git" ]] || continue
+    local group_dir repo_path scan_complete=false
+    while IFS= read -r -d '' repo_path; do
+        if [[ -z "$repo_path" ]]; then scan_complete=true; break; fi
+        repo_path="${repo_path%/.git}"
+        [[ "$repo_path" == "${PROJECTS_DIR%/}"/* ]] || continue
         candidates+=("$repo_path")
     done < <(
-        {
-            find "$PROJECTS_DIR" -mindepth 2 -maxdepth "$depth_limit" -type d -name ".git" -exec dirname {} \; 2>/dev/null
-            for group_dir in "${!group_dirs[@]}"; do
-                [[ -d "$group_dir" ]] || continue
-                find "$group_dir" -mindepth 2 -maxdepth 2 -type d -name ".git" -exec dirname {} \; 2>/dev/null
-            done
-        } | sort -u
+        find "$PROJECTS_DIR" -mindepth 2 -maxdepth "$depth_limit" -name .git -type d -print0 -prune || exit 1
+        for group_dir in "${!group_dirs[@]}"; do
+            [[ -d "$group_dir" ]] || continue
+            find "$group_dir" -mindepth 2 -maxdepth 2 -name .git -type d -print0 -prune || exit 1
+        done
+        printf '\0'
     )
+    if [[ "$scan_complete" != true ]]; then
+        log_error "Could not finish scanning repositories under $PROJECTS_DIR"
+        emit_prune_result 3 repository_scan_failed
+        return 3
+    fi
 
     # Compare physical, case-folded paths (see _prune_path_keys), not raw
     # strings: the same directory can be spelled differently on each side.
@@ -18532,17 +18530,22 @@ cmd_prune() {
     local -A configured_key_set=()
     local key
     if [[ ${#configured_list[@]} -gt 0 ]]; then
-        while IFS= read -r key; do
+        while IFS= read -r -d '' key; do
             # No physical key (unreadable folder): fall back to the spelled path
             [[ -z "$key" ]] && key="${configured_list[${#configured_keys[@]}],,}"
             configured_keys+=("$key")
             configured_key_set["$key"]=1
-        done < <(printf '%s\n' "${configured_list[@]}" | _prune_path_keys)
+        done < <(printf '%s\0' "${configured_list[@]}" | _prune_path_keys)
     fi
     if [[ ${#candidates[@]} -gt 0 ]]; then
-        while IFS= read -r key; do
+        while IFS= read -r -d '' key; do
             candidate_keys+=("$key")
-        done < <(printf '%s\n' "${candidates[@]}" | _prune_path_keys)
+        done < <(printf '%s\0' "${candidates[@]}" | _prune_path_keys)
+    fi
+    if (( ${#configured_keys[@]} != ${#configured_list[@]} || ${#candidate_keys[@]} != ${#candidates[@]} )); then
+        log_error "Could not compare every configured path and repository"
+        emit_prune_result 3 path_comparison_failed
+        return 3
     fi
 
     local -A seen_keys=()
@@ -18661,12 +18664,21 @@ cmd_prune() {
         orphans+=("$repo_path")
     done
 
+    # Listing can still describe candidates when a list is invalid. Its
+    # completion status must distinguish that partial view from a clean scan.
+    local inventory_code=0 inventory_error=""
+    if (( ${#unresolved_specs[@]} || ${#unreadable_lists[@]} )); then
+        inventory_code=4
+        inventory_error=unresolved_configuration
+    else
+        prune_inventory_complete=true
+    fi
+
     # Report results
     if [[ ${#orphans[@]} -eq 0 ]]; then
-        log_success "No orphan repositories found"
-        prune_inventory_complete=true
-        emit_prune_result 0
-        return 0
+        [[ "$prune_inventory_complete" != true ]] || log_success "No orphan repositories found"
+        emit_prune_result "$inventory_code" "$inventory_error"
+        return "$inventory_code"
     fi
 
     # Check each orphan before anything touches it. A clone whose origin is a
@@ -18793,7 +18805,6 @@ cmd_prune() {
     fi
 
     prune_total=${#orphans[@]}
-    prune_inventory_complete=true
 
     # Split into the orphans the requested mode acts on and those it keeps
     local -a targets=() kept=()
@@ -18834,8 +18845,8 @@ cmd_prune() {
         local preview_mode=archive
         [[ "$delete_mode" != true ]] || preview_mode=delete
         log_info "Dry run: would $preview_mode ${#targets[@]} orphan(s)"
-        emit_prune_result 0
-        return 0
+        emit_prune_result "$inventory_code" "$inventory_error"
+        return "$inventory_code"
     fi
 
     # Handle archive mode
@@ -18851,7 +18862,7 @@ cmd_prune() {
         local archived=0
         for path in "${targets[@]}"; do
             local name
-            name=$(basename "$path")
+            name="${path##*/}"
             local timestamp
             timestamp=$(date +%Y%m%d_%H%M%S)
             local dest="${archive_dir}/${name}_${timestamp}"
@@ -18923,7 +18934,7 @@ cmd_prune() {
         local deleted=0
         for path in "${targets[@]}"; do
             local name
-            name=$(basename "$path")
+            name="${path##*/}"
             if rm -rf -- "$path" 2>/dev/null; then
                 log_step "Deleted: $name"
                 ((deleted++))
@@ -18951,8 +18962,8 @@ cmd_prune() {
     if [[ $flagged -gt 0 ]]; then
         log_info "$flagged orphan(s) have notes above: a clone of a configured repo is kept by --archive and --delete, unsaved work by --delete, unless --force is given"
     fi
-    emit_prune_result 0
-    return 0
+    emit_prune_result "$inventory_code" "$inventory_error"
+    return "$inventory_code"
 }
 
 #------------------------------------------------------------------------------
