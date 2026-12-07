@@ -3128,7 +3128,6 @@ _check_outdated_for_manager() {
             ;;
         go)
             tool=go
-            scan_command=(go list -m -u -json all)
             # The transaction adapter owns direct, unreplaced requirements.
             # Validate the whole graph before filtering so an indirect module's
             # registry error cannot turn an incomplete scan into success.
@@ -3173,6 +3172,25 @@ _check_outdated_for_manager() {
     fi
     if [[ "$manager" == composer ]]; then
         output=$(cd "$repo_path" && COMPOSER=composer.json "${scan_command[@]}") || command_rc=$?
+    elif [[ "$manager" == go ]]; then
+        if ! dep_update_go_workspace_safe "$repo_path" ||
+           [[ ! -f "$repo_path/go.mod" || -L "$repo_path/go.mod" || -L "$repo_path/go.sum" ||
+              ( -e "$repo_path/go.sum" && ! -f "$repo_path/go.sum" ) ]]; then
+            _dep_scan_error go unsupported_scan "Go discovery requires a standalone module with its own go.mod"
+            return 3
+        fi
+        # Even readonly list operations can add checksums. Keep the module
+        # root (and relative replacements) but give Go private mod/sum files.
+        local scan_dir
+        output=$(
+            cd "$repo_path" || exit 1
+            scan_dir=$(mktemp -d "${TMPDIR:-/tmp}/ru-go-scan.XXXXXX") || exit 1
+            trap 'rm -f -- "$scan_dir/scan.mod" "$scan_dir/scan.sum"; rmdir -- "$scan_dir"' EXIT
+            cp go.mod "$scan_dir/scan.mod" || exit 1
+            [[ ! -f go.sum ]] || cp go.sum "$scan_dir/scan.sum" || exit 1
+            GO111MODULE=on GOWORK=off GOTOOLCHAIN=local GOFLAGS=-mod=readonly \
+                go list -mod=readonly "-modfile=$scan_dir/scan.mod" -m -u -json all
+        ) || command_rc=$?
     else
         output=$(cd "$repo_path" && "${scan_command[@]}") || command_rc=$?
     fi
@@ -5483,11 +5501,17 @@ git_routing_environment_safe() {
 
 # Check the original checkout too: a clone omits ignored or ancestor workspaces.
 dep_update_go_workspace_safe() {
-    local repo="$1" workspace
-    [[ ! -e "$repo/go.work" && ! -L "$repo/go.work" ]] || return 1
+    local repo="$1" workspace parent
+    parent=$(cd -P -- "$repo" && pwd -P) || return 1
+    while :; do
+        [[ ! -e "$parent/go.work" && ! -L "$parent/go.work" ]] || return 1
+        [[ "$parent" != / ]] || break
+        parent=${parent%/*}
+        parent=${parent:-/}
+    done
     [[ -z "${GOWORK:-}" || "$GOWORK" == off ]] || return 1
     command -v go >/dev/null 2>&1 || return 1
-    workspace=$(cd "$repo" && GOTOOLCHAIN=local go env GOWORK) || return 1
+    workspace=$(cd "$repo" && GOTOOLCHAIN=local GOFLAGS=-mod=readonly go env GOWORK) || return 1
     [[ -z "$workspace" || "$workspace" == off ]]
 }
 

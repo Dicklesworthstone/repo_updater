@@ -63,7 +63,7 @@ for scan_function in _resolve_node_manager _dep_scan_pnpm _dep_scan_yarn_classic
     _is_safe_path_segment _set_out_var _set_out_array _is_valid_var_name \
     cmd_dep_update _dep_update_skipped_json _dep_update_timeout_json supervise_ai_deadline _filter_outdated_deps _filter_major_updates \
     validate_ai_session_result detect_test_command detect_dep_update_test_command run_test_gate \
-    dep_update_pip_code _dep_update_evidence_file; do
+    dep_update_pip_code _dep_update_evidence_file dep_update_go_workspace_safe; do
     source_ru_function "$scan_function"
 done
 # Match the function's complete closing line, not the literal JSON's }'.
@@ -710,10 +710,15 @@ test_dep_scan_npm_contract() {
 
 test_dep_scan_other_manager_contracts() {
     (
+        setup_test_env
+        printf 'module example/main\n' > "$TEMP_DIR/go.mod"
         local scan_failures_before=$TF_ASSERTIONS_FAILED
         cargo-outdated() { return 0; }
         cargo() { printf '%s' "$scan_payload"; return "$scan_tool_rc"; }
-        go() { printf '%s' "$scan_payload"; return "$scan_tool_rc"; }
+        go() {
+            [[ "$*" != 'env GOWORK' ]] || return 0
+            printf '%s' "$scan_payload"; return "$scan_tool_rc"
+        }
         composer() { printf '%s' "$scan_payload"; return "$scan_tool_rc"; }
         # Also contain historical adapters when running these same controls
         # against a prior ru revision. They must never reach a real tool.
@@ -729,15 +734,15 @@ test_dep_scan_other_manager_contracts() {
                 composer) scan_payload='{"locked":[{"name":"example/pkg","version":"1.0.0","latest":"1.1.0","direct-dependency":true}]}' ;;
             esac
             scan_tool_rc=0
-            result=$(check_outdated_deps "$PROJECT_DIR" "$manager"); rc=$?
+            result=$(check_outdated_deps "$TEMP_DIR" "$manager"); rc=$?
             assert_dep_scan_result "$result" "$rc" 0 \
                 '.status == "ok" and .total_outdated == 1' "$manager valid outdated"
             scan_tool_rc=42
-            result=$(check_outdated_deps "$PROJECT_DIR" "$manager"); rc=$?
+            result=$(check_outdated_deps "$TEMP_DIR" "$manager"); rc=$?
             assert_dep_scan_result "$result" "$rc" 3 \
                 '.results[0].error_code == "command_failed"' "$manager partial output refused"
             scan_tool_rc=0 scan_payload='{}'
-            result=$(check_outdated_deps "$PROJECT_DIR" "$manager"); rc=$?
+            result=$(check_outdated_deps "$TEMP_DIR" "$manager"); rc=$?
             assert_dep_scan_result "$result" "$rc" 3 \
                 '.results[0].error_code == "invalid_output"' "$manager wrong schema refused"
             case "$manager" in
@@ -745,12 +750,12 @@ test_dep_scan_other_manager_contracts() {
                 go) scan_payload='{"Path":"example/main","Main":true}' ;;
                 composer) scan_payload='{"locked":[]}' ;;
             esac
-            result=$(check_outdated_deps "$PROJECT_DIR" "$manager"); rc=$?
+            result=$(check_outdated_deps "$TEMP_DIR" "$manager"); rc=$?
             assert_dep_scan_result "$result" "$rc" 1 \
                 '.status == "ok" and .total_outdated == 0' "$manager valid current"
         done
         scan_payload='{"Path":"example/dep","Version":"v1.0.0","Error":{"Err":"registry unavailable"}}'
-        result=$(check_outdated_deps "$PROJECT_DIR" go); rc=$?
+        result=$(check_outdated_deps "$TEMP_DIR" go); rc=$?
         assert_dep_scan_result "$result" "$rc" 3 \
             '.results[0].error_code == "invalid_output"' "Go embedded registry error"
 
@@ -760,6 +765,7 @@ test_dep_scan_other_manager_contracts() {
                 '.status == "error" and .failed_managers == 1 and (.results[0].error | length > 0)' \
                 "$manager is an explicit limitation"
         done
+        cleanup_test_env
         [[ "$TF_ASSERTIONS_FAILED" -eq "$scan_failures_before" ]]
     )
 }
@@ -782,7 +788,14 @@ test_dep_scan_go_direct_requirements() {
         claude() { return 98; }
         scan_payload=$(printf '%s\n' "$main" "$direct" "$indirect" "$replaced" "$explicit_direct")
         go() {
-            [[ "$PWD" == "$project" && "$*" == 'list -m -u -json all' ]] || return 91
+            [[ "$*" != 'env GOWORK' ]] || return 0
+            [[ "$PWD" == "$project" && "$1" == list && "$2" == -mod=readonly &&
+               "$3" == -modfile=*/scan.mod && "${*:4}" == '-m -u -json all' &&
+               "$GOWORK" == off && "$GOFLAGS" == -mod=readonly && "$GOTOOLCHAIN" == local ]] || return 91
+            local modfile=${3#-modfile=}
+            cmp -s "$modfile" "$project/go.mod" || return 91
+            [[ ! -f "$project/go.sum" ]] || cmp -s "${modfile%.mod}.sum" "$project/go.sum" || return 91
+            printf 'scan checksum\n' > "${modfile%.mod}.sum" || return 91
             printf '%s\n' "$scan_payload"
             return "$scan_tool_rc"
         }
@@ -795,10 +808,12 @@ test_dep_scan_go_direct_requirements() {
         }
         : > "$TEMP_DIR/transactions"
 
-        result=$(check_outdated_deps "$project" go); rc=$?
+        result=$(GOFLAGS="-modfile=$TEMP_DIR/foreign.mod" check_outdated_deps "$project" go); rc=$?
         assert_dep_scan_result "$result" "$rc" 0 \
             '.total_outdated == 2 and [.results[0].outdated[].name] == ["example.test/direct","example.test/explicit"]' \
             'Go plans only direct unreplaced requirements'
+        assert_file_not_exists "$project/go.sum" 'Go checksum writes stay outside the scanned project'
+        printf 'existing checksum\n' > "$project/go.sum"
         result=$(cmd_dep_update); rc=$?
         assert_dep_scan_result "$result" "$rc" 1 \
             '.results[0].observed_command == "go test ./..." and
@@ -834,6 +849,13 @@ test_dep_scan_go_direct_requirements() {
             '.failed == 1 and .processed == 0 and .results[0].scan.results[0].error_code == "command_failed"' \
             'A failed Go scan cannot schedule its partial direct results'
         assert_equals '' "$(cat "$TEMP_DIR/transactions")" 'Invalid Go scans never reach transaction setup'
+        assert_equals 'existing checksum' "$(cat "$project/go.sum")" 'Successful and failed scans preserve the original checksums'
+        printf 'go 1.24\nuse ./go-project\n' > "$TEMP_DIR/go.work"
+        result=$(GOWORK=off cmd_dep_update); rc=$?
+        assert_dep_scan_result "$result" "$rc" 1 \
+            '.failed == 1 and .results[0].scan.results[0].error_code == "unsupported_scan"' \
+            'Go discovery refuses an enclosing physical workspace even with GOWORK disabled'
+        assert_equals '' "$(cat "$TEMP_DIR/transactions")" 'Workspace discovery never schedules a transaction'
         cleanup_test_env
         [[ "$TF_ASSERTIONS_FAILED" -eq "$before" ]]
     )
@@ -1481,7 +1503,8 @@ test_dep_update_manager_test_selection() {
             else record_manager_test cargo "$@"; fi
         }
         go() {
-            if [[ "${1:-}" == list ]]; then
+            if [[ "$*" == 'env GOWORK' ]]; then return 0
+            elif [[ "${1:-}" == list ]]; then
                 if [[ " $planned_managers " == *' go '* ]]; then
                     printf '{"Path":"example.test/dep","Version":"v1.0.0","Update":{"Version":"v1.1.0"}}\n'
                 else printf '{"Path":"example.test/app","Main":true}\n'; fi
