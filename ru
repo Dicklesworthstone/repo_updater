@@ -12977,27 +12977,8 @@ set_config_value() {
     fi
 }
 
-# Ensure config directory and default files exist
-ensure_config_exists() {
-    local created_any="false"
-
-    # Create config directory
-    if [[ ! -d "$RU_CONFIG_DIR" ]]; then
-        ensure_dir "$RU_CONFIG_DIR"
-        created_any="true"
-    fi
-
-    # Create repos.d directory
-    local repos_dir="$RU_CONFIG_DIR/repos.d"
-    if [[ ! -d "$repos_dir" ]]; then
-        ensure_dir "$repos_dir"
-        created_any="true"
-    fi
-
-    # Create default config file
-    local config_file="$RU_CONFIG_DIR/config"
-    if [[ ! -f "$config_file" ]]; then
-        printf '# ru configuration file
+print_default_config() {
+    printf '# ru configuration file
 # See: https://github.com/Dicklesworthstone/repo_updater
 #
 # Configuration priority: CLI args > environment variables > this file > defaults
@@ -13019,15 +13000,11 @@ AUTOSTASH=%s
 
 # Parallel operations (1 = serial)
 PARALLEL=%s
-' "$DEFAULT_PROJECTS_DIR" "$DEFAULT_LAYOUT" "$DEFAULT_UPDATE_STRATEGY" "$DEFAULT_AUTOSTASH" "$DEFAULT_PARALLEL" > "$config_file"
-        created_any="true"
-        log_verbose "Created config file: $config_file"
-    fi
+' "$DEFAULT_PROJECTS_DIR" "$DEFAULT_LAYOUT" "$DEFAULT_UPDATE_STRATEGY" "$DEFAULT_AUTOSTASH" "$DEFAULT_PARALLEL"
+}
 
-    # Create public.txt for public repositories
-    local public_file="$repos_dir/public.txt"
-    if [[ ! -f "$public_file" ]]; then
-        printf '%s\n' '# Public repositories
+print_default_public_list() {
+    printf '%s\n' '# Public repositories
 # Add one repository per line
 #
 # Supported formats:
@@ -13039,20 +13016,53 @@ PARALLEL=%s
 # Examples:
 #   charmbracelet/gum
 #   cli/cli@main
-#   koalaman/shellcheck' > "$public_file"
-        created_any="true"
-        log_verbose "Created repos file: $public_file"
-    fi
+#   koalaman/shellcheck'
+}
 
-    # Create state directories
-    if [[ ! -d "$RU_STATE_DIR" ]]; then
-        ensure_dir "$RU_STATE_DIR"
+# Publish a complete file only if its name is free. The target operand of ln
+# is always the parent directory, so a directory named config or public.txt
+# cannot accidentally receive an initialization file.
+initialize_config_file() (
+    local target="$1" parent="${1%/*}" name="${1##*/}" stage
+    shift
+    if [[ -f "$target" ]]; then printf 'false\n'; return 0; fi
+    if [[ -e "$target" || -L "$target" ]]; then
+        log_error "Expected a regular file at $target"
+        return 1
     fi
-    if [[ ! -d "$RU_LOG_DIR" ]]; then
-        ensure_dir "$RU_LOG_DIR"
+    stage=$(mktemp -d "$parent/.ru-init.XXXXXXXX") || return 1
+    trap 'rm -f -- "$stage/$name"; rmdir -- "$stage"' EXIT
+    "$@" > "$stage/$name" || return 1
+    if ln -- "$stage/$name" "$parent/" 2>/dev/null; then
+        printf 'true\n'
+    elif [[ -f "$target" ]]; then
+        printf 'false\n' # A concurrent initializer published its copy first.
+    else
+        log_error "Could not create $target"
+        return 1
     fi
+)
 
-    echo "$created_any"
+# With an explicit example flag, also report whether we installed the examples.
+ensure_config_exists() {
+    local repos_dir="$RU_CONFIG_DIR/repos.d" config_created public_created example_added=false
+    ensure_dir "$repos_dir" && ensure_dir "$RU_STATE_DIR" && ensure_dir "$RU_LOG_DIR" || return 1
+    config_created=$(initialize_config_file "$RU_CONFIG_DIR/config" print_default_config) || return 1
+
+    local -a public_contents=(print_default_public_list)
+    local example_file="$SCRIPT_DIR/examples/public.txt"
+    if [[ "${1:-false}" == true && ! -f "$repos_dir/public.txt" ]]; then
+        if [[ -f "$example_file" ]]; then
+            public_contents=(cat "$example_file")
+        else
+            log_warn "Example file not found: $example_file"
+        fi
+    fi
+    public_created=$(initialize_config_file "$repos_dir/public.txt" "${public_contents[@]}") || return 1
+    if [[ "$public_created" == true && "${public_contents[0]}" == cat ]]; then example_added=true; fi
+    local created_any=false
+    [[ "$config_created" != true && "$public_created" != true ]] || created_any=true
+    if [[ $# -gt 0 ]]; then printf '%s %s\n' "$created_any" "$example_added"; else printf '%s\n' "$created_any"; fi
 }
 
 #==============================================================================
@@ -16124,7 +16134,11 @@ cmd_sync() {
         # Auto-init and destination creation belong to an executing sync.
         if [[ ! -d "$RU_CONFIG_DIR" ]]; then
             log_info "First run detected. Initializing configuration..."
-            ensure_config_exists >/dev/null
+            if ! ensure_config_exists >/dev/null; then
+                log_error "Could not initialize configuration at: $RU_CONFIG_DIR"
+                emit_command_refusal sync config_init_failed 3
+                return 3
+            fi
             log_success "Created configuration at: $RU_CONFIG_DIR"
             echo "" >&2
         fi
@@ -16551,27 +16565,17 @@ cmd_status() {
 cmd_init() {
     log_step "Initializing ru configuration..."
 
-    local created example_added=false
-    created=$(ensure_config_exists)
+    local created example_added result
+    if ! result=$(ensure_config_exists "$INIT_EXAMPLE"); then
+        log_error "Could not initialize configuration at: $RU_CONFIG_DIR"
+        emit_command_refusal init config_init_failed 3
+        return 3
+    fi
+    run_with_input "$result" read -r created example_added
 
     if [[ "$created" == "true" ]]; then
-        log_success "Created configuration directory: $RU_CONFIG_DIR"
-        log_success "Created repos file: $RU_CONFIG_DIR/repos.d/public.txt"
-        log_success "Created config file: $RU_CONFIG_DIR/config"
-
-        # Handle --example flag: copy example repos to public.txt
-        if [[ "$INIT_EXAMPLE" == "true" ]]; then
-            local example_file="$SCRIPT_DIR/examples/public.txt"
-            local public_file="$RU_CONFIG_DIR/repos.d/public.txt"
-            if [[ -f "$example_file" ]]; then
-                # Overwrite the template public.txt with example content
-                cp "$example_file" "$public_file"
-                log_success "Added example repos from $example_file"
-                example_added=true
-            else
-                log_warn "Example file not found: $example_file"
-            fi
-        fi
+        log_success "Initialized configuration at: $RU_CONFIG_DIR"
+        [[ "$example_added" != true ]] || log_success "Added example repos from $SCRIPT_DIR/examples/public.txt"
 
         echo "" >&2
         log_info "Next steps:"
@@ -16696,7 +16700,11 @@ cmd_add() {
     fi
 
     # Ensure config exists
-    ensure_config_exists >/dev/null
+    if ! ensure_config_exists >/dev/null; then
+        log_error "Could not initialize configuration at: $RU_CONFIG_DIR"
+        emit_command_refusal add config_init_failed 3
+        return 3
+    fi
 
     # Select repos file based on --private flag
     local repos_file

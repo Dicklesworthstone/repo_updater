@@ -196,6 +196,39 @@ test_init_example_flag() {
     log_test_pass "ru init --example adds sample repos"
 }
 
+test_init_repairs_config_without_replacing_fleet() {
+    e2e_setup
+    local config="$E2E_TEMP_DIR/partial" list="$E2E_TEMP_DIR/maintained-list" output rc=0
+    mkdir -p "$config/repos.d"
+    printf '# personal fleet\nmy-org/keep-me@release in clients' > "$list"
+    ln -s "$list" "$config/repos.d/public.txt"
+
+    output=$(RU_CONFIG_DIR="$config" "$E2E_RU_SCRIPT" --json init --example 2>/dev/null) || rc=$?
+    assert_equals '0 true false' "$rc $(jq -r '"\(.data.created) \(.data.example_added)"' <<< "$output")" \
+        "Repairing a missing config reports that existing selections were preserved"
+    assert_file_exists "$config/config" "Missing settings file is initialized"
+    assert_true "test -L '$config/repos.d/public.txt'" "Existing list link is preserved"
+    assert_true "cmp -s '$list' <(printf '# personal fleet\nmy-org/keep-me@release in clients')" \
+        "Repair preserves the exact list bytes, including its unterminated final entry"
+    e2e_cleanup
+}
+
+test_init_refuses_unusable_list_target() {
+    e2e_setup
+    local config="$E2E_TEMP_DIR/obstructed" output rc=0
+    mkdir -p "$config/repos.d/public.txt"
+    output=$(RU_CONFIG_DIR="$config" "$E2E_RU_SCRIPT" --json init --example 2>/dev/null) || rc=$?
+    assert_equals '3 config_init_failed 3' \
+        "$rc $(jq -r '"\(.data.error.reason) \(._meta.exit_code)"' <<< "$output")" \
+        "Init reports a system error when a directory occupies the list path"
+    assert_equals '' "$(ls -A "$config/repos.d/public.txt")" "An obstructing directory receives no example files"
+    rc=0
+    output=$(RU_CONFIG_DIR="$config" "$E2E_RU_SCRIPT" --json add owner/repo 2>/dev/null) || rc=$?
+    assert_equals '3 config_init_failed' "$rc $(jq -r '.data.error.reason' <<< "$output")" \
+        "Add also propagates the initialization failure"
+    e2e_cleanup
+}
+
 #==============================================================================
 # Run Tests
 #==============================================================================
@@ -211,6 +244,8 @@ run_test test_init_creates_state_dirs
 run_test test_init_output_shows_next_steps
 run_test test_init_respects_xdg_config_home
 run_test test_init_example_flag
+run_test test_init_repairs_config_without_replacing_fleet
+run_test test_init_refuses_unusable_list_target
 
 print_results
 exit "$(get_exit_code)"
