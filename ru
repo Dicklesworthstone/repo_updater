@@ -18162,6 +18162,51 @@ _prune_git() {
     )
 }
 
+# Emit the storage paths that other checkouts in the fleet need at their
+# current locations. Git enumerates alternate object databases recursively,
+# including relative entries and reference clones of reference clones.
+_prune_storage_paths() {
+    local checkout objects common listing line
+    local -A inspected=()
+    for checkout in "$@"; do
+        [[ -e "$checkout/.git" || -L "$checkout/.git" ]] || continue
+        [[ -z "${inspected[$checkout]:-}" ]] || continue
+        inspected["$checkout"]=1
+        objects="$checkout/.git/objects"
+        if [[ ! -d "$checkout/.git" || -L "$checkout/.git" || -e "$checkout/.git/commondir" ]]; then
+            if ! common=$(_prune_git "$checkout" rev-parse --path-format=absolute --git-common-dir && printf .); then
+                log_error "Cannot locate the Git storage for $checkout"
+                return 1
+            fi
+            common=${common%$'\n.'}
+            [[ -d "$common/objects" ]] || return 1
+            (cd -P -- "$common" && printf '%s\0' "$PWD") || return 1
+            objects="$common/objects"
+        fi
+        if [[ -L "$objects" ]]; then
+            [[ -d "$objects" ]] || return 1
+            (cd -P -- "$objects" && printf '%s\0' "$PWD") || return 1
+        fi
+        [[ -e "$objects/info/alternates" || -L "$objects/info/alternates" ]] || continue
+        if [[ ! -f "$objects/info/alternates" || ! -r "$objects/info/alternates" ]] ||
+           ! listing=$(_prune_git "$checkout" -c core.quotePath=false count-objects -v 2>&1); then
+            log_error "Cannot inspect alternate object databases for $checkout"
+            return 1
+        fi
+        while IFS= read -r line; do
+            if [[ "$line" == 'alternate: /'* && -d "${line#alternate: }" ]]; then
+                printf '%s\0' "${line#alternate: }"
+            elif [[ ! "$line" =~ ^[a-z-]+:\ [0-9]+$ ]]; then
+                # Missing alternates can produce a diagnostic and exit zero.
+                # A quoted or unreadable path cannot establish independence.
+                log_error "Git returned an unresolved object database for $checkout"
+                return 1
+            fi
+        done < <(printf '%s\n' "$listing")
+    done
+    printf '\0'
+}
+
 # Inspect an orphan clone before prune archives or deletes it. Prints one
 # tab-separated line per finding:
 #   origin <key>    a comparison key (_prune_url_key) of its origin URL
@@ -18692,25 +18737,42 @@ cmd_prune() {
         return 3
     fi
 
+    # A checkout can borrow objects from an otherwise unconfigured clone.
+    # Treat that storage like a configured path: moving it is just as harmful
+    # as deleting it. Include discovered orphans because some will be kept.
+    local -a protected_paths=(${configured_list[@]+"${configured_list[@]}"})
+    local storage_path storage_complete=false
+    if (( ${#candidates[@]} > 0 )); then
+        while IFS= read -r -d '' storage_path; do
+            if [[ -z "$storage_path" ]]; then storage_complete=true; break; fi
+            protected_paths+=("$storage_path")
+        done < <(_prune_storage_paths ${configured_list[@]+"${configured_list[@]}"} "${candidates[@]}")
+        if [[ "$storage_complete" != true ]]; then
+            log_error "Cannot determine which Git object stores the fleet requires"
+            emit_prune_result 3 repository_storage_scan_failed
+            return 3
+        fi
+    fi
+
     # Compare physical, case-folded paths (see _prune_path_keys), not raw
     # strings: the same directory can be spelled differently on each side.
     local -a configured_keys=() candidate_keys=()
     local -A configured_key_set=()
     local key
-    if [[ ${#configured_list[@]} -gt 0 ]]; then
+    if [[ ${#protected_paths[@]} -gt 0 ]]; then
         while IFS= read -r -d '' key; do
             # No physical key (unreadable folder): fall back to the spelled path
-            [[ -z "$key" ]] && key="${configured_list[${#configured_keys[@]}],,}"
+            [[ -z "$key" ]] && key="${protected_paths[${#configured_keys[@]}],,}"
             configured_keys+=("$key")
             configured_key_set["$key"]=1
-        done < <(printf '%s\0' "${configured_list[@]}" | _prune_path_keys)
+        done < <(printf '%s\0' "${protected_paths[@]}" | _prune_path_keys)
     fi
     if [[ ${#candidates[@]} -gt 0 ]]; then
         while IFS= read -r -d '' key; do
             candidate_keys+=("$key")
         done < <(printf '%s\0' "${candidates[@]}" | _prune_path_keys)
     fi
-    if (( ${#configured_keys[@]} != ${#configured_list[@]} || ${#candidate_keys[@]} != ${#candidates[@]} )); then
+    if (( ${#configured_keys[@]} != ${#protected_paths[@]} || ${#candidate_keys[@]} != ${#candidates[@]} )); then
         log_error "Could not compare every configured path and repository"
         emit_prune_result 3 path_comparison_failed
         return 3
@@ -18740,7 +18802,7 @@ cmd_prune() {
                 break
             fi
             if [[ "$cfg_key" == "$key"/* ]]; then
-                log_warn "Not treating $repo_path as an orphan: it contains configured repo ${configured_list[$j]}"
+                log_warn "Not treating $repo_path as an orphan: it contains a path required by the fleet: ${protected_paths[$j]}"
                 skip="true"
                 break
             fi
@@ -18760,7 +18822,7 @@ cmd_prune() {
     local projects_root="${PROJECTS_DIR%/}" anc
     local -a id_paths=()
     local -A id_seen=()
-    for cfg_path in ${configured_list[@]+"${configured_list[@]}"} ${maybe_orphans[@]+"${maybe_orphans[@]}"}; do
+    for cfg_path in ${protected_paths[@]+"${protected_paths[@]}"} ${maybe_orphans[@]+"${maybe_orphans[@]}"}; do
         anc="$cfg_path"
         while [[ "$anc" == "$projects_root"/* ]]; do
             if [[ -z "${id_seen[$anc]:-}" && -e "$anc" ]]; then
@@ -18780,7 +18842,7 @@ cmd_prune() {
             for i in "${!id_paths[@]}"; do
                 id_of["${id_paths[$i]}"]="${id_list[$i]}"
             done
-            for cfg_path in ${configured_list[@]+"${configured_list[@]}"}; do
+            for cfg_path in ${protected_paths[@]+"${protected_paths[@]}"}; do
                 [[ -n "${id_of[$cfg_path]:-}" ]] && cfg_ids["${id_of[$cfg_path]}"]=1
                 anc="$cfg_path"
                 while [[ "$anc" == "$projects_root"/* ]]; do
@@ -18809,7 +18871,7 @@ cmd_prune() {
                 done
             fi
         else
-            for cfg_path in ${configured_list[@]+"${configured_list[@]}"}; do
+            for cfg_path in ${protected_paths[@]+"${protected_paths[@]}"}; do
                 anc="$cfg_path"
                 while [[ "$anc" == "$projects_root"/* ]]; do
                     if [[ "$anc" -ef "$repo_path" ]]; then

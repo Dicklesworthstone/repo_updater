@@ -993,6 +993,35 @@ test_prune_keeps_clone_left_by_as_rename() {
     unset RU_LAYOUT
 }
 
+test_prune_protects_borrowed_object_stores() {
+    setup_initialized_env
+    printf '%s\n' 'owner/borrower' >> "$XDG_CONFIG_HOME/ru/repos.d/public.txt"
+    create_pushed_orphan 'old source'
+    local source="$RU_PROJECTS_DIR/old source" borrower="$RU_PROJECTS_DIR/borrower" middle="$E2E_TEMP_DIR/shared hop"
+    local output mode ordinary
+    prune_git clone --quiet --shared "$source" "$middle" || return 1
+    prune_git clone --quiet --shared "$middle" "$borrower" || return 1
+    for mode in --archive --delete; do
+        ordinary="ordinary-${mode#--}"
+        create_pushed_orphan "$ordinary" || return 1
+        output=$("$E2E_RU_SCRIPT" --non-interactive --json prune "$mode" --force) || return 1
+        assert_success "Only the independent orphan is processed by $mode" jq -e --arg path "$RU_PROJECTS_DIR/$ordinary" \
+            '.data.total == 1 and .data.completed == 1 and .data.operations[0].path == $path' <<< "$output"
+        assert_dir_exists "$source/.git" "The indirect lender is kept by $mode"
+        assert_equals "hello" "$(prune_git -C "$borrower" show HEAD:README)" "Configured clone can still load its borrowed blob"
+    done
+    printf '%s\n' "$E2E_TEMP_DIR/missing-objects" >> "$borrower/.git/objects/info/alternates"
+    create_pushed_orphan 'unfinished'
+    local rc=0
+    output=$("$E2E_RU_SCRIPT" --non-interactive --json prune --delete --force) || rc=$?
+    assert_equals 3 "$rc" "An incomplete object-store inventory blocks mutation"
+    assert_success "Structured output identifies failed storage inspection" jq -e \
+        '.data.error.reason == "repository_storage_scan_failed" and .data.inventory_complete == false and .data.operations == []' <<< "$output"
+    assert_dir_exists "$RU_PROJECTS_DIR/unfinished" "No orphan is touched on inspection failure"
+    e2e_cleanup
+    unset RU_LAYOUT
+}
+
 test_prune_delete_ignores_tags_on_commits_off_branches() {
     setup_initialized_env
     configure_placeholder_repo
@@ -1373,6 +1402,7 @@ run_test test_prune_archive_preserves_linked_worktrees
 run_test test_prune_keeps_clone_of_configured_repo_at_old_path
 run_test test_prune_keeps_clone_left_by_as_rename
 run_test test_prune_json_reports_unsaved_work
+run_test test_prune_protects_borrowed_object_stores
 run_test test_prune_delete_ignores_tags_on_commits_off_branches
 run_test test_prune_preserves_reflog_only_history
 run_test test_prune_archive_keeps_orphan_with_unreadable_config
