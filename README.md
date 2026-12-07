@@ -3173,9 +3173,15 @@ queries the indexes configured for `python3 -m pip`. It compares PEP 440
 versions for the active interpreter and platform without installing packages.
 Activate the project’s `.venv` first if it has one. If any index is unavailable,
 the scan returns a failure for the project.
+RU evaluates PEP 508 environment markers for the active interpreter and platform.
+For example, `colorama==0.4.6; sys_platform == "win32"` is scanned on Windows.
+A pin such as `requests[socks]==2.32.3` keeps its requested extras when its
+version changes. Candidate verification preserves the marker, extras, and all
+inactive declarations, and checks that the installed package provides each
+requested extra.
 Epoch and major-release increases are included with `--major`. Constraints,
-includes, hashes, extras, markers, ranges, direct URLs, competing manifests, and
-conflicting pins need a project-specific scan. Automatic updates support the
+includes, hashes, ranges, direct URLs, competing manifests, and conflicting
+active pins need a project-specific scan. Automatic updates support the
 same standalone exact pins with pip 23.0 or newer and Python virtual environment
 support. Each candidate installs into a fresh environment owned by RU. Host
 tests use that environment through `PATH`, `VIRTUAL_ENV` and Python module

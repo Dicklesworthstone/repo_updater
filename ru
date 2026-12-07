@@ -1513,7 +1513,7 @@ def manifest(target=""):
                      "poetry.lock", "uv.lock", "pylock.toml", "requirements.in"):
         if os.path.lexists(repo / filename):
             fail("Cannot establish standalone requirements.txt ownership beside " + filename)
-    pins, stable = {}, []
+    pins, stable, extras = {}, [], {}
     for line_number, raw in enumerate(path.read_bytes().decode("utf-8").splitlines(keepends=True), 1):
         line = re.sub(r"(^|\s+)#.*$", "", raw.lstrip("\ufeff")).strip()
         if not line:
@@ -1522,16 +1522,23 @@ def manifest(target=""):
         try:
             requirement = Requirement(line)
             specs = list(requirement.specifier)
-            if (len(specs) != 1 or specs[0].operator != "==" or requirement.marker
-                    or requirement.extras or requirement.url or "*" in specs[0].version):
+            if (len(specs) != 1 or specs[0].operator != "==" or requirement.url
+                    or "*" in specs[0].version):
                 raise ValueError()
+            # Match pip evaluation of a top-level requirement. Keep inactive
+            # declarations byte-for-byte, even when they pin the target name.
+            if requirement.marker and not requirement.marker.evaluate({"extra": ""}):
+                stable.append(raw)
+                continue
             name = canonicalize_name(requirement.name)
             version = str(Version(specs[0].version))
             if name in pins and Version(pins[name]) != Version(version):
                 raise ValueError()
             pins[name] = version
+            if requirement.extras:
+                extras.setdefault(name, set()).update(map(canonicalize_name, requirement.extras))
             if name == target:
-                match = re.match(r"^(\ufeff?\s*[A-Za-z0-9][A-Za-z0-9._-]*\s*==\s*)([^\s#]+)", raw)
+                match = re.match(r"^(\ufeff?\s*[A-Za-z0-9][A-Za-z0-9._-]*\s*(?:\[[^\]]*\]\s*)?==\s*)([^\s#;]+)", raw)
                 if match is None or Version(match[2]) != Version(version):
                     raise ValueError()
                 stable.append({"prefix": match[1], "suffix": raw[match.end(2):]})
@@ -1541,7 +1548,7 @@ def manifest(target=""):
             fail("Expected exact name==version pins throughout requirements.txt (line {})".format(line_number))
     if target and target not in pins:
         fail("The requested name is not a direct requirements pin")
-    return pins, stable
+    return pins, stable, extras
 
 def active_project():
     project_env = repo / ".venv"
@@ -1609,7 +1616,7 @@ def pip_environment(context, directory):
     environment["PATH"] = str(directory / "bin") + os.pathsep + environment.get("PATH", "")
     return environment
 
-def inspect(command, environment, directory):
+def inspect(command, environment, directory, extras=None):
     output = subprocess.run(command + ["inspect", "--local"], env=environment, check=True,
                             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True).stdout
     data = json.loads(output)
@@ -1621,13 +1628,17 @@ def inspect(command, environment, directory):
         if directory not in location.parents:
             fail("Installed Python metadata is outside the owned virtual environment")
         name = canonicalize_name(package["metadata"]["name"])
+        if extras and name in extras:
+            provided = set(map(canonicalize_name, package["metadata"].get("provides_extra", [])))
+            if not extras[name] <= provided:
+                fail("The installed distribution does not provide every requested extra for " + name)
         if name in packages:
             fail("Ambiguous installed Python distribution " + name)
         packages[name] = str(Version(package["metadata"]["version"]))
     return packages
 
 try:
-    pins, stable = manifest(sys.argv[3] if mode == "snapshot" else "")
+    pins, stable, extras = manifest(sys.argv[3] if mode == "snapshot" else "")
     if mode == "manifest":
         active_project()
         print(json.dumps(pins))
@@ -1704,7 +1715,7 @@ try:
                 fail("The pip install report does not resolve every requested direct pin")
             expected = json.loads((directory / "ru-seed.json").read_text(encoding="utf-8"))
             expected.update({name: package["version"] for name, package in resolved.items()})
-            if inspect(command, environment, directory) != expected:
+            if inspect(command, environment, directory, extras) != expected:
                 fail("Installed Python distributions differ from the verified pip report")
             name = sys.argv[5]
 

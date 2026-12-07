@@ -654,7 +654,27 @@ test_dep_evidence_python_pins() {
     after=$(dep_update_snapshot "$repo" "$request") || return 1
     rc=0; result=$(dep_update_verify "$before" "$after" "$request") || rc=$?
     assert_not_equals 0 "$rc" 'Changing a second direct Python pin is refused'
-    for bad in 'demo-pkg>=1.0.0' 'demo-pkg[extra]==1.0.0' 'demo-pkg==1.0.0; python_version>="3.8"' '-e git+https://example.invalid/repo' '-r other.txt'; do
+    local active='Demo_Pkg[feature]==1.0.0; python_version >= "3"' inactive='demo-pkg==0.5; python_version < "3"'
+    printf '%s\n' "$active" "$inactive" > "$repo/requirements.txt"
+    before=$(dep_update_snapshot "$repo" "$request") || return 1
+    active=${active/1.0.0/1.1.0}
+    printf '%s\n' "$active" "$inactive" > "$repo/requirements.txt"
+    after=$(dep_update_snapshot "$repo" "$request") || return 1
+    assert_success 'An active pin can advance while preserving extras and markers' dep_update_verify "$before" "$after" "$request"
+    local bad_active bad_inactive
+    for bad in extra marker inactive; do
+        bad_active=$active; bad_inactive=$inactive
+        case "$bad" in
+            extra) bad_active=${active/feature/other} ;;
+            marker) bad_active=${active/>=/!=} ;;
+            inactive) bad_inactive=${inactive/0.5/0.6} ;;
+        esac
+        printf '%s\n' "$bad_active" "$bad_inactive" > "$repo/requirements.txt"
+        after=$(dep_update_snapshot "$repo" "$request") || return 1
+        rc=0; result=$(dep_update_verify "$before" "$after" "$request") || rc=$?
+        assert_not_equals 0 "$rc" "Changing the $bad declaration is refused"
+    done
+    for bad in 'demo-pkg>=1.0.0' 'demo-pkg[extra]>=1.0.0' 'demo-pkg==1.0.0; invalid_marker>="3.8"' '-e git+https://example.invalid/repo' '-r other.txt'; do
         printf '%s\n' "$bad" > "$repo/requirements.txt"
         rc=0; result=$(dep_update_snapshot "$repo" "$request") || rc=$?
         assert_not_equals 0 "$rc" "Unsupported Python requirement is refused: $bad"

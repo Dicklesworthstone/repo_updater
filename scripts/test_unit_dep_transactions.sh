@@ -1229,8 +1229,8 @@ import zipfile
 directory = Path(sys.argv[1])
 directory.mkdir()
 for name, version, dependencies in [
-    ("ru-fixture-alpha", "1.0.0", ["ru-fixture-leaf==1.0.0"]),
-    ("ru-fixture-alpha", "1.1.0", ["ru-fixture-leaf==1.0.0"]),
+    ("ru-fixture-alpha", "1.0.0", ['ru-fixture-leaf==1.0.0; extra == "feature"']),
+    ("ru-fixture-alpha", "1.1.0", ['ru-fixture-leaf==1.0.0; extra == "feature"']),
     ("ru-fixture-aux", "0.5.0", []),
     ("ru-fixture-leaf", "1.0.0", []),
 ]:
@@ -1239,6 +1239,7 @@ for name, version, dependencies in [
     files = {
         module + "/__init__.py": ('__version__ = "' + version + '"\n').encode(),
         metadata + "/METADATA": ("Metadata-Version: 2.1\nName: " + name + "\nVersion: " + version + "\n"
+            + ("Provides-Extra: feature\n" if dependencies else "")
             + "".join("Requires-Dist: " + item + "\n" for item in dependencies)).encode(),
         metadata + "/WHEEL": b"Wheel-Version: 1.0\nGenerator: ru-native-fixture\nRoot-Is-Purelib: true\nTag: py3-none-any\n",
     }
@@ -1267,7 +1268,7 @@ tx_native_pip_case() {
     printf 'Retained native pip fixture %s: %s\n' "$mode" "$root" >&2
     tx_python_wheels "$repo/wheelhouse" || return 1
     printf '\n.venv/\nwheelhouse/\n__pycache__/\n' >> "$repo/.gitignore"
-    printf '# Pinned direct requirements\nru-fixture-alpha==1.0.0  # keep this comment\nru-fixture-aux==0.5.0\n' > "$repo/requirements.txt"
+    printf '# Pinned direct requirements\nru-fixture-alpha[feature]==1.0.0; python_version >= "3"  # keep this comment\nru-fixture-alpha==0.1.0; python_version < "3"\nru-fixture-aux==0.5.0\n' > "$repo/requirements.txt"
     if [[ "$mode" == python-success ]]; then
         python3 -I - "$repo/requirements.txt" <<'PY'
 from pathlib import Path
@@ -1319,7 +1320,7 @@ python3 -I - "$repo/requirements.txt" <<'PY'
 from pathlib import Path
 import sys
 path = Path(sys.argv[1])
-path.write_text(path.read_text().replace("ru-fixture-alpha==1.0.0", "ru-fixture-alpha==1.1.0"))
+path.write_text(path.read_text().replace("ru-fixture-alpha[feature]==1.0.0", "ru-fixture-alpha[feature]==1.1.0"))
 PY
 git -C "$repo" add requirements.txt || exit 2
 git -C "$repo" commit -qm 'Update the selected Python pin' || exit 2
