@@ -265,6 +265,35 @@ test_status_shows_dirty() {
 # Tests: Multi-Repo Status
 #==============================================================================
 
+test_status_inspects_submodules_and_reports_unreadable_indexes() {
+    setup_status_env
+    init_test_config
+    local remote repo sub_remote output rc=0
+    remote=$(create_remote_repo status-inspection)
+    repo=$(clone_to_projects "$remote" status-inspection)
+    sub_remote=$(create_remote_repo status-child)
+    git -c protocol.file.allow=always -C "$repo" submodule add --quiet "$sub_remote" nested || return 1
+    git -C "$repo" commit -qm "Add submodule" || return 1
+    git -C "$repo" config submodule.nested.ignore all
+    printf 'uncommitted work\n' > "$repo/nested/new-file"
+    add_repo_to_config status-inspection
+    output=$("$E2E_RU_SCRIPT" status --no-fetch --json --non-interactive) || rc=$?
+    assert_equals 0 "$rc" "A readable checkout with a dirty submodule is classified"
+    assert_equals '["ahead",true]' "$(jq -c '.data.repos[0] | [.status,.dirty]' <<< "$output")" \
+        "Configured ignore rules cannot conceal work inside a submodule"
+
+    mv "$repo/.git/index" "$E2E_TEMP_DIR/original-index"
+    printf 'unreadable index\n' > "$repo/.git/index"
+    rc=0
+    output=$("$E2E_RU_SCRIPT" status --no-fetch --json --non-interactive 2> "$E2E_LOG_DIR/unreadable-index.stderr") || rc=$?
+    assert_equals 1 "$rc" "A failed worktree inspection fails the status command"
+    assert_equals '["inspection_failed",null,-1,-1]' \
+        "$(jq -c '.data.repos[0] | [.status,.dirty,.ahead,.behind]' <<< "$output")" "Unreadable index has no invented state"
+    assert_equals 'unreadable index' "$(cat "$repo/.git/index")" "Read-only status preserves the unreadable index"
+    e2e_preserve_on_failure
+    e2e_cleanup
+}
+
 test_status_multiple_repos() {
     setup_status_env
 
@@ -618,6 +647,7 @@ run_test test_status_shows_behind
 run_test test_status_shows_ahead
 run_test test_status_shows_diverged
 run_test test_status_shows_dirty
+run_test test_status_inspects_submodules_and_reports_unreadable_indexes
 run_test test_status_multiple_repos
 run_test test_status_uses_only_the_configured_checkout
 run_test test_status_checks_configured_branch_and_tag

@@ -622,6 +622,40 @@ test_remote_mismatch_detection() {
 # Tests: Resume/Restart Functionality
 #==============================================================================
 
+test_invalid_configured_requests_remain_visible_on_resume() {
+    setup_edge_case_env
+    local lists="$XDG_CONFIG_HOME/ru/repos.d" state="$XDG_STATE_HOME/ru/sync_state.json"
+    local invalid='bad repo "quoted"' json="$E2E_TEMP_DIR/result.json" rc=0 command
+    mkdir -p "$lists"
+    printf '%s\n' '-n' "$invalid" > "$lists/public.txt"
+    for command in sync status; do
+        rc=0
+        "$E2E_RU_SCRIPT" "$command" --no-fetch --json > "$json" || rc=$?
+        assert_equals 2 "$rc" "$command rejects a list containing only malformed requests"
+        assert_equals '2:2' "$(jq -r '[._meta.exit_code, (.data.repos | length)] | join(":")' "$json")" "$command reports both invalid rows and the process exit code"
+        assert_equals '-n' "$(jq -r '.data.repos[0] | .name // .repo' "$json")" "$command retains an option-like line literally"
+        assert_equals "$invalid" "$(jq -r '.data.repos[1] | .name // .repo' "$json")" "$command retains the quoted invalid specification"
+        assert_equals 2 "$(jq '[.data.repos[] | select(.status == "invalid" and .path == "")] | length' "$json")" "$command does not assign a destination to invalid input"
+    done
+    printf '%s\n' demo/valid "$invalid" > "$lists/public.txt"
+    rc=0
+    "$E2E_RU_SCRIPT" sync -j2 --pull-only --json > "$json" || rc=$?
+    assert_equals 2 "$rc" "A malformed request does not prevent independent work"
+    assert_equals '2:1:1' "$(jq -r '.data.summary | [.total,.conflicts,.skipped] | join(":")' "$json")" "Summary counts invalid and valid requests exactly once"
+    assert_equals '1:0' "$(jq -r '[(.completed|length),(.pending|length)] | join(":")' "$state")" "Only the valid request can receive a completion receipt"
+    rc=0
+    "$E2E_RU_SCRIPT" sync --resume --pull-only --json > "$json" || rc=$?
+    assert_equals 2 "$rc" "Resume cannot turn malformed input into success"
+    assert_equals invalid "$(jq -r '.data.repos | map(.status) | join(",")' "$json")" "Resume keeps the invalid result and honors the valid completion"
+    printf '%s\n' demo/valid > "$lists/public.txt"
+    rc=0
+    "$E2E_RU_SCRIPT" sync --resume --pull-only --json > "$json" || rc=$?
+    assert_equals 0 "$rc" "Correcting the list allows resume to finish"
+    assert_equals 1 "$(jq '.data.summary.total' "$json")" "Changing the invalid list rechecks the valid destination"
+    assert_false "[[ -e '$state' ]]" "Successful resume retires the incomplete checkpoint"
+    e2e_cleanup
+}
+
 test_interrupted_sync_exits_code_5() {
     setup_edge_case_env
 
@@ -797,6 +831,7 @@ run_test test_remote_url_can_be_checked
 run_test test_remote_mismatch_detection
 
 # Resume/restart tests
+run_test test_invalid_configured_requests_remain_visible_on_resume
 run_test test_interrupted_sync_exits_code_5
 run_test test_restart_clears_state
 run_test test_resume_option_recognized

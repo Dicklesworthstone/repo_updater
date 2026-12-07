@@ -13448,7 +13448,7 @@ load_repo_list() {
         # Skip if empty after trimming
         [[ -z "$line" ]] && continue
 
-        echo "$line"
+        printf '%s\n' "$line"
     done < "$file"
 }
 
@@ -13651,22 +13651,28 @@ sync_destination_key() {
 # Input: lines of repo specs (stdin)
 # Output: unique repo specs (first occurrence wins), or three caller arrays:
 # selected specs, conflicting specs, and the selected spec for each conflict.
+# A fourth array receives invalid configured lines for per-request reporting.
 # Conflicting identities/pins must remain visible to sync/status after dedupe.
 dedupe_repos() {
     local physical=false
     if [[ "${1:-}" == --physical ]]; then physical=true; shift; fi
-    if [[ $# -ne 0 && $# -ne 3 ]]; then return 1; fi
+    if [[ $# -ne 0 && $# -ne 3 && $# -ne 4 ]]; then return 1; fi
     local _dr_output spec
-    for _dr_output; do _is_valid_var_name "$_dr_output" || return 1; done
-    if [[ $# -eq 3 && ( "$1" == "$2" || "$1" == "$3" || "$2" == "$3" ) ]]; then return 1; fi
+    local -A _dr_outputs=()
+    for _dr_output; do
+        _is_valid_var_name "$_dr_output" || return 1
+        [[ -z "${_dr_outputs[$_dr_output]:-}" ]] || return 1
+        _dr_outputs[$_dr_output]=1
+    done
     local -A _dr_seen_paths=() _dr_path_ids=() _dr_path_refs=() _dr_seen_ids=() _dr_physical_paths=()
-    local -a _dr_selected=() _dr_conflicts=() _dr_winners=()
+    local -a _dr_selected=() _dr_conflicts=() _dr_winners=() _dr_invalid=()
 
     while IFS= read -r spec; do
         [[ -n "$spec" ]] || continue
         local url branch local_name path repo_id
         if ! resolve_repo_spec "$spec" "$PROJECTS_DIR" "$LAYOUT" url branch local_name path repo_id; then
             log_warn "Skipping invalid repo spec: $spec"
+            if [[ $# -eq 4 ]]; then _dr_invalid+=("$spec"); fi
             continue
         fi
 
@@ -13705,10 +13711,11 @@ dedupe_repos() {
         fi
     done
 
-    if [[ $# -eq 3 ]]; then
+    if [[ $# -ge 3 ]]; then
         _set_out_array "$1" "${_dr_selected[@]+"${_dr_selected[@]}"}" &&
             _set_out_array "$2" "${_dr_conflicts[@]+"${_dr_conflicts[@]}"}" &&
-            _set_out_array "$3" "${_dr_winners[@]+"${_dr_winners[@]}"}"
+            _set_out_array "$3" "${_dr_winners[@]+"${_dr_winners[@]}"}" || return 1
+        if [[ $# -eq 4 ]]; then _set_out_array "$4" "${_dr_invalid[@]+"${_dr_invalid[@]}"}"; fi
     elif [[ ${#_dr_selected[@]} -gt 0 ]]; then
         printf '%s\n' "${_dr_selected[@]}"
     fi
@@ -14018,20 +14025,26 @@ get_repo_status() {
         fi
     fi
 
-    # Check dirty status using plumbing (no status parsing)
-    local dirty="false"
-    if repo_is_dirty "$repo_path"; then
-        dirty="true"
-    fi
-
     # Use the full branch ref for pin identity: --short can return heads/name
     # when a tag shares the branch name.
     local branch current_ref
     current_ref=$(git -C "$repo_path" symbolic-ref --quiet HEAD 2>/dev/null) || current_ref=""
     branch="${current_ref#refs/heads/}"
 
+    # One porcelain query covers index, worktree, untracked paths and dirty
+    # submodules. A failed inspection cannot establish that the tree is clean.
+    local changes dirty=null
+    if changes=$(GIT_OPTIONAL_LOCKS=0 git -c core.fsmonitor=false -C "$repo_path" status \
+            --porcelain=v1 --untracked-files=normal --ignore-submodules=none); then
+        dirty=false
+        [[ -z "$changes" ]] || dirty=true
+    fi
     if [[ "$freshness" == failed ]]; then
         echo "STATUS=fetch_failed AHEAD=-1 BEHIND=-1 DIRTY=$dirty FRESHNESS=failed BRANCH=$branch"
+        return 1
+    fi
+    if [[ "$dirty" == null ]]; then
+        echo "STATUS=inspection_failed AHEAD=-1 BEHIND=-1 DIRTY=null FRESHNESS=$freshness BRANCH=$branch"
         return 1
     fi
 
@@ -14059,14 +14072,13 @@ get_repo_status() {
     fi
 
     # Get ahead/behind counts using plumbing (deterministic, locale-independent)
-    local ahead=0 behind=0 output
-    if ! output=$(git -C "$repo_path" rev-list --left-right --count "HEAD...$comparison_ref" 2>/dev/null); then
-        # If rev-list fails (e.g. unrelated histories), use -1 to indicate unknown
-        # (must be numeric for JSON output compatibility, ? would break printf %d)
-        echo "STATUS=diverged AHEAD=-1 BEHIND=-1 DIRTY=$dirty FRESHNESS=$freshness BRANCH=$branch"
-        return 0
+    local ahead behind output
+    if ! output=$(git -C "$repo_path" rev-list --left-right --count "HEAD...$comparison_ref" --) ||
+       [[ ! "$output" =~ ^([0-9]+)[[:space:]]+([0-9]+)$ ]]; then
+        echo "STATUS=inspection_failed AHEAD=-1 BEHIND=-1 DIRTY=$dirty FRESHNESS=$freshness BRANCH=$branch"
+        return 1
     fi
-    run_with_input "$output" read -r ahead behind
+    ahead=${BASH_REMATCH[1]} behind=${BASH_REMATCH[2]}
 
     # Determine status based on ahead/behind
     local status
@@ -16093,12 +16105,20 @@ cmd_sync() {
 
     # Load all repos from config (checks all .txt files in repos.d/)
     local repo_spec
-    local -a repos=() collision_specs=() collision_winners=()
-    if ! get_all_repos --physical repos collision_specs collision_winners; then
+    local -a repos=() collision_specs=() collision_winners=() invalid_specs=()
+    if ! get_all_repos --physical repos collision_specs collision_winners invalid_specs; then
         log_error "Could not read configured repositories; sync was not started"
         [[ "$JSON_OUTPUT" != true ]] || emit_structured "$(build_json_envelope sync '{"error":{"reason":"config_read_failed"}}' '{"exit_code":3}')"
         return 3
     fi
+
+    for repo_spec in "${invalid_specs[@]+"${invalid_specs[@]}"}"; do
+        if ! write_result "$repo_spec" skip invalid 0 "invalid repo spec" ""; then
+            log_error "Cannot record invalid repository specification"
+            [[ "$JSON_OUTPUT" != true ]] || emit_structured "$(build_json_envelope sync '{"error":{"reason":"invalid_report_failed"}}' '{"exit_code":3}')"
+            return 3
+        fi
+    done
 
     # A losing specification must never become a worker or a completed path.
     # Report it on every run, including resumes that already finished its winner.
@@ -16117,7 +16137,7 @@ cmd_sync() {
     done
 
     # No arguments - check for configured repos
-    if [[ ${#repos[@]} -eq 0 ]]; then
+    if [[ ${#repos[@]} -eq 0 && ${#invalid_specs[@]} -eq 0 ]]; then
         log_info "No repositories configured yet."
         echo "" >&2
         log_info "To add repos:"
@@ -16154,6 +16174,9 @@ cmd_sync() {
         printf '%s\0' "${#repos[@]}" "${repos[@]+"${repos[@]}"}" \
             "${#collision_specs[@]}" "${collision_specs[@]+"${collision_specs[@]}"}" \
             "${collision_winners[@]+"${collision_winners[@]}"}"
+        if [[ ${#invalid_specs[@]} -gt 0 ]]; then
+            printf '%s\0' "${#invalid_specs[@]}" "${invalid_specs[@]}"
+        fi
     } | cksum) || return 3
 
     # Resume support: check for interrupted sync
@@ -16345,15 +16368,15 @@ cmd_status() {
     fi
 
     # Load all repos from config (reads from all *.txt files in repos.d/)
-    local -a repos=() collision_specs=() collision_winners=()
-    if ! get_all_repos --physical repos collision_specs collision_winners; then
+    local -a repos=() collision_specs=() collision_winners=() invalid_specs=()
+    if ! get_all_repos --physical repos collision_specs collision_winners invalid_specs; then
         log_error "Could not read configured repositories; status is incomplete"
         [[ "$JSON_OUTPUT" != true ]] || emit_structured "$(build_json_envelope status '{"error":{"reason":"config_read_failed"}}' '{"exit_code":3}')"
         return 3
     fi
 
-    local total=$((${#repos[@]} + ${#collision_specs[@]}))
-    [[ ${#collision_specs[@]} -eq 0 ]] || status_exit=2
+    local total=$((${#repos[@]} + ${#collision_specs[@]} + ${#invalid_specs[@]}))
+    [[ ${#collision_specs[@]} -eq 0 && ${#invalid_specs[@]} -eq 0 ]] || status_exit=2
 
     # Check for configured repos
     if [[ "$total" -eq 0 ]]; then
@@ -16407,7 +16430,7 @@ cmd_status() {
                 status=mismatch freshness=unavailable ahead=-1 behind=-1
                 status_exit=1
             fi
-            [[ "$status" != fetch_failed ]] || status_exit=1
+            [[ "$status" != fetch_failed && "$status" != inspection_failed ]] || status_exit=1
         elif [[ -e "$local_path" ]]; then
             status=not_git
         fi
@@ -16449,6 +16472,15 @@ cmd_status() {
                 "$(json_escape "${collision_specs[collision_index]}")" "$(json_escape "${collision_winners[collision_index]}")")")
         else
             printf "%-${max_repo_len}s  %-12s %-15s %s\n" "$repo_id" collision "${branch:-default}" 'not selected' >&2
+        fi
+    done
+    for repo_spec in "${invalid_specs[@]+"${invalid_specs[@]}"}"; do
+        if [[ "$JSON_OUTPUT" == true ]]; then
+            local safe_spec
+            safe_spec=$(json_escape "$repo_spec")
+            rows+=("{\"repo\":\"$safe_spec\",\"path\":\"\",\"status\":\"invalid\",\"branch\":\"\",\"requested_ref\":\"\",\"ahead\":-1,\"behind\":-1,\"dirty\":null,\"mismatch\":false,\"freshness\":\"unavailable\",\"configured_spec\":\"$safe_spec\"}")
+        else
+            printf "%-${max_repo_len}s  %-12s %-15s %s\n" "$repo_spec" invalid '' 'invalid repo spec' >&2
         fi
     done
     if [[ "$JSON_OUTPUT" == true ]]; then
@@ -37064,15 +37096,15 @@ _robot_docs_schemas() {
               "properties": {
                 "repo": {"type": "string", "description": "Repository identifier (owner/name)"},
                 "path": {"type": "string", "description": "Local filesystem path"},
-                "status": {"type": "string", "enum": ["current", "behind", "ahead", "diverged", "missing", "not_git", "no_upstream", "fetch_failed", "pin_mismatch", "collision"], "description": "Checkout status relative to its configured pin and upstream"},
+                "status": {"type": "string", "enum": ["current", "behind", "ahead", "diverged", "missing", "not_git", "no_upstream", "fetch_failed", "inspection_failed", "pin_mismatch", "mismatch", "collision", "invalid"], "description": "Checkout status relative to its configured pin and upstream"},
                 "branch": {"type": "string", "description": "Current branch name, empty when detached"},
                 "requested_ref": {"type": "string", "description": "Configured branch or tag, empty when unpinned"},
-                "configured_spec": {"type": "string", "description": "Conflicting request skipped at a shared destination"},
+                "configured_spec": {"type": "string", "description": "Configured request rejected as invalid or conflicting"},
                 "selected_spec": {"type": "string", "description": "First configured request selected for a conflicting destination"},
                 "freshness": {"type": "string", "enum": ["cached", "fetched", "failed", "unavailable"]},
                 "ahead": {"type": "integer", "description": "Commits ahead of remote"},
                 "behind": {"type": "integer", "description": "Commits behind remote"},
-                "dirty": {"type": "boolean", "description": "Has uncommitted local changes"},
+                "dirty": {"type": ["boolean", "null"], "description": "Has uncommitted local changes, or null when Git cannot inspect the worktree"},
                 "mismatch": {"type": "boolean", "description": "Remote URL differs from config"}
               }
             }

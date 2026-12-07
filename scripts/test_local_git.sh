@@ -1221,8 +1221,9 @@ MOCK_GIT
     chmod +x "$mock_bin/git"
 
     # Run get_repo_status with mock git in PATH
-    local status_line
-    status_line=$(PATH="$mock_bin:$PATH" get_repo_status "$work_dir" "false")
+    local status_line status_rc=0
+    status_line=$(PATH="$mock_bin:$PATH" get_repo_status "$work_dir" "false") || status_rc=$?
+    assert_equals "1" "$status_rc" "A failed history comparison prevents sync from integrating unverified history"
 
     # Key assertion: AHEAD and BEHIND must be numeric (not "?")
     local ahead_val behind_val
@@ -1233,8 +1234,7 @@ MOCK_GIT
     assert_equals "-1" "$ahead_val" "AHEAD should be -1 on rev-list failure (not '?')"
     assert_equals "-1" "$behind_val" "BEHIND should be -1 on rev-list failure (not '?')"
 
-    # Also verify status is diverged (indicates rev-list failure path)
-    assert_contains "$status_line" "STATUS=diverged" "Status should be diverged on rev-list failure"
+    assert_contains "$status_line" "STATUS=inspection_failed" "Unknown history is reported as a failed inspection"
 
     # Verify these are valid for printf %d (would fail with '?')
     if printf '%d' "$ahead_val" >/dev/null 2>&1; then

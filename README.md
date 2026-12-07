@@ -940,6 +940,11 @@ JSON collision records include `configured_spec` for the skipped request and
 does not satisfy a conflicting pin during resume. Resolving the configuration
 conflict causes resume to recheck the configured destinations.
 
+Malformed lines in repository lists appear as `invalid` in sync and status
+reports. Each counts as a configuration conflict (exit 2). Valid requests
+still run. Correcting the list and running `ru sync --resume` rechecks the
+updated selection.
+
 Configured sync and status also check the directories on disk. Two names for
 one checkout, or two group directories linked to the same clone destination,
 produce a collision before workers start. Separate linked Git worktrees have
@@ -1208,6 +1213,7 @@ fi
 | `no_upstream` | — | — | No tracking branch set |
 | `pin_mismatch` | -1 | -1 | The checkout does not match the branch or tag in the repo spec |
 | `fetch_failed` | -1 | -1 | The fetch failed or the remote no longer confirms the tracked branch or pinned tag. Status exits 1. |
+| `inspection_failed` | -1 | -1 | Git could not inspect the working tree or compare commit history. Status exits 1. An unreadable working tree has `dirty: null` in JSON. |
 | `mismatch` | -1 | -1 | The checkout's origin differs from the configured repository. Status skips the requested fetch and exits 1. |
 
 For a pinned repository, `ru status --json` includes `requested_ref` beside the checked-out `branch`. During a fetch, ru verifies that origin still advertises the exact installed tag object, including its annotation. A removed or replaced tag makes status and sync fail while preserving the local tag and checkout. With `--no-fetch`, a detached checkout at the locally pinned tag reports `current` with `freshness: "cached"`.
