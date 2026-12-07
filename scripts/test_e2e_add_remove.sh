@@ -664,6 +664,29 @@ test_checkout_configuration_refuses_invalid_and_colliding_specs() {
     e2e_cleanup
 }
 
+test_import_preserves_clone_transport() {
+    e2e_setup
+    "$E2E_RU_SCRIPT" init >/dev/null 2>&1
+    local input="$E2E_TEMP_DIR/urls" list="$XDG_CONFIG_HOME/ru/repos.d/private.txt" rc=0
+    local url='git@fleet.example:team/project.git' remote="$E2E_TEMP_DIR/remote.git"
+    git init -q --bare --initial-branch=main "$remote"
+    git -c user.name=Fixture -c user.email=fixture@example.test -C "$remote" update-ref refs/heads/main \
+        "$(printf 'initial\n' | git -c user.name=Fixture -c user.email=fixture@example.test -C "$remote" commit-tree "$(git -C "$remote" mktree </dev/null)")"
+    printf '%s\n' "$url" > "$input"
+    "$E2E_RU_SCRIPT" import --private "$input" >/dev/null 2>&1 || rc=$?
+    assert_equals 0 "$rc" 'An SSH repository imports successfully'
+    assert_file_contains "$list" "$url" 'Import retains the explicit clone URL'
+    GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0="url.file://$remote.insteadOf" GIT_CONFIG_VALUE_0="$url" \
+        GIT_ALLOW_PROTOCOL=file "$E2E_RU_SCRIPT" sync --non-interactive >/dev/null 2>&1 || rc=$?
+    assert_equals 0 "$rc" 'Sync clones using the imported transport'
+    assert_equals "$(git -C "$remote" rev-parse HEAD)" "$(git -C "$RU_PROJECTS_DIR/project" rev-parse HEAD)" 'The imported clone contains the expected commit'
+    printf '%s\n' 'http://example:password@forge.example/team/internal.git' 'ssh://employee@forge.example/team/other' > "$input"
+    "$E2E_RU_SCRIPT" import --private "$input" >/dev/null 2>&1
+    assert_file_contains "$list" 'http://forge.example/team/internal.git' 'HTTP transport is preserved without credentials'
+    assert_file_contains "$list" 'ssh://employee@forge.example/team/other' 'SSH username is preserved on the default port'
+    e2e_cleanup
+}
+
 test_import_preserves_distinct_checkout_selections() {
     e2e_setup
     "$E2E_RU_SCRIPT" init >/dev/null 2>&1
@@ -730,6 +753,7 @@ run_test test_add_duplicate_repo
 run_test test_named_checkout_configuration_round_trip
 run_test test_checkout_configuration_refuses_invalid_and_colliding_specs
 run_test test_import_preserves_distinct_checkout_selections
+run_test test_import_preserves_clone_transport
 run_test test_add_invalid_format
 run_test test_add_and_remove_invalid_specs_fail
 run_test test_config_commands_print_one_json_result

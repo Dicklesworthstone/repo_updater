@@ -17049,6 +17049,26 @@ emit_command_refusal() {
 }
 
 # Import repos from files with auto public/private detection
+import_clone_url() {
+    local url="$1" endpoint="$2" owner="$3" repo="$4" authority user
+    case "$url" in
+        git@*:*) printf '%s\n' "$url" ;;
+        http://*|https://*|ssh://*)
+            # Retain transport, port and path (including .git). They can be
+            # significant to the server or a user's Git insteadOf rules.
+            authority=${url#*://}
+            authority=${authority%%/*}
+            user=""
+            if [[ "$url" == ssh://* && "$authority" == *@* ]]; then
+                user=${authority%@*}
+                user="${user%%:*}@"
+            fi
+            printf '%s://%s%s/%s\n' "${url%%://*}" "$user" "${authority##*@}" "${url#*://*/}"
+            ;;
+        *) printf 'https://%s/%s/%s\n' "$endpoint" "$owner" "$repo" ;;
+    esac
+}
+
 cmd_import() {
     local force_public="false"
     local force_private="false"
@@ -17293,23 +17313,7 @@ cmd_import() {
 
             # Normalize to canonical form (preserve branch/custom name)
             local normalized output_spec
-            normalized="https://$endpoint/$owner/$repo"
-            if [[ "$endpoint" != "$host" ]]; then
-                # Ports select a particular service. Keep the transport needed
-                # to reach it, without writing an HTTP password to the list.
-                case "$import_url" in
-                    ssh://*)
-                        local ssh_authority="${import_url#ssh://}" ssh_user=""
-                        ssh_authority="${ssh_authority%%/*}"
-                        if [[ "$ssh_authority" == *@* ]]; then
-                            ssh_user="${ssh_authority%@*}"
-                            ssh_user="${ssh_user%%:*}@"
-                        fi
-                        normalized="ssh://$ssh_user$endpoint/$owner/$repo"
-                        ;;
-                    http://*) normalized="http://$endpoint/$owner/$repo" ;;
-                esac
-            fi
+            normalized=$(import_clone_url "$import_url" "$endpoint" "$owner" "$repo")
             output_spec="$normalized"
             [[ -n "$import_ref" ]] && output_spec+="@$import_ref"
             [[ -n "$import_group" ]] && output_spec+=" in $import_group"
