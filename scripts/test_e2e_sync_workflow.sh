@@ -300,6 +300,63 @@ test_fresh_sync_to_empty_directory() {
 # Test: Incremental sync with existing repos
 #==============================================================================
 
+test_sync_receives_first_commit_of_empty_remote() {
+    sync_test_setup
+    local remote="$E2E_TEMP_DIR/empty.git" clone="$RU_PROJECTS_DIR/empty"
+    local upstream branch output status_rc=0
+    git init -q --bare "$remote"
+    REMOTE_REGISTRY[empty/empty]="$remote"
+    configure_ru_repos empty/empty
+    sync_test_finalize_mock
+    run_ru_sync --json
+    assert_equals 0 "$RU_EXIT_CODE" "Clone creates an empty checkout"
+    branch=$(git -C "$clone" symbolic-ref HEAD)
+    run_ru_sync --json
+    assert_equals 2 "$RU_EXIT_CODE" "An empty upstream has no commit to integrate"
+    assert_equals no_upstream "$(jq -r '.data.repos[0].status' <<< "$RU_STDOUT")" "Empty remote reports its missing upstream"
+    add_commit_to_remote empty/empty first
+    upstream=$(git -C "$remote" rev-parse "$branch")
+    output=$("$RU_SCRIPT" status --fetch --json 2>"$E2E_TEMP_DIR/status.stderr") || status_rc=$?
+    assert_equals 0 "$status_rc" "Can inspect an unborn checkout after the first upstream commit"
+    assert_equals '["behind",0,1]' "$(jq -c '.data.repos[0] | [.status,.ahead,.behind]' <<< "$output")" "All upstream commits are pending until local HEAD exists"
+    git -C "$clone" update-ref refs/remotes/origin/vanished "$upstream"
+    git -C "$clone" config "branch.${branch#refs/heads/}.merge" refs/heads/vanished
+    run_ru_sync --json
+    assert_equals 1 "$RU_EXIT_CODE" "A cached but vanished upstream cannot initialize the checkout"
+    assert_fails "Stale upstream leaves HEAD unborn" git -C "$clone" rev-parse --verify HEAD
+    git -C "$clone" config "branch.${branch#refs/heads/}.merge" "$branch"
+
+    printf 'local work\n' > "$clone/changes.txt"
+    git -C "$clone" add changes.txt
+    printf 'unstaged edit\n' >> "$clone/changes.txt"
+    printf 'untracked work\n' > "$clone/notes.txt"
+    run_ru_sync --autostash --resume --json
+    assert_equals 2 "$RU_EXIT_CODE" "Autostash needs an existing commit to protect local work"
+    assert_equals dirty "$(jq -r '.data.repos[0].status' <<< "$RU_STDOUT")" "Pending first checkout reports the dirty index"
+    assert_fails "Dirty initial checkout leaves HEAD unborn" git -C "$clone" rev-parse --verify HEAD
+    assert_equals 'local work' "$(git -C "$clone" show :changes.txt)" "Initial sync preserves staged bytes"
+    assert_file_contains "$clone/changes.txt" 'unstaged edit' "Initial sync preserves working bytes"
+    assert_file_contains "$clone/notes.txt" 'untracked work' "Initial sync preserves untracked bytes"
+    git -C "$clone" add changes.txt
+    git -C "$clone" rm -q --cached changes.txt
+    mv "$clone/changes.txt" "$E2E_TEMP_DIR/saved-changes.txt"
+    mv "$clone/notes.txt" "$E2E_TEMP_DIR/saved-notes.txt"
+    printf '/changes.txt\n' >> "$clone/.git/info/exclude"
+    printf 'ignored work\n' > "$clone/changes.txt"
+    run_ru_sync --rebase --resume --json
+    assert_equals 1 "$RU_EXIT_CODE" "Initial sync refuses to replace an ignored file"
+    assert_file_contains "$clone/changes.txt" 'ignored work' "Ignored bytes survive the failed first checkout"
+    mv "$clone/changes.txt" "$E2E_TEMP_DIR/saved-ignored.txt"
+    run_ru_sync --rebase --resume --json
+    assert_equals 0 "$RU_EXIT_CODE" "The first commit can be received on resume"
+    assert_equals updated "$(jq -r '.data.repos[0].status' <<< "$RU_STDOUT")" "Receiving the first commit is an update"
+    assert_equals "$upstream" "$(git -C "$clone" rev-parse HEAD)" "Initial checkout selects exactly the fetched tip"
+    assert_equals "$branch" "$(git -C "$clone" symbolic-ref HEAD)" "Initial checkout keeps the configured branch"
+    assert_equals first "$(cat "$clone/changes.txt")" "First upstream tree is checked out"
+    e2e_preserve_on_failure
+    e2e_cleanup
+}
+
 test_incremental_sync_with_existing() {
     local test_name="Incremental sync with existing repos"
     log_test_start "$test_name"
@@ -2309,6 +2366,7 @@ run_test test_sync_reserves_aliased_destinations_before_dispatch
 run_test test_parallel_interruption_checkpoints_completed_work
 run_test test_resume_rechecks_changed_pin_and_clone_mode
 run_test test_fresh_sync_to_empty_directory
+run_test test_sync_receives_first_commit_of_empty_remote
 run_test test_incremental_sync_with_existing
 run_test test_sync_with_force_clone
 run_test test_sync_with_worktree_mode

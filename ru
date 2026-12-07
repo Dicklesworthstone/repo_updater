@@ -13935,11 +13935,14 @@ fetch_status_refs() {
         local branch_ref upstream="" remote="" git_dir tip record
         if branch_ref=$(git -C "$repo_path" symbolic-ref --quiet HEAD); then
             upstream=$(git -C "$repo_path" for-each-ref --format='%(upstream)' "$branch_ref") || return 1
-            if [[ -n "$upstream" ]]; then
-                remote=$(git -C "$repo_path" config --get "branch.${branch_ref#refs/heads/}.remote") || remote=origin
-            fi
+            remote=$(git -C "$repo_path" config --get "branch.${branch_ref#refs/heads/}.remote") || remote=origin
         fi
         run_network_command git -C "$repo_path" fetch --quiet || return $?
+        # An unborn branch has configuration but no ref for for-each-ref.
+        # Its first upstream may only become resolvable after this fetch.
+        if [[ -n "$branch_ref" && -z "$upstream" ]]; then
+            upstream=$(git -C "$repo_path" rev-parse --symbolic-full-name '@{u}' 2>/dev/null) || upstream=""
+        fi
         [[ -n "$upstream" && "$remote" != . ]] || return 0
         git_dir=$(git -C "$repo_path" rev-parse --absolute-git-dir) || return 1
         if tip=$(git -C "$repo_path" rev-parse --verify "$upstream^{commit}" 2>/dev/null) && [[ -r "$git_dir/FETCH_HEAD" ]]; then
@@ -14072,8 +14075,13 @@ get_repo_status() {
     fi
 
     # Get ahead/behind counts using plumbing (deterministic, locale-independent)
-    local ahead behind output
-    if ! output=$(git -C "$repo_path" rev-list --left-right --count "HEAD...$comparison_ref" --) ||
+    local ahead behind output revision_range="HEAD...$comparison_ref"
+    if [[ -n "$current_ref" ]] && ! git -C "$repo_path" rev-parse --verify HEAD >/dev/null 2>&1; then
+        # An empty clone has no left-hand history. Every upstream commit
+        # is on the right until the first checkout populates its branch.
+        revision_range="$comparison_ref"
+    fi
+    if ! output=$(git -C "$repo_path" rev-list --left-right --count "$revision_range" --) ||
        [[ ! "$output" =~ ^([0-9]+)[[:space:]]+([0-9]+)$ ]]; then
         echo "STATUS=inspection_failed AHEAD=-1 BEHIND=-1 DIRTY=$dirty FRESHNESS=$freshness BRANCH=$branch"
         return 1
@@ -14423,9 +14431,26 @@ pull_preserving_ignored() {
         printf 'No unambiguous fetched upstream is available for %s.\n' "$strategy" >&2
         return 1
     fi
+    local unborn=false
+    if ! git -C "$repo_path" rev-parse --verify HEAD >/dev/null 2>&1; then
+        git -C "$repo_path" symbolic-ref --quiet HEAD >/dev/null || return 1
+        [[ ${#targets[@]} -eq 1 ]] || return 1
+        # Nothing can be rebased or stashed before the first local commit.
+        # Only initialize a clean checkout, retaining ignored-file checks below.
+        local pending
+        pending=$(GIT_OPTIONAL_LOCKS=0 git -c core.fsmonitor=false -C "$repo_path" status \
+            --porcelain=v1 --untracked-files=normal --ignore-submodules=none) || return 1
+        if [[ -n "$pending" ]]; then
+            printf 'Cannot initialize a branch with local changes.\n' >&2
+            return 1
+        fi
+        unborn=true strategy=ff-only autostash=false
+    fi
     if [[ "$strategy" != rebase ]]; then
         for target in "${targets[@]}"; do
-            if git -C "$repo_path" merge-base --is-ancestor "$target" HEAD; then
+            if [[ "$unborn" == true ]]; then
+                needs_integration=true
+            elif git -C "$repo_path" merge-base --is-ancestor "$target" HEAD; then
                 continue
             else
                 local merge_ancestry_rc=$?
@@ -14955,7 +14980,8 @@ process_single_repo_worker() {
             return 0
         fi
 
-        if [[ "$dirty" == "true" && "$autostash" != "true" ]]; then
+        if [[ "$dirty" == true ]] && { [[ "$autostash" != true ]] ||
+           ! git -C "$local_path" rev-parse --verify HEAD >/dev/null 2>&1; }; then
             log_warn "Dirty: $repo_label (uncommitted changes)" >&2
             write_result "$repo_label" "pull" "dirty" "0" "" "$local_path"
             echo "CONFLICT:dirty:$repo_label"
