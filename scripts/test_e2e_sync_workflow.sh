@@ -1530,6 +1530,84 @@ test_sync_requires_committed_merge_targets() {
     done
 }
 
+test_autostash_preserves_staged_and_working_versions() {
+    local strategy clone expected_tip base_tip prior_stash native_git rc=0
+    git help --config | grep -Fx stash.index >/dev/null || rc=1
+    for strategy in ff-only merge rebase; do
+        sync_test_setup
+        create_test_remote real staging 1
+        configure_ru_repos real/staging
+        sync_test_finalize_mock
+        run_ru_sync --json
+        clone="$RU_PROJECTS_DIR/staging"
+        if [[ "$strategy" != ff-only ]]; then
+            printf 'local commit\n' > "$clone/local.txt"
+            git -C "$clone" add local.txt && git -C "$clone" commit -qm local || return 1
+        fi
+        base_tip=$(git -C "$clone" rev-parse HEAD)
+        printf 'prior stash\n' >> "$clone/file1.txt"
+        git -C "$clone" stash push -qm 'Earlier user stash' || return 1
+        prior_stash=$(git -C "$clone" rev-parse refs/stash)
+        printf 'index-only bytes\n' > "$clone/file1.txt"
+        git -C "$clone" add file1.txt
+        printf 'working-tree-only bytes\n' > "$clone/file1.txt"
+        add_commit_to_remote real/staging upstream
+        expected_tip=$(git -C "${REMOTE_REGISTRY[real/staging]}" rev-parse HEAD)
+        if [[ "$strategy" == ff-only && "$rc" -eq 0 ]]; then
+            # Keep real Git operations; hide only the modern capability listing.
+            native_git=$(type -P git)
+            local legacy_bin="$E2E_TEMP_DIR/legacy-bin"
+            mkdir -p "$legacy_bin"
+            printf '#!/usr/bin/env bash\nif [[ "$1" == help && "$2" == --config ]]; then echo stash.showPatch; exit 0; fi\nexec %q "$@"\n' "$native_git" > "$legacy_bin/git"
+            chmod +x "$legacy_bin/git"
+            PATH="$legacy_bin:$PATH" run_ru_sync --autostash --json
+            assert_not_equals 0 "$RU_EXIT_CODE" 'Older Git refuses an integration that would drop staging'
+            assert_equals "$base_tip" "$(git -C "$clone" rev-parse HEAD)" 'Legacy refusal preserves HEAD'
+            assert_equals 'index-only bytes' "$(git -C "$clone" show :file1.txt)" 'Legacy refusal preserves the staged version'
+        fi
+        RU_UPDATE_STRATEGY="$strategy" run_ru_sync --autostash --json
+        if [[ "$rc" -eq 0 ]]; then
+            assert_equals 0 "$RU_EXIT_CODE" "$strategy restores a split tracked edit"
+            assert_success "$strategy integrated the incoming commit" git -C "$clone" merge-base --is-ancestor "$expected_tip" HEAD
+        else
+            assert_not_equals 0 "$RU_EXIT_CODE" "$strategy refuses a lossy legacy autostash"
+            assert_equals "$base_tip" "$(git -C "$clone" rev-parse HEAD)" "$strategy refusal precedes integration"
+        fi
+        assert_equals 'index-only bytes' "$(git -C "$clone" show :file1.txt)" "$strategy preserves the staged version"
+        assert_equals 'working-tree-only bytes' "$(cat "$clone/file1.txt")" "$strategy preserves the working-tree version"
+        assert_contains "$(git -C "$clone" stash list --format=%H)" "$prior_stash" "$strategy preserves the user's earlier stash entry"
+        e2e_preserve_on_failure
+        e2e_cleanup
+    done
+}
+
+test_autostash_reports_failed_index_restore() {
+    if ! git help --config | grep -Fx stash.index >/dev/null; then
+        skip_test "Git cannot restore an index during autostash"
+        return
+    fi
+    sync_test_setup
+    create_test_remote real restore 1
+    configure_ru_repos real/restore
+    sync_test_finalize_mock
+    run_ru_sync --json
+    local clone="$RU_PROJECTS_DIR/restore" writer="$E2E_TEMP_DIR/writer"
+    git clone -q "${REMOTE_REGISTRY[real/restore]}" "$writer"
+    printf 'incoming\n' > "$writer/file1.txt"
+    git -C "$writer" commit -qam upstream && git -C "$writer" push -q || return 1
+    printf 'original staged\n' > "$clone/file1.txt"
+    git -C "$clone" add file1.txt
+    printf 'original unstaged\n' > "$clone/file1.txt"
+    run_ru_sync --autostash --json
+    assert_equals 2 "$RU_EXIT_CODE" 'An index restore failure is a conflict even with a clean final index'
+    assert_equals conflict "$(jq -r '.data.repos[0].status' <<< "$RU_STDOUT")" 'The checkout is not reported updated'
+    assert_equals 'original staged' "$(git -C "$clone" show 'stash@{0}^2:file1.txt')" 'Git retains the staged version in recovery'
+    assert_equals 'original unstaged' "$(git -C "$clone" show 'stash@{0}:file1.txt')" 'Git retains the working version in recovery'
+    assert_equals "$clone" "$(jq -r '.pending | join(",")' "$XDG_STATE_HOME/ru/sync_state.json")" 'The failed restoration keeps the checkout pending'
+    e2e_preserve_on_failure
+    e2e_cleanup
+}
+
 test_autostash_conflict_cannot_report_updated() {
     sync_test_setup
     create_test_remote real autostash 1
@@ -2403,6 +2481,8 @@ run_test test_sync_json_output
 run_test test_adhoc_sync_respects_destination_and_flags
 run_test test_configured_sync_integrates_divergence
 run_test test_sync_requires_committed_merge_targets
+run_test test_autostash_preserves_staged_and_working_versions
+run_test test_autostash_reports_failed_index_restore
 run_test test_autostash_conflict_cannot_report_updated
 run_test test_sync_preserves_ignored_paths_during_merge_and_rebase
 run_test test_sync_rebase_preserves_ignored_paths_from_replayed_commits

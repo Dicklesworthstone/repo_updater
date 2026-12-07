@@ -549,7 +549,13 @@ If an incoming path or a replayed local commit would overwrite an ignored file,
 sync leaves the local data and staging intact and keeps that repo pending.
 Move the reported obstruction somewhere safe, then run `ru sync --resume` with
 the same strategy and `--autostash` options. Unrelated ignored files do not block
-an update.
+an update. With `--autostash`, sync restores both the staged and working-tree
+versions of tracked edits. When staged changes need stashing, this requires
+Git with `stash.index` support. On older Git, use `git stash push`, sync, and
+restore that stash with `git stash pop --index`. If Git retains an autostash
+after a restore conflict, sync reports the conflict for inspection. Some Git
+versions also leave a backup on a successful merge. Sync verifies both restored
+trees and leaves that backup and previous stash entries intact.
 
 **Ad-hoc sync:** You can also pass repo URLs directly without adding them to config:
 ```bash

@@ -14511,6 +14511,54 @@ do_clone() {
     fi
 }
 
+# Native autostash normally reapplies only the working tree. When a file
+# contains two versions of an edit, that loses the staged version. Check the
+# installed Git's capabilities before allowing an integration to move HEAD.
+sync_integrate_with_staging() {
+    local repo="$1" autostash="$2" rc previous_stash current_stash saved restored expected actual before after
+    shift 2
+    if [[ "$autostash" != true ]] || git -C "$repo" diff --cached --quiet --ignore-submodules=none --; then
+        run_network_command git -C "$repo" "$@"
+        return $?
+    else
+        rc=$?
+        [[ "$rc" -eq 1 ]] || return "$rc"
+    fi
+    if ! git help --config | grep -Fx stash.index >/dev/null; then
+        printf 'Cannot autostash staged changes with this Git. Stash them explicitly and restore with git stash pop --index after sync.\n' >&2
+        return 1
+    fi
+    saved=$(git -C "$repo" stash create) || return 1
+    [[ -n "$saved" ]] || return 1
+    previous_stash=$(git -C "$repo" rev-parse --verify -q refs/stash) || previous_stash=""
+    run_network_command git -c stash.index=true -C "$repo" "$@" || return $?
+    current_stash=$(git -C "$repo" rev-parse --verify -q refs/stash) || current_stash=""
+    # With --index, Git may save the autostash after a failed index restore
+    # without leaving unmerged entries or a nonzero merge/rebase exit code.
+    if [[ "$current_stash" != "$previous_stash" ]]; then
+        # Some Git versions save a duplicate when --index resets the index
+        # during merge-autostash recovery. Compare both tracked trees with
+        # the original edits integrated onto the new HEAD. Never drop a stash.
+        if ! restored=$(git -C "$repo" stash create); then
+            printf 'Autostash conflict: could not inspect restored edits. Inspect git status and git stash list before resuming.\n' >&2
+            return 1
+        fi
+        for before in "$saved^2" "$saved"; do
+            after=HEAD
+            if [[ -n "$restored" ]]; then
+                after="$restored"
+                [[ "$before" != "$saved^2" ]] || after+="^2"
+            fi
+            if ! expected=$(git -C "$repo" merge-tree --write-tree --no-messages --merge-base="$saved^1" HEAD "$before") ||
+               ! actual=$(git -C "$repo" rev-parse --verify "$after^{tree}") ||
+               [[ "$actual" != "$expected" ]]; then
+                printf 'Autostash conflict: could not verify the restored index and working tree. Inspect git status and git stash list before resuming.\n' >&2
+                return 1
+            fi
+        done
+    fi
+}
+
 # Fetch once, validate those exact targets, then integrate without fetching again.
 # Keep pull's fork-point behavior when an upstream branch has been rewritten,
 # and share one deadline across the fetch and the local Git operation.
@@ -14579,7 +14627,7 @@ pull_preserving_ignored() {
         [[ "$autostash" != true ]] || integrate_args+=(--autostash)
         GIT_TIMEOUT=$((GIT_TIMEOUT - (SECONDS - started)))
         (( GIT_TIMEOUT > 0 )) || return 124
-        run_network_command git -C "$repo_path" merge "${integrate_args[@]}" "${targets[@]}" || return $?
+        sync_integrate_with_staging "$repo_path" "$autostash" merge "${integrate_args[@]}" "${targets[@]}" || return $?
         # A configured --squash or --no-commit can return zero with only
         # staged changes. Preserve the index and leave sync resumable.
         for target in "${targets[@]}"; do
@@ -14615,7 +14663,7 @@ pull_preserving_ignored() {
     [[ "$autostash" != true ]] || integrate_args+=(--autostash)
     GIT_TIMEOUT=$((GIT_TIMEOUT - (SECONDS - started)))
     (( GIT_TIMEOUT > 0 )) || return 124
-    run_network_command git -C "$repo_path" rebase "${integrate_args[@]+"${integrate_args[@]}"}" --onto "$target" "$replay_base"
+    sync_integrate_with_staging "$repo_path" "$autostash" rebase "${integrate_args[@]+"${integrate_args[@]}"}" --onto "$target" "$replay_base"
 }
 
 # Pull updates with strategy support
