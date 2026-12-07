@@ -163,7 +163,7 @@ setup_review_env_with_repo() {
 test_review_dry_run_json_outputs_items() {
     e2e_setup
 
-    create_review_mock_gh 0 "$(graphql_review_response_with_items)"
+    create_review_mock_gh 0 "$(graphql_review_response_with_items | jq '.data.repo0.nameWithOwner = "Owner/Repo"')"
     setup_review_env_with_repo
 
     local out_json="$E2E_TEMP_DIR/out.json"
@@ -177,8 +177,23 @@ test_review_dry_run_json_outputs_items() {
     assert_jq_number "$out_json" '.data.summary.items_found' "2" "summary.items_found == 2"
     assert_jq_number "$out_json" '.data.summary.by_type.issues' "1" "summary.by_type.issues == 1"
     assert_jq_number "$out_json" '.data.summary.by_type.prs' "1" "summary.by_type.prs == 1"
+    assert_jq_filter "$out_json" 'all(.data.items[]; .repo == "owner/repo")' "true" "Both issue and PR retain the configured checkout identity"
     assert_file_contains "$err_txt" "Dry run complete" "stderr reports dry run completion"
 
+    e2e_cleanup
+}
+
+test_review_refuses_unexpected_discovery_identity() {
+    e2e_setup
+    setup_review_env_with_repo
+    local out_json="$E2E_TEMP_DIR/out.json" err_txt="$E2E_TEMP_DIR/err.txt" response rc
+    for response in '.data.repo0.nameWithOwner = "another/repo"' '.data |= {wrongAlias:.repo0}'; do
+        create_review_mock_gh 0 "$(graphql_review_response_with_items | jq "$response")"
+        rc=0
+        "$E2E_RU_SCRIPT" --json review --dry-run --mode=local --non-interactive >"$out_json" 2>"$err_txt" || rc=$?
+        assert_not_equals "0" "$rc" "A same-size batch for a different identity fails"
+        assert_file_contains "$err_txt" "did not match the configured repositories" "Discovery reports the identity mismatch"
+    done
     e2e_cleanup
 }
 
@@ -881,6 +896,7 @@ log_suite_start "E2E Tests: ru review (discovery/dry-run)"
 
 # Original tests
 run_test test_review_dry_run_json_outputs_items
+run_test test_review_refuses_unexpected_discovery_identity
 run_test test_review_dry_run_json_outputs_empty
 run_test test_review_prereq_gh_auth_failure_exit_code_3
 run_test test_review_dry_run_succeeds_without_tmux_or_ntm

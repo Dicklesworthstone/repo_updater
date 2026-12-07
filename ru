@@ -28621,12 +28621,25 @@ gh_api_graphql_repo_batch() {
         return 0
     fi
     response=$(retry_with_backoff --capture=stdout 3 1 -- gh api graphql -f query="$q") || return $?
-    if ! printf '%s\n' "$response" | jq -e --argjson count "$i" '.data | type == "object" and length == $count' >/dev/null; then
+    # GitHub returns its preferred casing. The configured spelling identifies
+    # our checkout, pin, review mapping and resume checkpoint. Bind each alias
+    # to the repository actually requested before forwarding any work items.
+    local bound_response
+    if ! bound_response=$(printf '%s\n' "$response" | jq -ce --arg chunk "$chunk" '
+        ($chunk | split("\n") | map(select(length > 0))) as $requested |
+        if (.data | type == "object" and length == ($requested | length)) then
+            reduce range(0; $requested | length) as $i (.;
+                ("repo" + ($i | tostring)) as $alias | $requested[$i] as $repo |
+                if (.data[$alias].nameWithOwner | type == "string" and ascii_downcase == ($repo | ascii_downcase)) then
+                    .data[$alias].nameWithOwner = $repo
+                else error("GitHub discovery did not return the requested repository for " + $repo) end)
+        else error("GitHub discovery omitted a requested repository") end
+    '); then
         printf '%s\n' "$response" | jq -r '.errors[]? | "GitHub: \(.message)"' >&2
-        log_error "GraphQL discovery omitted a requested repository"
+        log_error "GraphQL discovery did not match the configured repositories"
         return 1
     fi
-    complete_graphql_work_items "$response"
+    complete_graphql_work_items "$bound_response"
 }
 
 # Complete only the connections truncated by the batched first request. Normal
