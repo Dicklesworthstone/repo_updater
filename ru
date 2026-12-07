@@ -14432,8 +14432,16 @@ pull_preserving_ignored() {
         [[ "$autostash" != true ]] || integrate_args+=(--autostash)
         GIT_TIMEOUT=$((GIT_TIMEOUT - (SECONDS - started)))
         (( GIT_TIMEOUT > 0 )) || return 124
-        run_network_command git -C "$repo_path" merge "${integrate_args[@]}" "${targets[@]}"
-        return $?
+        run_network_command git -C "$repo_path" merge "${integrate_args[@]}" "${targets[@]}" || return $?
+        # A configured --squash or --no-commit can return zero with only
+        # staged changes. Preserve the index and leave sync resumable.
+        for target in "${targets[@]}"; do
+            if ! git -C "$repo_path" merge-base --is-ancestor "$target" HEAD; then
+                printf 'Fetched commit %s was not integrated into HEAD. Inspect the checkout and staged changes before resuming.\n' "$target" >&2
+                return 1
+            fi
+        done
+        return 0
     fi
     target="${targets[0]}"
     replay_base="$target"

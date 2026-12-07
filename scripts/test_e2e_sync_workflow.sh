@@ -1404,6 +1404,47 @@ test_configured_sync_integrates_divergence() {
     done
 }
 
+test_sync_requires_committed_merge_targets() {
+    local option branch clone remote upstream before result strategy
+    for option in --no-commit --squash; do
+        sync_test_setup
+        create_test_remote merges pending
+        configure_ru_repos merges/pending
+        sync_test_finalize_mock
+        run_ru_sync --json
+        clone="$RU_PROJECTS_DIR/pending"
+        remote="${REMOTE_REGISTRY[merges/pending]}"
+        branch=$(git -C "$clone" symbolic-ref --short HEAD)
+        # A real divergence prevents --no-commit from simply fast-forwarding.
+        strategy=ff-only
+        if [[ "$option" == --no-commit ]]; then
+            strategy=merge
+            git -C "$clone" commit -q --allow-empty -m 'Retain local history'
+        fi
+        before=$(git -C "$clone" rev-parse HEAD)
+        add_commit_to_remote merges/pending 'incoming change'
+        upstream=$(git -C "$remote" rev-parse HEAD)
+        git -C "$clone" config "branch.$branch.mergeOptions" "$option"
+
+        RU_UPDATE_STRATEGY="$strategy" run_ru_sync --json
+        assert_equals 1 "$RU_EXIT_CODE" "$option leaves the requested update incomplete"
+        result=$(jq -r '.data.repos[0].status' <<< "$RU_STDOUT")
+        assert_equals failed "$result" "An uncommitted merge cannot qualify as current or updated"
+        assert_file_exists "$XDG_STATE_HOME/ru/sync_state.json" "Incomplete merge retains the retry checkpoint"
+        assert_equals "$before" "$(git -C "$clone" rev-parse HEAD)" "Sync honors the branch's configured stop before committing"
+        assert_equals 'incoming change' "$(git -C "$clone" show :changes.txt)" "Staged integration survives for inspection"
+        assert_equals "$option" "$(git -C "$clone" config "branch.$branch.mergeOptions")" "User merge preferences survive"
+        if [[ "$option" == --no-commit ]]; then
+            git -C "$clone" commit -qm 'Finish requested merge'
+            RU_UPDATE_STRATEGY=merge run_ru_sync --resume --json
+            assert_equals 0 "$RU_EXIT_CODE" "A completed merge resumes successfully"
+            assert_equals "$upstream" "$(git -C "$clone" rev-parse HEAD^2)" "User's merge contains the fetched target"
+        fi
+        e2e_preserve_on_failure
+        e2e_cleanup
+    done
+}
+
 test_autostash_conflict_cannot_report_updated() {
     sync_test_setup
     create_test_remote real autostash 1
@@ -2275,6 +2316,7 @@ run_test test_sync_multiple_repos
 run_test test_sync_json_output
 run_test test_adhoc_sync_respects_destination_and_flags
 run_test test_configured_sync_integrates_divergence
+run_test test_sync_requires_committed_merge_targets
 run_test test_autostash_conflict_cannot_report_updated
 run_test test_sync_preserves_ignored_paths_during_merge_and_rebase
 run_test test_sync_rebase_preserves_ignored_paths_from_replayed_commits
