@@ -69,6 +69,7 @@ source_ru_function "execute_gh_action_label"
 source_ru_function "execute_gh_actions"
 source_ru_function "get_gh_actions_log_file"
 source_ru_function "get_review_state_dir"
+source_ru_function "get_checkpoint_file"
 source_ru_function "review_plan_digest"
 source_ru_function "get_worktrees_dir"
 source_ru_function "record_worktree_mapping"
@@ -565,6 +566,58 @@ test_review_patch_preview_rejects_changed_identity() {
         e2e_preserve_on_failure
         e2e_cleanup
     done
+}
+
+test_cli_select_retained_review_run() {
+    e2e_setup
+    setup_real_review_candidate || return 1
+    local base="${APPLY_WT%/*/*}" result="$E2E_LOG_DIR/selected.json" rc=0
+    local checkpoint
+    checkpoint=$(get_checkpoint_file)
+    mkdir -p "$base/newer-run" "$base/empty-run" "${checkpoint%/*}"
+    printf '%s\n' '{}' > "$base/empty-run/mapping.json"
+    printf '%s\n' '{"owner/newer":{}}' > "$base/newer-run/mapping.json"
+    touch -t 200001010000 "$base/gate-test/mapping.json"
+    printf '%s\n' '{"run_id":"newer-run","mode":"apply"}' > "$checkpoint"
+    write_real_review_plan '[{"op":"comment","target":"issue#42","body":"selected run applied"}]'
+    approve_real_review_plan
+    # Listing uses local mapping keys even when credentials are unavailable.
+    e2e_create_mock_gh_custom 'exit 1'
+    "$E2E_RU_SCRIPT" review --list-runs --json > "$result" 2>"$E2E_LOG_DIR/list.stderr" || rc=$?
+    assert_equals 0 "$rc" "Retained runs can be listed offline"
+    assert_equals '[{"run_id":"empty-run","repositories":[]},{"run_id":"gate-test","repositories":["owner/test-repo"]},{"run_id":"newer-run","repositories":["owner/newer"]}]' \
+        "$(jq -c '.data.runs' "$result")" "Retained mappings identify their repositories, including empty older maps"
+
+    rc=0
+    "$E2E_RU_SCRIPT" review --apply --run-id=gate-test --dry-run --json > "$result" 2>"$E2E_LOG_DIR/preview.stderr" || rc=$?
+    assert_equals 0 "$rc" "An exact retained plan can be validated without GitHub credentials"
+    assert_equals 'gate-test/validated' "$(jq -r '.data.run_id + "/" + .data.results[0].status' "$result")" "Offline preview validates the exact candidate"
+    assert_equals '' "$(cat "$E2E_LOG_DIR/gh_calls.log" 2>/dev/null)" "Listing and preview avoid GitHub entirely"
+
+    e2e_create_mock_gh_custom '
+if [[ "${1:-} ${2:-}" == "issue comment" ]]; then cat > "$E2E_LOG_DIR/selected-comment"; fi
+exit 0'
+    printf 'TEST_COMMAND=exit 0\nLINT_COMMAND=exit 0\n' > "$RU_CONFIG_DIR/review-policies.d/_default"
+    rc=0
+    "$E2E_RU_SCRIPT" review --apply --run-id=gate-test --non-interactive --json > "$result" 2>"$E2E_LOG_DIR/apply.stderr" || rc=$?
+    assert_equals 0 "$rc" "The older approved candidate can be applied"
+    assert_equals 'gate-test/applied' "$(jq -r '.data.run_id + "/" + .data.results[0].status' "$result")" "Apply executes the named run"
+    assert_equals 'selected run applied' "$(cat "$E2E_LOG_DIR/selected-comment")" "Only the selected plan supplies the action"
+    assert_equals newer-run "$(jq -r '.run_id' "$checkpoint")" "The other run retains its checkpoint"
+
+    local id
+    for id in missing '../gate-test'; do
+        rc=0
+        "$E2E_RU_SCRIPT" review --apply --run-id="$id" --json > "$result" 2>"$E2E_LOG_DIR/refused.stderr" || rc=$?
+        assert_equals 4 "$rc" "Missing or invalid run $id cannot fall back to an available plan"
+    done
+    printf '%s\n' '{' > "$base/empty-run/mapping.json"
+    rc=0
+    "$E2E_RU_SCRIPT" review --list-runs --json > "$result" 2>"$E2E_LOG_DIR/invalid-map.stderr" || rc=$?
+    assert_equals 3 "$rc" "A malformed mapping cannot be mistaken for a complete inventory"
+    assert_contains "$(cat "$E2E_LOG_DIR/invalid-map.stderr")" "$base/empty-run/mapping.json" "The corrupted mapping is identified"
+    e2e_preserve_on_failure
+    e2e_cleanup
 }
 
 test_cli_interactive_approval_receipt() {
@@ -1363,6 +1416,7 @@ run_test test_cli_unpublished_review_stays_pending
 run_test test_cli_application_requires_writable_state_file
 run_test test_committed_review_patch_preview
 run_test test_review_patch_preview_rejects_changed_identity
+run_test test_cli_select_retained_review_run
 run_test test_cli_interactive_approval_receipt
 run_test test_cli_interactive_approval_refuses_candidate_changes
 run_test test_cli_original_mapping_cannot_be_repointed

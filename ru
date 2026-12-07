@@ -12731,6 +12731,8 @@ IMPORT OPTIONS:
 REVIEW OPTIONS:
     --plan               Generate review plans only, no mutations (default)
     --apply              Execute approved plans from previous --plan run
+    --list-runs          List retained review runs and their repositories
+    --run-id=ID          Apply the exact retained run with this ID
     --dashboard          Launch interactive review dashboard TUI
     --analytics          Show review metrics dashboard and exit
     --basic              Use basic question TUI (gum/ANSI) and exit
@@ -15899,7 +15901,7 @@ parse_args() {
                     exit 4
                 fi
                 ;;
-            --actions|--resolve-action=*|--outcome=*|--evidence=*)
+            --list-runs|--run-id=*|--actions|--resolve-action=*|--outcome=*|--evidence=*)
                 if [[ "$COMMAND" != review ]]; then
                     log_error "Unknown option for $COMMAND: $1"
                     exit 4
@@ -19656,13 +19658,15 @@ check_review_prerequisites() {
 
     # Portable locking is built in; no external `flock` required.
 
-    # Check for gh CLI
-    if ! check_gh_installed; then
-        log_error "GitHub CLI (gh) is required for review command"
-        has_errors=true
-    elif ! check_gh_auth; then
-        log_error "gh CLI not authenticated. Run: gh auth login"
-        has_errors=true
+    # A preview validates retained Git objects and local mappings only.
+    if [[ "${REVIEW_MODE:-plan}" != apply || "${REVIEW_DRY_RUN:-false}" != true ]]; then
+        if ! check_gh_installed; then
+            log_error "GitHub CLI (gh) is required for review command"
+            has_errors=true
+        elif ! check_gh_auth; then
+            log_error "gh CLI not authenticated. Run: gh auth login"
+            has_errors=true
+        fi
     fi
 
     # Check for jq (required for JSON processing)
@@ -27186,6 +27190,8 @@ parse_review_args() {
     REVIEW_PARALLEL=4            # concurrent sessions
     REVIEW_DRY_RUN="false"       # discovery only
     REVIEW_STATUS="false"        # status only, no discovery/sessions
+    REVIEW_LIST_RUNS=false
+    REVIEW_REQUESTED_RUN=""
     REVIEW_ACTIONS="false"       # inspect unresolved GitHub receipts only
     REVIEW_RESOLVE_ACTION=""     # exact outstanding receipt ID
     REVIEW_ACTION_OUTCOME=""     # operator-confirmed applied or not-applied
@@ -27290,6 +27296,17 @@ parse_review_args() {
             --status)
                 REVIEW_STATUS="true"
                 ;;
+            --list-runs)
+                REVIEW_LIST_RUNS=true
+                ;;
+            --run-id=*)
+                if [[ -n "$REVIEW_REQUESTED_RUN" || ! "${arg#*=}" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]]; then
+                    log_error "Provide one valid review run ID"
+                    emit_command_refusal review invalid_run_id 4
+                    exit 4
+                fi
+                REVIEW_REQUESTED_RUN="${arg#*=}"
+                ;;
             --actions)
                 REVIEW_ACTIONS="true"
                 ;;
@@ -27355,6 +27372,28 @@ parse_review_args() {
         esac
     done
 
+    if [[ "$REVIEW_LIST_RUNS" == true ]]; then
+        for arg in "${ARGS[@]}"; do
+            case "$arg" in
+                --list-runs|--json|--verbose|--quiet|-q|--non-interactive) ;;
+                *) log_error "--list-runs cannot be combined with $arg"
+                   emit_command_refusal review conflicting_options 4
+                   exit 4 ;;
+            esac
+        done
+        if [[ "$REVIEW_RESUME" == true ]]; then
+            log_error "--list-runs cannot resume a review"
+            emit_command_refusal review conflicting_options 4
+            exit 4
+        fi
+    fi
+    if [[ -n "$REVIEW_REQUESTED_RUN" ]] &&
+       [[ "$REVIEW_MODE" != apply || "$REVIEW_STATUS" == true || "$REVIEW_ANALYTICS" == true ||
+          "$REVIEW_BASIC_TUI" == true || "$REVIEW_RESUME" == true ]]; then
+        log_error "--run-id selects a retained run for --apply; --resume selects the checkpoint"
+        emit_command_refusal review conflicting_options 4
+        exit 4
+    fi
     if [[ "$receipt_option_count" -gt 0 ]]; then
         for arg in "${ARGS[@]}"; do
             case "$arg" in
@@ -30543,6 +30582,55 @@ cmd_review_status() {
     return 0
 }
 
+# Enumerate retained mappings without contacting GitHub or starting a session.
+cmd_review_list_runs() {
+    if ! command -v jq >/dev/null; then
+        log_error "jq is required to list review runs"
+        emit_command_refusal review missing_jq 3
+        return 3
+    fi
+    local base="${RU_STATE_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/ru}/worktrees"
+    local mapping dir id rows data
+    if [[ -e "$base" && ( ! -d "$base" || ! -r "$base" || ! -x "$base" ) ]]; then
+        log_error "Cannot read review worktrees directory: $base"
+        emit_command_refusal review unreadable_runs 3
+        return 3
+    fi
+    # Read mapping keys only. Candidate checkout paths need identity validation
+    # at apply time and may no longer exist when a run is listed.
+    if ! rows=$(
+        for dir in "$base"/*; do
+            [[ -d "$dir" && ! -L "$dir" ]] || continue
+            id=${dir##*/}
+            [[ "$id" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] || continue
+            mapping="$dir/mapping.json"
+            if [[ ! -r "$dir" || ! -x "$dir" ]]; then
+                exit 1
+            fi
+            [[ -f "$mapping" && ! -L "$mapping" ]] || continue
+            jq -cse --arg id "$id" '
+                select(length == 1) | .[0] | select(type == "object" and all(.[]; type == "object"))
+                | {run_id:$id,repositories:keys}' "$mapping" || {
+                    log_error "Invalid retained review mapping: $mapping"
+                    exit 1
+                }
+        done
+        exit 0
+    ); then
+        log_error "Cannot read retained review mappings"
+        emit_command_refusal review invalid_mapping 3
+        return 3
+    fi
+    data=$(printf '%s\n' "$rows" | jq -cs '{mode:"runs",runs:sort_by(.run_id)}') || return 3
+    if [[ "$JSON_OUTPUT" == true ]]; then
+        emit_structured "$(build_json_envelope review "$data" '{"exit_code":0}')"
+    elif [[ -z "$rows" ]]; then
+        log_info "No retained review runs"
+    else
+        run_with_input "$data" jq -r '.runs[] | "\(.run_id)  \(.repositories | join(", "))"' >&2
+    fi
+}
+
 # Receipt inspection and reconciliation are local recovery operations. They
 # remain available with expired GitHub credentials or no agent/session driver.
 cmd_review_actions() {
@@ -30615,6 +30703,10 @@ cmd_review() {
     # Parse review-specific arguments
     parse_review_args
 
+    if [[ "$REVIEW_LIST_RUNS" == true ]]; then
+        cmd_review_list_runs
+        return $?
+    fi
     if [[ "$REVIEW_ACTIONS" == true || -n "$REVIEW_RESOLVE_ACTION" ]]; then
         cmd_review_actions
         return $?
@@ -30721,7 +30813,15 @@ cmd_review() {
 
     # Generate unique run ID
     local run_id
-    if [[ -n "$resume_run_id" ]]; then
+    if [[ -n "$REVIEW_REQUESTED_RUN" ]]; then
+        run_id="$REVIEW_REQUESTED_RUN"
+        local selected_dir="${RU_STATE_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/ru}/worktrees/$run_id"
+        if [[ -L "$selected_dir" || -L "$selected_dir/mapping.json" || ! -f "$selected_dir/mapping.json" ]]; then
+            log_error "No retained review mapping for run $run_id"
+            emit_command_refusal review missing_mapping 4
+            return 4
+        fi
+    elif [[ -n "$resume_run_id" ]]; then
         run_id="$resume_run_id"
     elif [[ "$REVIEW_MODE" == "apply" ]]; then
         if ! run_id=$(resolve_review_apply_run_id); then
@@ -37411,6 +37511,8 @@ _robot_docs_commands() {
         {"flag": "--skip-days=N", "description": "Skip unchanged recently reviewed items (default: 7; 0 forces review)"},
         {"flag": "--dry-run", "description": "Discovery only"},
         {"flag": "--status", "description": "Show review lock/checkpoint status"},
+        {"flag": "--list-runs", "description": "List retained review runs and repositories offline"},
+        {"flag": "--run-id=ID", "description": "Select an exact retained review run for --apply"},
         {"flag": "--actions", "description": "Inspect unresolved GitHub action receipts without contacting GitHub or starting agents"},
         {"flag": "--resolve-action=ID", "description": "Reconcile one exact outstanding receipt locally; requires --outcome and --evidence"},
         {"flag": "--outcome=RESULT", "description": "Verified remote outcome: applied or not-applied; does not execute an action"},
@@ -37891,6 +37993,7 @@ _robot_docs_schemas() {
           ]},
           {"required":["mode","run_id","summary","items"],"properties":{"mode":{"const":"discovery"},"run_id":{"type":"string"},"summary":{"type":"object","required":["items_found","by_type"],"properties":{"items_found":{"type":"integer","minimum":0},"by_type":{"type":"object"}}},"items":{"type":"array","items":{"type":"object"}}}},
           {"required":["mode","period","metrics"],"properties":{"mode":{"const":"analytics"},"period":{"type":"string"},"metrics":{"type":["object","null"]}}},
+          {"required":["mode","runs"],"properties":{"mode":{"const":"runs"},"runs":{"type":"array","items":{"type":"object","required":["run_id","repositories"],"properties":{"run_id":{"type":"string"},"repositories":{"type":"array","items":{"type":"string"}}}}}}},
           {"required":["mode","run_id","dry_run","summary","results","error"],"properties":{"mode":{"const":"apply"},"run_id":{"type":"string"},"dry_run":{"type":"boolean"},"summary":{"type":"object","required":["total","succeeded","failed"]},"results":{"type":"array"},"error":{"type":["string","null"]}}},
           {"required":["mode","run_id","status","exit_code","summary","repos"],"properties":{"mode":{"enum":["plan","apply"]},"run_id":{"type":"string"},"status":{"type":"string"},"exit_code":{"type":"integer"},"summary":{"type":"object"},"repos":{"type":"object"}}},
           {"required":["status"],"properties":{"status":{"const":"success"}},"maxProperties":1}

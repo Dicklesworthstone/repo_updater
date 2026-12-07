@@ -2158,6 +2158,14 @@ Application progress is retained separately from planning history and binds to
 the exact plan and candidate commit. Reapplying a completed plan still performs
 identity, approval, gate and publication checks; it does not count the same plan
 again in decision history or metrics.
+Use `ru review --list-runs` to list retained run IDs and the repositories in each
+mapping. This also works offline and supports `--json`. With multiple retained
+plans, `ru review --apply --run-id=ID` selects the original run explicitly.
+Combine it with `--dry-run` to validate locally, even without GitHub credentials,
+or with `--push` to publish after
+approval and quality checks. Omitting the ID keeps the latest-run selection.
+`--resume` continues the checkpoint and takes no explicit run ID.
+
 Use `ru review --apply --repos='owner/service-*'` to apply only matching plans
 from the selected run. Positional patterns and repeated `--repos` options select
 their union. A filter with no matches produces an empty result. Only selected
