@@ -3770,12 +3770,21 @@ get_dirty_repos() {
 capture_ai_requested_content() {
     local repo_path="$1" before_head="$2" artifact_dir="$3"
     local original_index path parent snapshot_tree metadata mode sha _old_mode _old_sha _change
-    local requests='[]' snapshot_index="$artifact_dir/requested.index"
+    local requests='[]' snapshot_index="$artifact_dir/requested.index" staged_tree
     local -A requested_seen=()
     original_index=$(git -C "$repo_path" rev-parse --git-path index) || return 2
     [[ "$original_index" == /* ]] || original_index="$repo_path/$original_index"
     if [[ -f "$original_index" ]]; then
         cp "$original_index" "$artifact_dir/before.index.raw" || return 2
+    fi
+    if [[ "${requested_content_policy:-edit}" == preserve ]]; then
+        if [[ -f "$artifact_dir/before.index.raw" ]]; then
+            cp "$artifact_dir/before.index.raw" "$snapshot_index" || return 2
+        fi
+        # write-tree can refresh an index. Use the disposable copy so the
+        # user's index and its byte-for-byte recovery snapshot stay intact.
+        staged_tree=$(GIT_INDEX_FILE="$snapshot_index" git -C "$repo_path" write-tree) || return 2
+        printf '%s\n' "$staged_tree" > "$artifact_dir/requested-staged.tree" || return 2
     fi
     git -C "$repo_path" diff --cached --no-renames --name-only -z "$before_head" > "$artifact_dir/requested-paths" || return 2
     git -C "$repo_path" diff --no-renames --name-only -z "$before_head" >> "$artifact_dir/requested-paths" || return 2
@@ -3833,11 +3842,42 @@ unpreserved_ai_requested_content() {
     printf '%s\n' "$missing"
 }
 
+# The receiver gets the entire new history, including side branches. Bind
+# intermediate entries to original versions so a later cleanup commit cannot
+# conceal an unrelated file, temporary content, deletion or mode change.
+ai_session_history_within_request() {
+    local repo="$1" before="$2" requested_tree="$3" staged_tree="$4" evidence="$5"
+    local tree metadata path old_mode mode old_oid oid _change
+    local -A permitted=()
+    : > "$evidence/allowed-history-entries" || return 1
+    for tree in "$requested_tree" "$staged_tree"; do
+        # Older receipts have no frozen staged version and can authorize only
+        # the original HEAD and working versions.
+        [[ -n "$tree" ]] || continue
+        [[ "$tree" =~ ^[0-9a-f]{40}([0-9a-f]{24})?$ ]] || return 1
+        git -C "$repo" diff-tree -r --no-renames --ignore-submodules=none --no-commit-id --raw --no-abbrev -z "$before" "$tree" \
+            >> "$evidence/allowed-history-entries" || return 1
+    done
+    while IFS= read -r -d '' metadata && IFS= read -r -d '' path; do
+        IFS=' ' run_with_input "${metadata#:}" read -r old_mode mode old_oid oid _change || return 1
+        permitted["$path"]+=" $old_mode:$old_oid $mode:$oid "
+    done < "$evidence/allowed-history-entries"
+    git -C "$repo" diff-tree --stdin --root -r -m --first-parent --no-renames --ignore-submodules=none --no-commit-id --raw --no-abbrev -z \
+        < "$evidence/commits" > "$evidence/history-entries" || return 1
+    while IFS= read -r -d '' metadata && IFS= read -r -d '' path; do
+        IFS=' ' run_with_input "${metadata#:}" read -r old_mode mode old_oid oid _change || return 1
+        if [[ "${permitted[$path]:-}" != *" $mode:$oid "* ]]; then
+            printf 'Unrequested file version in AI commit history: %q (%s %s)\n' "$path" "$mode" "$oid" >&2
+            return 1
+        fi
+    done < "$evidence/history-entries"
+}
+
 # Verify Git work separately from the transport's idle/completion signal.
 capture_ai_session_work() {
     local repo_path="$1" before_head="$2" before_ref="$3" artifact_dir="$4"
     local requested_content="${5:-[]}" unpreserved_requests='[]' requested_content_verified=false
-    local requested_content_policy="${6:-edit}" requested_tree="${7:-}"
+    local requested_content_policy="${6:-edit}" requested_tree="${7:-}" staged_tree="${8:-}"
     local after_head after_ref after_tree commits='[]' remaining='[]' status=failed error='Git state could not be inspected'
     after_head=$(git -C "$repo_path" rev-parse --verify HEAD) || after_head=""
     after_ref=$(git -C "$repo_path" symbolic-ref --quiet HEAD) || after_ref=""
@@ -3846,7 +3886,8 @@ capture_ai_session_work() {
     printf '%s\n' "$after_ref" > "$artifact_dir/work-after.ref" || return 2
     if [[ -n "$before_head" && -n "$after_head" ]]; then
         if git -C "$repo_path" rev-list --reverse "$before_head..$after_head" > "$artifact_dir/commits" &&
-           git -C "$repo_path" diff --name-only -z HEAD > "$artifact_dir/remaining-paths" &&
+           git -C "$repo_path" diff --cached --no-renames --ignore-submodules=none --name-only -z HEAD > "$artifact_dir/remaining-paths" &&
+           git -C "$repo_path" diff --no-renames --ignore-submodules=none --name-only -z >> "$artifact_dir/remaining-paths" &&
            git -C "$repo_path" ls-files --others --exclude-standard -z >> "$artifact_dir/remaining-paths"; then
             commits=$(jq -Rsc 'split("\n") | map(select(length > 0))' "$artifact_dir/commits") || return 2
             remaining=$(jq -Rsc 'split("\u0000") | map(select(length > 0)) | unique' "$artifact_dir/remaining-paths") || return 2
@@ -3875,6 +3916,8 @@ capture_ai_session_work() {
                             error='Original requested content is missing from the final candidate'
                         elif [[ "$requested_tree" != "$after_tree" ]]; then
                             error='Final candidate contains unrequested file changes'
+                        elif ! ai_session_history_within_request "$repo_path" "$before_head" "$requested_tree" "$staged_tree" "$artifact_dir"; then
+                            error='Could not verify that commit history contains only requested file versions'
                         else
                             requested_content_verified=true; status=success; error=""
                         fi
@@ -3889,12 +3932,12 @@ capture_ai_session_work() {
     printf '%s\n' "$commits" "$remaining" "$requested_content" "$unpreserved_requests" | jq -cen \
         --arg status "$status" --arg error "$error" --arg before "$before_head" --arg after "$after_head" \
         --arg before_ref "$before_ref" --arg after_ref "$after_ref" --argjson content_verified "$requested_content_verified" \
-        --arg content_policy "$requested_content_policy" --arg requested_tree "$requested_tree" --arg after_tree "$after_tree" \
+        --arg content_policy "$requested_content_policy" --arg requested_tree "$requested_tree" --arg staged_tree "$staged_tree" --arg after_tree "$after_tree" \
         'input as $commits | input as $remaining | input as $requested | input as $unpreserved |
          {status:$status,error:$error,before_head:$before,after_head:$after,before_ref:$before_ref,after_ref:$after_ref,
           commits:$commits,remaining_paths:$remaining,requested_content:$requested,unpreserved_requests:$unpreserved,
           requested_content_verified:$content_verified,requested_content_policy:$content_policy,
-          requested_tree:$requested_tree,after_tree:$after_tree}' || return 2
+          requested_tree:$requested_tree,requested_staged_tree:$staged_tree,after_tree:$after_tree}' || return 2
     [[ "$status" == success ]]
 }
 
@@ -4041,13 +4084,14 @@ save_ai_sync_publication() {
 # This runs only inside the isolated deadline worker. Keep the lock owner at
 # that worker's PID so cancellation can reap it before a later retry.
 retry_ai_sync_publication_work() {
-    local receipt="$1" attempt="$2" dry_run="$3" repo head ref before requested tree target git_dir work changes selection
+    local receipt="$1" attempt="$2" dry_run="$3" repo head ref before requested tree staged_tree target git_dir work changes selection
     repo=$(run_with_input "$receipt" jq -r '.repo') || return 1
     head=$(run_with_input "$receipt" jq -r '.work.after_head') || return 1
     ref=$(run_with_input "$receipt" jq -r '.work.after_ref') || return 1
     before=$(run_with_input "$receipt" jq -r '.work.before_head') || return 1
     requested=$(run_with_input "$receipt" jq -c '.work.requested_content') || return 1
     tree=$(run_with_input "$receipt" jq -r '.work.requested_tree') || return 1
+    staged_tree=$(run_with_input "$receipt" jq -er '.work.requested_staged_tree // "" | strings') || return 1
     selection=$(run_with_input "$receipt" jq -ce '.checkout') || return 1
     target=$(run_with_input "$receipt" jq -c '.target') || return 1
     git_routing_environment_safe || return 1
@@ -4065,8 +4109,21 @@ retry_ai_sync_publication_work() {
         log_error "Publication destination differs from the saved AI sync run"
         return 1
     }
-    work=$(capture_ai_session_work "$repo" "$before" "$ref" "$attempt" "$requested" preserve "$tree") || return 1
-    printf '%s\n' "$work" > "$attempt/work.json" || return 1
+    local work_exit=0
+    if [[ -n "$staged_tree" ]]; then
+        local saved_index="$attempt/../before.index.raw"
+        if [[ -e "$saved_index" || -L "$saved_index" ]]; then
+            [[ -f "$saved_index" && ! -L "$saved_index" ]] || return 1
+            cp "$saved_index" "$attempt/original.index" || return 1
+        fi
+        [[ "$(GIT_INDEX_FILE="$attempt/original.index" git -C "$repo" write-tree)" == "$staged_tree" ]] || {
+            log_error "Original staged snapshot differs from the saved AI sync run"
+            return 1
+        }
+    fi
+    work=$(capture_ai_session_work "$repo" "$before" "$ref" "$attempt" "$requested" preserve "$tree" "$staged_tree") || work_exit=$?
+    if [[ -n "$work" ]]; then printf '%s\n' "$work" > "$attempt/work.json" || return 1; fi
+    [[ "$work_exit" -eq 0 ]] || return 1
     run_with_input "$work" jq -e --arg head "$head" '.status == "success" and .after_head == $head and .requested_content_verified' >/dev/null || return 1
     ai_sync_selection_matches "$repo" "$selection" "$head" || return 1
     [[ "$dry_run" != true ]] || return 0
@@ -4148,7 +4205,7 @@ retry_ai_sync_publication() {
 verify_ai_session_tests() {
     local repo_path="$1" test_command="$2" timeout_seconds="$3" artifact_dir="$4" work_json="$5"
     local gate_output gate_json=null gate_exit=0 post_work post_exit=0 unchanged=false status=failed
-    local before_head before_ref expected_head requested_content content_policy requested_tree error receipt
+    local before_head before_ref expected_head requested_content content_policy requested_tree staged_tree error receipt
     for receipt in test-result.stdout test.exit_code test-work; do
         if [[ -e "$artifact_dir/$receipt" || -L "$artifact_dir/$receipt" ]]; then
             jq -cn --arg command "$test_command" \
@@ -4164,6 +4221,7 @@ verify_ai_session_tests() {
     requested_content=$(run_with_input "$work_json" jq -c '.requested_content') || return 2
     content_policy=$(run_with_input "$work_json" jq -er '.requested_content_policy') || return 2
     requested_tree=$(run_with_input "$work_json" jq -r '.requested_tree') || return 2
+    staged_tree=$(run_with_input "$work_json" jq -er '.requested_staged_tree // "" | strings') || return 2
     gate_output=$(run_test_gate "$repo_path" "$test_command" "$timeout_seconds" "$artifact_dir") || gate_exit=$?
     ( set -C
       printf '%s\n' "$gate_output" > "$artifact_dir/test-result.stdout" &&
@@ -4171,7 +4229,7 @@ verify_ai_session_tests() {
     ) || return 2
     gate_json=$(run_with_input "$gate_output" jq -cs 'if length == 1 and (.[0] | type == "object") then .[0] else null end') || gate_json=null
     post_work=$(capture_ai_session_work "$repo_path" "$before_head" "$before_ref" "$artifact_dir/test-work" \
-        "$requested_content" "$content_policy" "$requested_tree") || post_exit=$?
+        "$requested_content" "$content_policy" "$requested_tree" "$staged_tree") || post_exit=$?
     printf '%s\n' "$post_work" > "$artifact_dir/test-work/work.json" || return 2
     if [[ "$post_exit" -eq 0 ]] && run_with_input "$post_work" jq -e --argjson before "$work_json" \
         '.status == "success" and .after_head == $before.after_head and .after_ref == $before.after_ref' >/dev/null; then
@@ -4426,7 +4484,7 @@ incomplete_ai_session_result() {
 }
 
 run_ai_session_workflow() {
-    local ai_session_worker_active=true before_head before_ref publication_target=null requested_content requested_tree
+    local ai_session_worker_active=true before_head before_ref publication_target=null requested_content requested_tree frozen_staged_tree=""
     local transport=failed transport_exit=2 status=failed result_exit=2 error='spawn failed' cleanup_status=not_started cleanup_exit=0
     local dependency_request="${session_dependency_request:-null}" dependency_before=null dependency_json=null dependency_exit=0
     local dep_update_python_context="${dep_update_python_context:-}" dependency_python_env=""
@@ -4505,6 +4563,9 @@ run_ai_session_workflow() {
     git -C "$repo_path" diff --binary HEAD > "$artifact_dir/before.diff" || return 2
     requested_content=$(capture_ai_requested_content "$repo_path" "$before_head" "$artifact_dir") || return 2
     requested_tree=$(cat "$artifact_dir/requested.tree") || return 2
+    if [[ "$requested_content_policy" == preserve ]]; then
+        frozen_staged_tree=$(cat "$artifact_dir/requested-staged.tree") || return 2
+    fi
     local existing_exit=0
     tmux has-session -t "=$session_name" > "$artifact_dir/ownership.stdout" 2> "$artifact_dir/ownership.stderr" || existing_exit=$?
     [[ "$existing_exit" -eq 1 ]] || { log_error "Unique NTM session name is already occupied or could not be checked"; return 4; }
@@ -4572,7 +4633,7 @@ run_ai_session_workflow() {
         work_json=$(jq -cen --arg before "$before_head" --arg before_ref "$before_ref" '{status:"failed",verified:false,error:"Selected checkout, branch or repository identity changed during AI work",before_head:$before,after_head:"",before_ref:$before_ref,after_ref:"",commits:[],remaining_paths:[],remaining_paths_verified:false}') || return 2
         work_exit=1
     else
-        work_json=$(capture_ai_session_work "$repo_path" "$before_head" "$before_ref" "$artifact_dir" "$requested_content" "$requested_content_policy" "$requested_tree") || work_exit=$?
+        work_json=$(capture_ai_session_work "$repo_path" "$before_head" "$before_ref" "$artifact_dir" "$requested_content" "$requested_content_policy" "$requested_tree" "$frozen_staged_tree") || work_exit=$?
     fi
     printf '%s\n' "$work_json" > "$artifact_dir/work.json"
     if [[ "$transport" == idle && "$work_exit" -eq 0 && "$cleanup_status" == confirmed ]]; then
@@ -4581,7 +4642,7 @@ run_ai_session_workflow() {
             dependency_json=$(prepare_dep_update_candidate "$repo_path" "$dependency_request" "$dependency_before" "$work_json" "$artifact_dir") || dependency_exit=$?
             if [[ "$dependency_exit" -eq 0 ]]; then
                 # Bind tests to the single normalized host commit.
-                work_json=$(capture_ai_session_work "$repo_path" "$before_head" "$before_ref" "$artifact_dir" "$requested_content" "$requested_content_policy" "$requested_tree") || dependency_exit=$?
+                work_json=$(capture_ai_session_work "$repo_path" "$before_head" "$before_ref" "$artifact_dir" "$requested_content" "$requested_content_policy" "$requested_tree" "$frozen_staged_tree") || dependency_exit=$?
                 printf '%s\n' "$work_json" > "$artifact_dir/work.json" || return 2
             fi
             if [[ "$dependency_exit" -eq 0 ]]; then

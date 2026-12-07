@@ -212,18 +212,44 @@ handle_wait() {
                 echo '{"success":false,"error_code":"SESSION_GONE","error":"owned session disappeared"}'
                 exit 3
                 ;;
-            session_work|session_dirty|session_extra_requested)
+            session_work|session_dirty|session_extra_requested|session_transient_file|session_transient_version|session_hidden_staging|session_grouped_work)
                 if [[ -n "${NTM_MOCK_PACKAGE_NAME:-}" ]]; then
                     jq --arg name "$NTM_MOCK_PACKAGE_NAME" --arg version "$NTM_MOCK_PACKAGE_VERSION" \
                         '.dependencies[$name]=$version' "$NTM_MOCK_REPO/package.json" > "$state_file.package" || exit 2
                     mv "$state_file.package" "$NTM_MOCK_REPO/package.json" || exit 2
                 fi
+                if [[ "$scenario" == session_grouped_work ]]; then
+                    git -C "$NTM_MOCK_REPO" commit -qm 'Original staged version' || exit 2
+                elif [[ "$scenario" == session_transient_version ]]; then
+                    cp "$NTM_MOCK_REPO/planned.txt" "$state_file.working" || exit 2
+                    printf 'unrequested intermediate bytes\n' > "$NTM_MOCK_REPO/planned.txt"
+                    git -C "$NTM_MOCK_REPO" add -- planned.txt || exit 2
+                    git -C "$NTM_MOCK_REPO" commit -qm 'Intermediate unrequested version' || exit 2
+                    cp "$state_file.working" "$NTM_MOCK_REPO/planned.txt" || exit 2
+                fi
                 git -C "$NTM_MOCK_REPO" add -- "${NTM_MOCK_WORK_FILE:-planned.txt}" || exit 2
-                if [[ "$scenario" == session_extra_requested ]]; then
+                if [[ "$scenario" == session_extra_requested || "$scenario" == session_transient_file ]]; then
                     printf 'unrequested extra controlled provider work\n' > "$NTM_MOCK_REPO/unrelated.txt"
                     git -C "$NTM_MOCK_REPO" add -- unrelated.txt || exit 2
                 fi
                 git -C "$NTM_MOCK_REPO" commit -qm 'Controlled provider fixture work' || exit 2
+                if [[ "$scenario" == session_transient_file ]]; then
+                    git -C "$NTM_MOCK_REPO" rm -q -- unrelated.txt || exit 2
+                    git -C "$NTM_MOCK_REPO" commit -qm 'Remove unrelated intermediate file' || exit 2
+                    # Model a no-ff merge. The intermediate file exists only
+                    # on the second-parent side, never in a first-parent tree.
+                    local side merge
+                    side=$(git -C "$NTM_MOCK_REPO" rev-parse HEAD) || exit 2
+                    merge=$(git -C "$NTM_MOCK_REPO" commit-tree "$side^{tree}" -p "$side~2" -p "$side" -m 'Merge provider work') || exit 2
+                    git -C "$NTM_MOCK_REPO" update-ref HEAD "$merge" "$side" || exit 2
+                elif [[ "$scenario" == session_grouped_work ]]; then
+                    git -C "$NTM_MOCK_REPO" add -- second.txt || exit 2
+                    git -C "$NTM_MOCK_REPO" commit -qm 'Second requested change' || exit 2
+                elif [[ "$scenario" == session_hidden_staging ]]; then
+                    printf 'unfinished index edit\n' > "$NTM_MOCK_REPO/planned.txt"
+                    git -C "$NTM_MOCK_REPO" add -- planned.txt || exit 2
+                    git -C "$NTM_MOCK_REPO" show HEAD:planned.txt > "$NTM_MOCK_REPO/planned.txt" || exit 2
+                fi
                 if [[ -n "${NTM_MOCK_FSMONITOR_HOOK:-}" ]]; then
                     git -C "$NTM_MOCK_REPO" config core.fsmonitor "$NTM_MOCK_FSMONITOR_HOOK" || exit 2
                 fi

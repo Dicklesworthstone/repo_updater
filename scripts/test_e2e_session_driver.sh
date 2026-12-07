@@ -823,6 +823,70 @@ test_ai_sync_cli_requested_content_is_not_replaceable() {
     done
 }
 
+test_ai_sync_cli_verifies_history_and_index_before_push() {
+    local scenario env_root repo before head work rc
+    for scenario in session_grouped_work session_transient_file session_transient_version session_hidden_staging; do
+        env_root=$(create_ai_cli_fixture ai-sync) || return 1
+        repo="$env_root/projects/repo"
+        before=$(git -C "$repo" rev-parse HEAD) || return 1
+        if [[ "$scenario" == session_grouped_work ]]; then
+            printf 'original staged request\n' > "$repo/planned.txt"
+            git -C "$repo" add -- planned.txt || return 1
+            printf 'original working request\n' > "$repo/planned.txt"
+            printf 'requested second change\n' > "$repo/second.txt"
+        fi
+        local -a options=()
+        [[ "$scenario" != session_hidden_staging ]] || options+=(--no-push)
+        rc=0
+        run_ai_cli_fixture "$env_root" ai-sync "$scenario" false --timeout=120 ${options[@]+"${options[@]}"} || rc=$?
+        head=$(git -C "$repo" rev-parse HEAD) || return 1
+        work=$(jq -ce '.data.repos[0].work' "$env_root/cli.stdout") || return 1
+        if [[ "$scenario" == session_grouped_work ]]; then
+            assert_equals 0 "$rc" "Multiple commits limited to requested paths can publish"
+            assert_equals 3 "$(jq '.commits | length' <<< "$work")" "Both original versions and the second file can publish"
+            assert_equals 'original staged request' "$(git -C "$repo" show HEAD~2:planned.txt)" "Original index bytes are valid in an intermediate commit"
+            assert_equals "$head" "$(git -C "$env_root/receiver.git" rev-parse refs/heads/main)" "Receiver gets the exact grouped commits"
+            local grouped_evidence
+            grouped_evidence=$(jq -r '.data.repos[0].evidence_dir' "$env_root/cli.stdout") || return 1
+            rc=0
+            run_ai_cli_fixture "$env_root" ai-sync ok false "--retry-push=$grouped_evidence" --dry-run --timeout=120 || rc=$?
+            assert_equals 0 "$rc" "Retry verifies the original staged version from the saved index"
+            continue
+        fi
+        assert_equals 1 "$rc" "$scenario is refused before publication"
+        assert_success "$scenario produced the exact requested final tree" jq -e '.requested_tree == .after_tree' <<< "$work"
+        assert_equals failed "$(jq -r .status <<< "$work")" "$scenario fails work validation"
+        assert_not_equals "$before" "$head" "Local provider commits are preserved"
+        assert_equals "$before" "$(git -C "$env_root/receiver.git" rev-parse refs/heads/main)" "Receiver retains the original tip"
+        assert_file_not_exists "$env_root/receiver.git/received-updates" "No publication was attempted"
+        if [[ "$scenario" == session_transient_file || "$scenario" == session_transient_version ]]; then
+            if [[ "$scenario" == session_transient_version ]]; then
+                assert_equals 'unrequested intermediate bytes' "$(git -C "$repo" show HEAD^:planned.txt)" "Unrequested bytes are reachable on a requested path"
+            else
+                assert_equals 'unrequested extra controlled provider work' "$(git -C "$repo" show HEAD^2^:unrelated.txt)" "Intermediate file is reachable from the proposed tip"
+            fi
+            assert_contains "$(jq -r .error <<< "$work")" 'history' "The refusal identifies the historical change"
+
+            # Version 2 receipts from earlier runs accepted this exact final
+            # tree. Recovery must recheck the reachable history independently.
+            local evidence target
+            evidence=$(jq -r '.data.repos[0].evidence_dir' "$env_root/cli.stdout") || return 1
+            target=$(bash -c 'source "$1"; get_commit_publication_target "$2"' _ "$E2E_RU_SCRIPT" "$repo") || return 1
+            jq -n --slurpfile selected "$evidence/checkout.json" --argjson work "$work" --argjson target "$target" '
+                $selected[0] as $c | {schema:2,repo:$c.repo,git_dir:$c.git_dir,checkout:$c,target:$target,
+                work:($work | del(.requested_staged_tree) | . + {status:"success",requested_content_verified:true,error:""})}' > "$evidence/publication-recovery.json"
+            rc=0
+            run_ai_cli_fixture "$env_root" ai-sync ok false "--retry-push=$evidence" --timeout=120 || rc=$?
+            assert_equals 1 "$rc" "A legacy receipt cannot authorize these intermediate changes"
+            assert_success "Retry reports its own historical-path refusal" jq -e '.data.repos[0].work.error | contains("history")' "$env_root/cli.stdout"
+            assert_equals "$before" "$(git -C "$env_root/receiver.git" rev-parse refs/heads/main)" "Retry preserves the receiver tip"
+        else
+            assert_equals '["planned.txt"]' "$(jq -c .remaining_paths <<< "$work")" "The unfinished index edit is reported"
+            assert_equals 'unfinished index edit' "$(git -C "$repo" show :planned.txt)" "The staged version remains recoverable"
+        fi
+    done
+}
+
 test_ai_cli_host_publication_success_and_refusal() {
     local command mode env_root repo_path before after result session key rc
     for command in ai-sync dep-update; do
@@ -1506,6 +1570,7 @@ run_native_tmux_test test_parallel_sessions
 run_native_tmux_test test_session_interrupt_recovery
 run_test test_ai_sync_cli_common_results
 run_test test_ai_sync_cli_requested_content_is_not_replaceable
+run_test test_ai_sync_cli_verifies_history_and_index_before_push
 run_test test_dep_update_cli_common_results
 run_test test_dep_update_cli_native_pnpm
 run_test test_dep_update_cli_pnpm_refuses_ignored_inputs
