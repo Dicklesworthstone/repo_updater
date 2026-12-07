@@ -878,6 +878,31 @@ test_prune_archive_moves_dirty_orphans() {
     unset RU_LAYOUT
 }
 
+test_prune_archive_preserves_linked_worktrees() {
+    setup_initialized_env
+    configure_placeholder_repo
+    local projects="$RU_PROJECTS_DIR" external="$E2E_TEMP_DIR/external" result rc=0
+    create_pushed_orphan owner
+    prune_git -C "$projects/owner" worktree add --quiet --detach "$external" HEAD || return 1
+    printf 'external edit\n' > "$external/README"
+    # A linked worktree can also be nested inside an otherwise movable clone.
+    create_orphan_repo container
+    prune_git -C "$projects/owner" worktree add --quiet --detach "$projects/container/nested" HEAD || return 1
+    create_orphan_repo shortcut
+    mkdir "$projects/shortcut/nested"
+    ln -s "$projects/owner/.git" "$projects/shortcut/nested/.git"
+    create_pushed_orphan ordinary
+    result=$("$E2E_RU_SCRIPT" prune --archive --json 2>/dev/null) || rc=$?
+    assert_equals 1 "$rc" "A mixed archive reports the kept repositories"
+    assert_success "All three dependencies are kept and the unrelated checkout is archived" jq -e \
+        '.data.completed == 1 and .data.kept == 3 and ([.data.orphans[] | select(.archive_blocker)] | length) == 3' <<< "$result"
+    assert_equals ' M README' "$(git -C "$external" status --short)" "External checkout still owns its modified file"
+    assert_equals "$(git -C "$projects/owner" rev-parse HEAD)" "$(git -C "$projects/container/nested" rev-parse HEAD)" "Nested checkout can still resolve its commit"
+    assert_dir_exists "$projects/owner/.git" "Owner remains in place"
+    assert_dir_not_exists "$projects/ordinary" "An independent repository moves"
+    e2e_cleanup
+}
+
 test_prune_keeps_clone_of_configured_repo_at_old_path() {
     setup_initialized_env
     configure_placeholder_repo
@@ -1001,7 +1026,7 @@ test_prune_archive_keeps_orphan_with_unreadable_config() {
     else
         assert_equals "1" "$exit_code" "Exits with code 1"
         assert_dir_exists "$RU_PROJECTS_DIR/tool-old/.git" "Orphan with unreadable origin kept"
-        assert_contains "$output" "cannot read its origin" "Explains why"
+        assert_contains "$output" "cannot read .git/config" "Identifies the unreadable origin configuration"
     fi
 
     e2e_cleanup
@@ -1308,6 +1333,7 @@ run_test test_prune_delete_force_overrides_unsaved_work
 run_test test_prune_delete_keeps_repos_git_cannot_inspect
 run_test test_prune_inspection_ignores_callers_git_environment
 run_test test_prune_archive_moves_dirty_orphans
+run_test test_prune_archive_preserves_linked_worktrees
 run_test test_prune_keeps_clone_of_configured_repo_at_old_path
 run_test test_prune_keeps_clone_left_by_as_rename
 run_test test_prune_json_reports_unsaved_work

@@ -18057,7 +18057,7 @@ _prune_git() {
 #   precious <path> an ignored path that may hold secrets or local state (only
 #                   with $2 == "full"); named in the listing, never blocking
 #   error <why>     what could not be checked; an error never counts as clean
-# With $2 == "origin" only the origin URL is read (enough for --archive).
+# With $2 == "archive" inspect the origin and links that depend on this location.
 _prune_inspect_orphan() {
     local dir="$1" depth="${2:-full}"
     local phys out rc line
@@ -18105,7 +18105,38 @@ _prune_inspect_orphan() {
         [[ -n "$key" ]] && printf 'origin\t%s\n' "$key"
     done
 
-    [[ "$depth" == "full" ]] || return 0
+    if [[ "$depth" == archive ]]; then
+        # Moving the owner's common Git directory breaks linked checkouts.
+        # This includes owners nested in ignored folders, bare repositories
+        # and deinitialized submodules. A .git file can also point *out* of
+        # the archive, leaving a linked checkout's registration behind.
+        local entry admin pointer
+        while IFS= read -r -d '' entry; do
+            [[ -n "$entry" ]] || return 0   # find completed successfully
+            if [[ "$entry" == */gitdir ]]; then
+                admin=${entry%/gitdir}
+                [[ -f "$admin/HEAD" && -f "$admin/commondir" ]] || continue
+                printf 'location\tregistered linked worktree depends on the current repository location\n'
+            elif [[ -L "$entry" ]]; then
+                printf 'location\tnested checkout uses a symbolic link for its Git directory\n'
+            else
+                # Relative submodule gitfiles and their object stores usually
+                # move together. An absolute pointer would keep its old path.
+                if ! IFS= read -r pointer < "$entry" || [[ "$pointer" != 'gitdir: '* ]] ||
+                   ! admin=$(_prune_git "${entry%/.git}" rev-parse --absolute-git-dir 2>/dev/null); then
+                    printf 'error\tcannot resolve nested .git file\n'
+                elif [[ -f "$admin/commondir" || "$pointer" == 'gitdir: /'* || "$admin" != "$phys/"* ]]; then
+                    printf 'location\tnested checkout depends on its current Git directory location\n'
+                else
+                    continue
+                fi
+            fi
+            return 0
+        done < <(find "$phys" \( -path '*/.git/objects' -type d -prune \) -o \
+            \( -name .git -o -path '*/worktrees/*/gitdir' \) \( -type f -o -type l \) -print0 && printf '\0')
+        printf 'error\tcannot finish checking worktree links\n'
+        return 0
+    fi
 
     if [[ "$repo_ok" != "true" ]]; then
         printf 'error\tgit cannot open it as a work tree (bare, corrupted, or owned by another user)\n'
@@ -18687,9 +18718,10 @@ cmd_prune() {
     # clone (uncommitted or untracked files, stashes, unpushed commits) is
     # kept by --delete; --archive only moves the folder, so it loses nothing.
     # Either can be overridden with --force. An inspection error never counts
-    # as clean. --archive needs only the origin check.
+    # as clean. Archive also keeps checkouts with location-dependent Git links.
     local inspect_depth="full"
-    [[ "$archive_mode" == "true" ]] && inspect_depth="origin"
+    [[ "$archive_mode" == "true" ]] && inspect_depth="archive"
+    local -A archive_blockers=()
     local -A orphan_clone_of=() orphan_unsaved=() orphan_error=() orphan_blockers=() orphan_precious=() orphan_precious_note=()
     local orphan kind detail
     for orphan in "${orphans[@]}"; do
@@ -18707,6 +18739,9 @@ cmd_prune() {
                 precious)
                     orphan_precious["$orphan"]+="${orphan_precious[$orphan]:+$'\n'}$detail"
                     ;;
+                location)
+                    archive_blockers["$orphan"]="$detail"
+                    ;;
                 *)
                     orphan_error["$orphan"]="$detail"
                     ;;
@@ -18719,11 +18754,14 @@ cmd_prune() {
             why="clone of configured repo ${orphan_clone_of[$orphan]} at an old path"
         fi
         if [[ -n "${orphan_error[$orphan]:-}" ]]; then
-            if [[ "$inspect_depth" == "origin" ]]; then
-                why+="${why:+; }cannot read its origin (${orphan_error[$orphan]})"
+            if [[ "$inspect_depth" == "archive" ]]; then
+                why+="${why:+; }cannot verify archive safety (${orphan_error[$orphan]})"
             else
                 why+="${why:+; }cannot check it for unsaved work (${orphan_error[$orphan]})"
             fi
+        fi
+        if [[ -n "${archive_blockers[$orphan]:-}" ]]; then
+            why+="${why:+; }${archive_blockers[$orphan]}"
         fi
         if [[ -n "${orphan_unsaved[$orphan]:-}" ]]; then
             why+="${why:+; }unsaved work: ${orphan_unsaved[$orphan]//$'\n'/, }"
@@ -18760,6 +18798,9 @@ cmd_prune() {
             local safe_path
             safe_path=$(json_escape "$path")
             json_array+="{\"path\":\"$safe_path\""
+            if [[ -n "${archive_blockers[$path]:-}" ]]; then
+                json_array+=",\"archive_blocker\":\"$(json_escape "${archive_blockers[$path]}")\""
+            fi
             if [[ -n "${orphan_clone_of[$path]:-}" ]]; then
                 json_array+=",\"clone_of\":\"$(json_escape "${orphan_clone_of[$path]}")\""
             fi
