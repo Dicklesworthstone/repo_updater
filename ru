@@ -14185,9 +14185,34 @@ get_repo_status() {
         return 1
     fi
 
-    local freshness=cached
+    local freshness=cached operation="" recovery="" git_dir marker unmerged
+    # Sync performs its own intervention checks before invoking this helper.
+    # Status must inspect the same worktree before overwriting FETCH_HEAD.
+    if [[ "$report_pin_drift" == true ]]; then
+        if ! git_dir=$(git -C "$repo_path" rev-parse --absolute-git-dir); then
+            echo "STATUS=inspection_failed AHEAD=-1 BEHIND=-1 DIRTY=null FRESHNESS=unavailable BRANCH="
+            return 1
+        fi
+        if recovery=$(git -C "$repo_path" rev-parse --verify --quiet refs/worktree/ru/autostash-recovery); then
+            operation=autostash_recovery
+        else
+            for marker in rebase-merge rebase-apply MERGE_HEAD CHERRY_PICK_HEAD REVERT_HEAD sequencer BISECT_START; do
+                if [[ -e "$git_dir/$marker" ]]; then
+                    operation=$marker
+                    break
+                fi
+            done
+        fi
+        if [[ -z "$operation" ]]; then
+            if ! unmerged=$(git -C "$repo_path" ls-files --unmerged); then
+                echo "STATUS=inspection_failed AHEAD=-1 BEHIND=-1 DIRTY=null FRESHNESS=unavailable BRANCH="
+                return 1
+            fi
+            [[ -z "$unmerged" ]] || operation=unmerged_index
+        fi
+    fi
     # A failed requested fetch cannot certify cached refs as current.
-    if [[ "$do_fetch" == "true" ]]; then
+    if [[ "$do_fetch" == "true" && -z "$operation" ]]; then
         if fetch_status_refs "$repo_path" "$requested_ref"; then
             freshness=fetched
         else
@@ -14208,6 +14233,10 @@ get_repo_status() {
             --porcelain=v1 --untracked-files=normal --ignore-submodules=none); then
         dirty=false
         [[ -z "$changes" ]] || dirty=true
+    fi
+    if [[ -n "$operation" ]]; then
+        echo "STATUS=conflict AHEAD=-1 BEHIND=-1 DIRTY=$dirty FRESHNESS=unavailable BRANCH=$branch OPERATION=$operation RECOVERY=$recovery"
+        return 0
     fi
     if [[ "$freshness" == failed ]]; then
         echo "STATUS=fetch_failed AHEAD=-1 BEHIND=-1 DIRTY=$dirty FRESHNESS=failed BRANCH=$branch"
@@ -16671,7 +16700,7 @@ cmd_status() {
     fi
 
     local repo_spec url branch custom_name local_path repo_id
-    local status ahead behind dirty freshness branch_name mismatch status_info status_display fetch
+    local status ahead behind dirty freshness branch_name mismatch status_info status_display fetch operation recovery details
     local -a rows=()
     if [[ "$JSON_OUTPUT" != true ]]; then
         log_info "Repository Status ($total repos)"
@@ -16693,7 +16722,7 @@ cmd_status() {
 
     for repo_spec in "${repos[@]}"; do
         resolve_repo_spec "$repo_spec" "$PROJECTS_DIR" "$LAYOUT" url branch custom_name local_path repo_id || continue
-        status=missing ahead=0 behind=0 dirty=false freshness=unavailable branch_name="" mismatch=false
+        status=missing ahead=0 behind=0 dirty=false freshness=unavailable branch_name="" mismatch=false operation="" recovery="" details=""
         if [[ -d "$local_path" ]]; then
             fetch="$FETCH_REMOTES"
             # A fetch writes refs and FETCH_HEAD. Verify origin before allowing
@@ -16705,9 +16734,10 @@ cmd_status() {
             status_info=$(get_repo_status "$local_path" "$fetch" "$branch") || :
             # Read by position. Valid Git branch names can contain equals signs
             # and text that resembles an internal status field.
-            run_with_input "$status_info" read -r status ahead behind dirty freshness branch_name
+            run_with_input "$status_info" read -r status ahead behind dirty freshness branch_name operation recovery
             status=${status#STATUS=} ahead=${ahead#AHEAD=} behind=${behind#BEHIND=}
             dirty=${dirty#DIRTY=} freshness=${freshness#FRESHNESS=} branch_name=${branch_name#BRANCH=}
+            operation=${operation#OPERATION=} recovery=${recovery#RECOVERY=}
             if [[ "$status" == not_git ]]; then
                 mismatch=false
             elif [[ "$mismatch" == true && "$FETCH_REMOTES" == true ]]; then
@@ -16715,14 +16745,19 @@ cmd_status() {
                 status_exit=1
             fi
             [[ "$status" != fetch_failed && "$status" != inspection_failed ]] || status_exit=1
+            if [[ "$status" == conflict ]]; then
+                [[ "$status_exit" -ne 0 ]] || status_exit=2
+                details=$(printf ',"operation":"%s"' "$operation")
+                [[ -z "$recovery" ]] || details+=$(printf ',"recovery_commit":"%s"' "$recovery")
+            fi
         elif [[ -e "$local_path" ]]; then
             status=not_git
         fi
 
         if [[ "$JSON_OUTPUT" == true ]]; then
-            rows+=("$(printf '{"repo":"%s","path":"%s","status":"%s","branch":"%s","requested_ref":"%s","ahead":%d,"behind":%d,"dirty":%s,"mismatch":%s,"freshness":"%s"}' \
+            rows+=("$(printf '{"repo":"%s","path":"%s","status":"%s","branch":"%s","requested_ref":"%s","ahead":%d,"behind":%d,"dirty":%s,"mismatch":%s,"freshness":"%s"%s}' \
                 "$(json_escape "$repo_id")" "$(json_escape "$local_path")" "$status" "$(json_escape "$branch_name")" \
-                "$(json_escape "$branch")" "$ahead" "$behind" "$dirty" "$mismatch" "$freshness")")
+                "$(json_escape "$branch")" "$ahead" "$behind" "$dirty" "$mismatch" "$freshness" "$details")")
         else
             # If there's a mismatch, override status display
             if [[ "$mismatch" == "true" ]]; then
@@ -16741,6 +16776,7 @@ cmd_status() {
                 esac
             fi
             [[ "$dirty" == "true" ]] && status_display="${status_display}${YELLOW}*${RESET}"
+            [[ "$status" != conflict ]] || branch_name="${branch_name:-detached} ($operation${recovery:+ $recovery})"
             [[ "$status" != pin_mismatch ]] || branch_name="${branch_name:-detached} (expected $branch)"
             printf "%-${max_repo_len}s  %-12b %-15s %d/%d\n" "$repo_id" "$status_display" "$branch_name" "$ahead" "$behind" >&2
         fi
@@ -37505,10 +37541,12 @@ _robot_docs_schemas() {
               "properties": {
                 "repo": {"type": "string", "description": "Repository identifier (owner/name)"},
                 "path": {"type": "string", "description": "Local filesystem path"},
-                "status": {"type": "string", "enum": ["current", "behind", "ahead", "diverged", "missing", "not_git", "no_upstream", "fetch_failed", "inspection_failed", "pin_mismatch", "mismatch", "collision", "invalid"], "description": "Checkout status relative to its configured pin and upstream"},
+                "status": {"type": "string", "enum": ["current", "behind", "ahead", "diverged", "missing", "not_git", "no_upstream", "fetch_failed", "inspection_failed", "pin_mismatch", "mismatch", "collision", "invalid", "conflict"], "description": "Checkout status relative to its configured pin and upstream"},
                 "branch": {"type": "string", "description": "Current branch name, empty when detached"},
                 "requested_ref": {"type": "string", "description": "Configured branch or tag, empty when unpinned"},
                 "configured_spec": {"type": "string", "description": "Configured request rejected as invalid or conflicting"},
+                "operation": {"type": "string", "description": "Git operation, unmerged_index or autostash_recovery holding this checkout"},
+                "recovery_commit": {"type": "string", "description": "Saved staged and working versions for an autostash recovery"},
                 "selected_spec": {"type": "string", "description": "First configured request selected for a conflicting destination"},
                 "freshness": {"type": "string", "enum": ["cached", "fetched", "failed", "unavailable"]},
                 "ahead": {"type": "integer", "description": "Commits ahead of remote"},

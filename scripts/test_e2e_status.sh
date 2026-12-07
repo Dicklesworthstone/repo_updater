@@ -294,6 +294,51 @@ test_status_inspects_submodules_and_reports_unreadable_indexes() {
     e2e_cleanup
 }
 
+test_status_reports_checkout_interventions() {
+    setup_status_env
+    init_test_config
+    local remote clone sibling output rc=0 saved before
+    remote=$(create_remote_repo "held")
+    clone=$(clone_to_projects "$remote" "held")
+    add_repo_to_config held
+    git -C "$clone" config "url.file://$remote.insteadOf" https://github.com/testowner/held
+    sibling="$TEST_PROJECTS_DIR/sibling"
+    git -C "$clone" worktree add -qb other "$sibling" HEAD || return 1
+    git -C "$sibling" branch -u origin/main >/dev/null
+    echo 'testowner/held as sibling' >> "$XDG_CONFIG_HOME/ru/repos.d/public.txt"
+
+    printf 'staged edit\n' > "$clone/file.txt"
+    git -C "$clone" add file.txt
+    printf 'working edit\n' > "$clone/file.txt"
+    saved=$(git -C "$clone" stash create) || return 1
+    git -C "$clone" update-ref refs/worktree/ru/autostash-recovery "$saved" "" || return 1
+    before=$(git -C "$clone" rev-parse --path-format=absolute --git-path FETCH_HEAD)
+    printf 'preserve interrupted fetch evidence\n' > "$before"
+    output=$("$E2E_RU_SCRIPT" status --fetch --json 2>/dev/null) || rc=$?
+    assert_equals 2 "$rc" "A held checkout requires intervention"
+    assert_success "Status names the recovery and exact snapshot while the sibling stays healthy" jq -e --arg oid "$saved"         '(.data.repos[] | select(.path | endswith("/held")) |
+         .status == "conflict" and .operation == "autostash_recovery" and .recovery_commit == $oid and .freshness == "unavailable") and
+         (.data.repos[] | select(.path | endswith("/sibling")) | .status == "current" and .freshness == "fetched")' <<< "$output"
+    assert_equals 'preserve interrupted fetch evidence' "$(cat "$before")" "Intervention blocks fetching into the affected worktree"
+
+    git -C "$clone" update-ref -d refs/worktree/ru/autostash-recovery "$saved"
+    git -C "$clone" commit -qam local || return 1
+    printf 'sibling edit\n' > "$sibling/file.txt"
+    git -C "$sibling" commit -qam other || return 1
+    git -C "$clone" merge --no-edit other >/dev/null 2>&1 && return 1
+    rc=0
+    output=$("$E2E_RU_SCRIPT" status --no-fetch --json 2>/dev/null) || rc=$?
+    assert_equals 2 "$rc" "Unfinished merge requires intervention in cached mode"
+    assert_success "Merge in progress is named" jq -e '.data.repos[] | select(.operation == "MERGE_HEAD" and .dirty)' <<< "$output"
+    git -C "$clone" merge --abort || return 1
+    git -C "$clone" merge --squash other >/dev/null 2>&1 && return 1
+    rc=0
+    output=$("$E2E_RU_SCRIPT" status --no-fetch --json 2>/dev/null) || rc=$?
+    assert_equals 2 "$rc" "An unresolved index without MERGE_HEAD still needs intervention"
+    assert_success "Squash conflict names the unmerged index" jq -e '.data.repos[] | select(.operation == "unmerged_index")' <<< "$output"
+    e2e_cleanup
+}
+
 test_status_multiple_repos() {
     setup_status_env
 
@@ -648,6 +693,7 @@ run_test test_status_shows_ahead
 run_test test_status_shows_diverged
 run_test test_status_shows_dirty
 run_test test_status_inspects_submodules_and_reports_unreadable_indexes
+run_test test_status_reports_checkout_interventions
 run_test test_status_multiple_repos
 run_test test_status_uses_only_the_configured_checkout
 run_test test_status_checks_configured_branch_and_tag

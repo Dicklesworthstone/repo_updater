@@ -1227,6 +1227,7 @@ fi
 | `no_upstream` | — | — | No tracking branch set |
 | `pin_mismatch` | -1 | -1 | The checkout does not match the branch or tag in the repo spec |
 | `fetch_failed` | -1 | -1 | The fetch failed or the remote no longer confirms the tracked branch or pinned tag. Status exits 1. |
+| `conflict` | -1 | -1 | The checkout has an unfinished Git operation, unresolved index entries or a pending autostash recovery. Status skips its fetch, names the operation and exits 2 when there are no inspection failures. For autostash recovery, JSON also includes the saved `recovery_commit`. |
 | `inspection_failed` | -1 | -1 | Git could not inspect the working tree or compare commit history. Status exits 1. An unreadable working tree has `dirty: null` in JSON. |
 | `mismatch` | -1 | -1 | The checkout's origin differs from the configured repository. Status skips the requested fetch and exits 1. |
 
