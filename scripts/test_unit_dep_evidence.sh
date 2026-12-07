@@ -679,6 +679,41 @@ test_dep_evidence_python_pins() {
         rc=0; result=$(dep_update_snapshot "$repo" "$request") || rc=$?
         assert_not_equals 0 "$rc" "Unsupported Python requirement is refused: $bad"
     done
+    mkdir -p "$repo/reqs/nested"
+    printf '%s\n' '--requirement reqs/nested/runtime.txt' '-r reqs/common.txt' > "$repo/requirements.txt"
+    printf '%s\n' '-r ../common.txt' 'demo-pkg==1.0.0' > "$repo/reqs/nested/runtime.txt"
+    printf '%s\n' 'other==2.0.0' > "$repo/reqs/common.txt"
+    git -C "$repo" add reqs || return 1
+    before=$(dep_update_snapshot "$repo" "$request") || return 1
+    evidence_json_assert "$before" '.files==["reqs/nested/runtime.txt"] and (.file_hashes|length)==3 and .direct_versions.other=="2.0.0"' 'Nested and shared includes retain the full manifest graph and the exact editable path'
+    printf '%s\n' '-r ../common.txt' 'demo-pkg==1.1.0' > "$repo/reqs/nested/runtime.txt"
+    after=$(dep_update_snapshot "$repo" "$request") || return 1
+    assert_success 'The selected nested version can advance' dep_update_verify "$before" "$after" "$request"
+    printf '%s\n' 'other==3.0.0' > "$repo/reqs/common.txt"
+    after=$(dep_update_snapshot "$repo" "$request") || return 1
+    rc=0; result=$(dep_update_verify "$before" "$after" "$request") || rc=$?
+    assert_not_equals 0 "$rc" 'An unrelated update in a shared include invalidates the candidate'
+    printf '%s\n' 'demo-pkg==1.0.0' > "$repo/reqs/common.txt"
+    printf '%s\n' '-r ../common.txt' 'demo-pkg==1.0.0' > "$repo/reqs/nested/runtime.txt"
+    before=$(dep_update_snapshot "$repo" "$request") || return 1
+    evidence_json_assert "$before" '.files==["reqs/common.txt","reqs/nested/runtime.txt"]' 'Every active declaration of the selected pin is bound'
+    printf '%s\n' 'demo-pkg==1.1.0' > "$repo/reqs/common.txt"
+    rc=0; result=$(dep_update_snapshot "$repo" "$request") || rc=$?
+    assert_not_equals 0 "$rc" 'An update of only one conflicting declaration fails'
+    printf '%s\n' '-r ../common.txt' 'demo-pkg==1.1.0' > "$repo/reqs/nested/runtime.txt"
+    after=$(dep_update_snapshot "$repo" "$request") || return 1
+    assert_success 'All equivalent direct pins may advance together' dep_update_verify "$before" "$after" "$request"
+    printf '%s\n' '-r nested/runtime.txt' > "$repo/reqs/common.txt"
+    rc=0; result=$(dep_update_snapshot "$repo" "$request") || rc=$?
+    assert_not_equals 0 "$rc" 'An indirect include cycle fails verification'
+    printf '%s\n' 'demo-pkg==1.0.0' > "$repo/untracked.txt"
+    printf '%s\n' 'demo-pkg==1.0.0' > "$root/external.txt"
+    ln -s reqs/nested "$repo/linked"
+    for bad in 'untracked.txt' '../external.txt' 'linked/runtime.txt' 'https://invalid.example/requirements.txt'; do
+        printf '%s\n' "-r $bad" 'demo-pkg==1.0.0' > "$repo/requirements.txt"
+        rc=0; result=$(dep_update_snapshot "$repo" "$request") || rc=$?
+        assert_not_equals 0 "$rc" "Refuse an include outside the verified manifest graph: $bad"
+    done
     printf 'demo-pkg==1.0.0\n' > "$repo/requirements.txt"
     printf '[project]\nname="competing"\n' > "$repo/pyproject.toml"
     rc=0; result=$(dep_update_snapshot "$repo" "$request") || rc=$?

@@ -1485,6 +1485,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shlex
 import subprocess
 import sys
 import urllib.parse
@@ -1505,6 +1506,55 @@ repo = Path(root).resolve()
 def fail(message):
     raise ValueError(message)
 
+def included_path(parent, token):
+    if token.startswith("/"):
+        fail("Expected a relative requirements include")
+    path = parent
+    for part in Path(token).parts:
+        if not path.is_dir():
+            fail("Invalid requirements include directory: " + str(path))
+        if part == "..":
+            if path == repo:
+                fail("Requirements include leaves the repository")
+            path = path.parent
+        else:
+            path = path / part
+            if path.is_symlink() or part.lower() == ".git":
+                fail("Requirements include crosses a symlink or Git directory: " + token)
+    relative = str(path.relative_to(repo))
+    tracked = subprocess.run(["git", "--literal-pathspecs", "-C", str(repo), "ls-files",
+                              "--stage", "-z", "--", relative], check=True, stdout=subprocess.PIPE)
+    entries = tracked.stdout.rstrip(b"\0").split(b"\0")
+    if (len(entries) != 1 or not re.fullmatch(rb"100(?:644|755) [0-9a-f]+ 0\t" +
+            re.escape(os.fsencode(relative)), entries[0]) or not path.is_file()):
+        fail("Requirements include must be a regular tracked file: " + relative)
+    return path
+
+def requirement_lines(path, visiting, stable, hashes):
+    relative = path.relative_to(repo).as_posix()
+    if relative in visiting:
+        fail("Cyclic requirements include: " + relative)
+    if relative in stable:
+        return
+    visiting.add(relative)
+    stable[relative] = []
+    content = path.read_bytes()
+    if mode in ("snapshot", "installed"):
+        hashes[relative] = subprocess.check_output(["git", "-C", str(repo), "hash-object",
+            "--path=" + relative, "--stdin"], input=content).decode("ascii").strip()
+    for number, raw in enumerate(content.decode("utf-8").splitlines(keepends=True), 1):
+        line = re.sub(r"(^|\s+)#.*$", "", raw.lstrip("\ufeff")).strip()
+        include = re.fullmatch(r"(?:-r[ \t]*|--requirement(?:[ \t]+|=))(.+)", line)
+        if include:
+            tokens = shlex.split(include[1])
+            if len(tokens) != 1 or not re.fullmatch(r"[\w./+ -]+", tokens[0]):
+                fail("Expected one local requirements include at {}:{}".format(relative, number))
+            stable[relative].append(raw)
+            yield from requirement_lines(included_path(path.parent, tokens[0]), visiting, stable, hashes)
+        else:
+            yield relative, number, raw, line
+    visiting.remove(relative)
+
 def manifest(target=""):
     path = repo / "requirements.txt"
     if not path.is_file() or path.is_symlink():
@@ -1513,11 +1563,11 @@ def manifest(target=""):
                      "poetry.lock", "uv.lock", "pylock.toml", "requirements.in"):
         if os.path.lexists(repo / filename):
             fail("Cannot establish standalone requirements.txt ownership beside " + filename)
-    pins, stable, extras = {}, [], {}
-    for line_number, raw in enumerate(path.read_bytes().decode("utf-8").splitlines(keepends=True), 1):
-        line = re.sub(r"(^|\s+)#.*$", "", raw.lstrip("\ufeff")).strip()
+    pins, stable, extras, hashes, target_files = {}, {}, {}, {}, set()
+    for relative, line_number, raw, line in requirement_lines(path, set(), stable, hashes):
+        lines = stable[relative]
         if not line:
-            stable.append(raw)
+            lines.append(raw)
             continue
         try:
             requirement = Requirement(line)
@@ -1528,7 +1578,7 @@ def manifest(target=""):
             # Match pip evaluation of a top-level requirement. Keep inactive
             # declarations byte-for-byte, even when they pin the target name.
             if requirement.marker and not requirement.marker.evaluate({"extra": ""}):
-                stable.append(raw)
+                lines.append(raw)
                 continue
             name = canonicalize_name(requirement.name)
             version = str(Version(specs[0].version))
@@ -1541,14 +1591,20 @@ def manifest(target=""):
                 match = re.match(r"^(\ufeff?\s*[A-Za-z0-9][A-Za-z0-9._-]*\s*(?:\[[^\]]*\]\s*)?==\s*)([^\s#;]+)", raw)
                 if match is None or Version(match[2]) != Version(version):
                     raise ValueError()
-                stable.append({"prefix": match[1], "suffix": raw[match.end(2):]})
+                target_files.add(relative)
+                lines.append({"prefix": match[1], "suffix": raw[match.end(2):]})
             else:
-                stable.append(raw)
+                lines.append(raw)
         except (ValueError, TypeError):
-            fail("Expected exact name==version pins throughout requirements.txt (line {})".format(line_number))
+            fail("Expected an exact pin or local requirements include at {}:{}".format(relative, line_number))
     if target and target not in pins:
         fail("The requested name is not a direct requirements pin")
-    return pins, stable, extras
+    for relative, expected in hashes.items():
+        included_path(repo, relative)
+        actual = subprocess.check_output(["git", "-C", str(repo), "hash-object", "--", relative])
+        if actual.decode("ascii").strip() != expected:
+            fail("Requirements changed during inspection: " + relative)
+    return pins, stable, extras, hashes, sorted(target_files)
 
 def active_project():
     project_env = repo / ".venv"
@@ -1638,13 +1694,15 @@ def inspect(command, environment, directory, extras=None):
     return packages
 
 try:
-    pins, stable, extras = manifest(sys.argv[3] if mode == "snapshot" else "")
+    pins, stable, extras, hashes, target_files = manifest(sys.argv[3] if mode == "snapshot" else "")
     if mode == "manifest":
         active_project()
         print(json.dumps(pins))
     elif mode == "snapshot":
         name = sys.argv[3]
-        print(json.dumps({"actual_version": pins[name], "declared_version": pins[name],
+        print(json.dumps({"status": "success", "manager": "pip", "name": name,
+            "manifest_path": "requirements.txt", "lockfile_path": None,
+            "files": target_files, "file_hashes": hashes, "actual_version": pins[name], "declared_version": pins[name],
             "dependency_key": name, "target_requirements": {"pip": pins[name]},
             "stable_manifest": stable, "direct_versions": pins, "lock_metadata": None,
             "target_source": {"kind": "pip-configured-sources"}, "resolution": None,
@@ -1719,7 +1777,7 @@ try:
                 fail("Installed Python distributions differ from the verified pip report")
             name = sys.argv[5]
 
-            if snapshot["actual_version"] != pins[name] or snapshot["direct_versions"] != pins:
+            if snapshot["actual_version"] != pins[name] or snapshot["direct_versions"] != pins or snapshot["file_hashes"] != hashes:
                 fail("Python requirements changed after candidate validation")
             print(json.dumps({"status": "success", "manager": "pip", "name": name, "actual_version": pins[name],
                 "installed": True, "dependency_scope": "direct-requirements", "transitive_lock": False,
@@ -2194,15 +2252,22 @@ dep_update_snapshot() {
         cargo) manifest_path=Cargo.toml; lock_path=Cargo.lock ;;
         go) manifest_path=go.mod; lock_path=go.sum ;;
         composer) manifest_path=composer.json; lock_path=composer.lock ;;
-        pip) manifest_path=requirements.txt; lock_path="" ;;
+        pip)
+            python=$(command -v python3) || return 3
+            if [[ -n "${dep_update_python_context:-}" ]]; then
+                python=$(jq -er '.python' "$dep_update_python_context") || return 3
+            fi
+            if ! _dep_update_evidence_file "$repo" requirements.txt ||
+               ! state=$(cd "$repo" && "$python" -I -c "$(dep_update_pip_code)" snapshot "$repo" "$name"); then
+                _dep_update_evidence_error pip "$name" unsupported_update "Cannot verify the tracked Python requirements"
+                return 3
+            fi
+            printf '%s\n' "$state"
+            return 0
+            ;;
         *) _dep_update_evidence_error "$manager" "$name" unsupported_update "No authoritative evidence adapter for this manager"; return 3 ;;
     esac
-    if [[ "$manager" == pip ]]; then
-        python=$(command -v python3) || return 3
-        if [[ -n "${dep_update_python_context:-}" ]]; then
-            python=$(jq -er '.python' "$dep_update_python_context") || return 3
-        fi
-    elif ! command -v "$manager" >/dev/null 2>&1; then
+    if ! command -v "$manager" >/dev/null 2>&1; then
         _dep_update_evidence_error "$manager" "$name" missing_tool "$manager is required to verify dependency resolution"
         return 3
     fi
@@ -2217,12 +2282,6 @@ dep_update_snapshot() {
     done
     files=$(jq -cn --arg manifest "$manifest_path" --arg lock "$lock_path" '[$manifest,$lock] | map(select(length > 0))') || return 3
     case "$manager" in
-        pip)
-            if ! state=$(cd "$repo" && "$python" -I -c "$(dep_update_pip_code)" snapshot "$repo" "$name"); then
-                _dep_update_evidence_error pip "$name" unsupported_update "Cannot verify the standalone exact Python requirements pins"
-                return 3
-            fi
-            ;;
         npm)
             manifest=$(jq -cse 'if length == 1 and (.[0] | type == "object") then .[0] else error("Invalid package.json") end' "$repo/package.json") || return 3
             lock=$(jq -cse 'if length == 1 and (.[0] | type == "object") then .[0] else error("Invalid npm lockfile") end' "$repo/$lock_path") || return 3
@@ -2444,7 +2503,8 @@ dep_update_verify() {
         def normalized($x): if $dep.manager == "composer" then ($x | ltrimstr("v")) else $x end;
         def direct_pins($x): $dep.manager == "pip" and $x.dependency_scope == "direct-requirements" and
             $x.transitive_lock == false and $x.lockfile_path == null and $x.manifest_path == "requirements.txt" and
-            $x.files == ["requirements.txt"] and $x.version_evidence == "declared-pin";
+            ($x.files | type == "array" and length > 0 and all(.[]; . as $path |
+                ($x.file_hashes[$path] | type == "string"))) and $x.version_evidence == "declared-pin";
         def valid($x): $x.status == "success" and ($x.file_hashes | type) == "object" and
             ($x.manifest_path | type) == "string" and ($x.file_hashes[$x.manifest_path] | type) == "string" and
             (if $dep.manager == "pip" then direct_pins($x) else

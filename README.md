@@ -3181,8 +3181,13 @@ A pin such as `requests[socks]==2.32.3` keeps its requested extras when its
 version changes. Candidate verification preserves the marker, extras, and all
 inactive declarations, and checks that the installed package provides each
 requested extra.
+Local `-r` and `--requirement` includes can split direct pins across tracked
+files. Include paths resolve relative to the declaring file and must stay
+inside the checkout. RU follows nested includes, compares all declarations,
+and admits edits only to the files that pin the selected package. Cycles,
+untracked files, symlinks, and remote includes fail discovery.
 Epoch and major-release increases are included with `--major`. Constraints,
-includes, hashes, ranges, direct URLs, competing manifests, and conflicting
+hashes, ranges, direct URLs, competing manifests, and conflicting
 active pins need a project-specific scan. Automatic updates support the
 same standalone exact pins with pip 23.0 or newer and Python virtual environment
 support. Each candidate installs into a fresh environment owned by RU. Host

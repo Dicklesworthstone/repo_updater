@@ -1314,7 +1314,15 @@ tx_native_pip_case() {
     printf 'Retained native pip fixture %s: %s\n' "$mode" "$root" >&2
     tx_python_wheels "$repo/wheelhouse" || return 1
     printf '\n.venv/\nwheelhouse/\n__pycache__/\n' >> "$repo/.gitignore"
-    printf '# Pinned direct requirements\nru-fixture-alpha[feature]==1.0.0; python_version >= "3"  # keep this comment\nru-fixture-alpha==0.1.0; python_version < "3"\nru-fixture-aux==0.5.0\n' > "$repo/requirements.txt"
+    local TX_PIP_REQUIREMENTS=requirements.txt
+    if [[ "$mode" == python-success ]]; then
+        TX_PIP_REQUIREMENTS=requirements/pins/runtime.txt
+        mkdir -p "$repo/requirements/pins" || return 1
+        printf '%s\n' '--requirement=requirements/shared.txt' > "$repo/requirements.txt"
+        printf '%s\n' '-r pins/runtime.txt' > "$repo/requirements/shared.txt"
+    fi
+    export TX_PIP_REQUIREMENTS
+    printf '# Pinned direct requirements\nru-fixture-alpha[feature]==1.0.0; python_version >= "3"  # keep this comment\nru-fixture-alpha==0.1.0; python_version < "3"\nru-fixture-aux==0.5.0\n' > "$repo/$TX_PIP_REQUIREMENTS"
     if [[ "$mode" == python-success ]]; then
         python3 -I - "$repo/requirements.txt" <<'PY'
 from pathlib import Path
@@ -1362,16 +1370,17 @@ PY
 #!/usr/bin/env bash
 set -uo pipefail
 repo=$(cat "$TX_ROOT/ntm.repo") || exit 2
-python3 -I - "$repo/requirements.txt" <<'PY'
+python3 -I - "$repo/$TX_PIP_REQUIREMENTS" <<'PY'
 from pathlib import Path
 import sys
 path = Path(sys.argv[1])
 path.write_text(path.read_text().replace("ru-fixture-alpha[feature]==1.0.0", "ru-fixture-alpha[feature]==1.1.0"))
 PY
-git -C "$repo" add requirements.txt || exit 2
+git -C "$repo" add "$TX_PIP_REQUIREMENTS" || exit 2
 git -C "$repo" commit -qm 'Update the selected Python pin' || exit 2
 AGENT
     git -C "$repo" add .gitignore requirements.txt runtime_check.py || return 1
+    if [[ "$mode" == python-success ]]; then git -C "$repo" add requirements || return 1; fi
     git -C "$repo" commit -qm 'Standalone Python transaction fixture' || return 1
     before=$(git -C "$repo" rev-parse HEAD) || return 1
     printf '%s\n' '{"results":[{"outdated":[{"name":"ru-fixture-alpha"}]}]}' > "$root/plan.json"
@@ -1386,7 +1395,7 @@ AGENT
         assert_equals 0 "$rc" 'Native Python discovery, install, tests and promotion complete'
         tx_json_assert "$result" '.deps_updated==1 and .dependencies[0].dependency_scope=="direct-requirements" and .dependencies[0].transitive_lock==false and .dependencies[0].lockfile_changed==false' 'Python success describes requirements evidence without inventing a lockfile'
         tx_json_assert "$result" '.dependencies[0].installed.actual_version=="1.1.0" and .dependencies[0].installed.resolved_packages["ru-fixture-leaf"].version=="1.0.0" and .dependencies[0].version_evidence=="pip-install-report-and-installed-metadata"' 'Native report and installed metadata include the requested version and transitive resolution'
-        assert_equals requirements.txt "$(git -C "$repo" diff --name-only "$before" "$after")" 'Only the selected requirements edit enters the original repository'
+        assert_equals "$TX_PIP_REQUIREMENTS" "$(git -C "$repo" diff --name-only "$before" "$after")" 'Only the nested file declaring the selected pin enters the update commit'
         assert_equals "$before" "$(git -C "$repo" rev-parse HEAD^)" 'Python promotion retains exactly one validated commit'
         assert_equals "$after" "$(jq -r .head "$root/python-tested")" 'Host tests exercised the exact promoted commit'
         environment=$(jq -r '.dependencies[0].installed.environment' <<< "$result") || return 1
