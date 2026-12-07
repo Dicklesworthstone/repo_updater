@@ -14572,6 +14572,25 @@ do_clone() {
     fi
 }
 
+sync_autostash_recovery_message() {
+    local saved="$1" ref=refs/worktree/ru/autostash-recovery
+    printf 'Autostash conflict: reconcile the saved edits in this checkout.\nInspect staged edits:\n  git diff %s^1 %s^2\nInspect unstaged edits:\n  git diff %s^2 %s\nAfter recovery, acknowledge this snapshot:\n  git update-ref -d %s %s\n' \
+        "$saved" "$saved" "$saved" "$saved" "$ref" "$saved"
+}
+
+# A failed --index application may leave a perfectly clean checkout. Pin the
+# original tracked snapshots in this worktree, independently of the shared
+# stash stack, until the user explicitly acknowledges their resolution.
+sync_hold_autostash_recovery() {
+    local repo="$1" saved="$2" ref=refs/worktree/ru/autostash-recovery
+    if ! git -C "$repo" update-ref "$ref" "$saved" ""; then
+        printf 'Autostash conflict: could not pin recovery %s at %s. Inspect git stash list and this commit before resuming.\n' "$saved" "$ref" >&2
+        return 1
+    fi
+    sync_autostash_recovery_message "$saved" >&2
+    return 1
+}
+
 # Native autostash normally reapplies only the working tree. When a file
 # contains two versions of an edit, that loses the staged version. Check the
 # installed Git's capabilities before allowing an integration to move HEAD.
@@ -14601,7 +14620,7 @@ sync_integrate_with_staging() {
         # during merge-autostash recovery. Compare both tracked trees with
         # the original edits integrated onto the new HEAD. Never drop a stash.
         if ! restored=$(git -C "$repo" stash create); then
-            printf 'Autostash conflict: could not inspect restored edits. Inspect git status and git stash list before resuming.\n' >&2
+            sync_hold_autostash_recovery "$repo" "$saved"
             return 1
         fi
         for before in "$saved^2" "$saved"; do
@@ -14613,7 +14632,7 @@ sync_integrate_with_staging() {
             if ! expected=$(git -C "$repo" merge-tree --write-tree --no-messages --merge-base="$saved^1" HEAD "$before") ||
                ! actual=$(git -C "$repo" rev-parse --verify "$after^{tree}") ||
                [[ "$actual" != "$expected" ]]; then
-                printf 'Autostash conflict: could not verify the restored index and working tree. Inspect git status and git stash list before resuming.\n' >&2
+                sync_hold_autostash_recovery "$repo" "$saved"
                 return 1
             fi
         done
@@ -14846,7 +14865,12 @@ do_pull() {
             log_warn "Diverged: $repo_name (needs manual merge or --rebase)"
         elif [[ "$output" =~ (conflict|CONFLICT) ]]; then
             reason="conflict"
-            log_error "Merge conflict: $repo_name"
+            local recovery_oid
+            if recovery_oid=$(git -C "$repo_path" rev-parse --verify --quiet refs/worktree/ru/autostash-recovery); then
+                log_warn "$repo_name: $(sync_autostash_recovery_message "$recovery_oid")"
+            else
+                log_error "Merge conflict: $repo_name"
+            fi
         else
             log_error "Pull failed: $repo_name"
         fi
@@ -15159,6 +15183,14 @@ process_single_repo_worker() {
             echo "FAIL:failed:$repo_label"
             return 0
         fi
+        local recovery_oid recovery_message
+        if recovery_oid=$(git -C "$local_path" rev-parse --verify --quiet refs/worktree/ru/autostash-recovery); then
+            recovery_message=$(sync_autostash_recovery_message "$recovery_oid")
+            log_warn "$repo_label: $recovery_message" >&2
+            write_result "$repo_label" "pull" "conflict" "0" "$recovery_message" "$local_path"
+            echo "CONFLICT:conflict:$repo_label"
+            return 0
+        fi
         for marker in MERGE_HEAD CHERRY_PICK_HEAD REVERT_HEAD rebase-merge rebase-apply sequencer BISECT_START; do
             if [[ -e "$git_dir/$marker" ]]; then
                 log_warn "Git operation in progress ($marker): $repo_label" >&2
@@ -15270,6 +15302,9 @@ sync_completion_key() {
         _prune_identity_keys "$path"
     else
         validate_configured_checkout "$path" "$url" "$branch" || return 1
+        if git -C "$path" rev-parse --verify --quiet refs/worktree/ru/autostash-recovery >/dev/null; then
+            return 1
+        fi
         root=$(agent_sweep_repo_root "$path") || return 1
         git_dir=$(agent_sweep_repo_git_dir "$root") || return 1
         common_dir=$(git -C "$root" rev-parse --git-common-dir) || return 1

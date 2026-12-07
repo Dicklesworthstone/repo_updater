@@ -555,7 +555,15 @@ Git with `stash.index` support. On older Git, use `git stash push`, sync, and
 restore that stash with `git stash pop --index`. If Git retains an autostash
 after a restore conflict, sync reports the conflict for inspection. Some Git
 versions also leave a backup on a successful merge. Sync verifies both restored
-trees and leaves that backup and previous stash entries intact.
+trees and leaves that backup and previous stash entries intact. When Git cannot
+restore both versions, `ru` pins the original snapshot in this checkout at
+`refs/worktree/ru/autostash-recovery`. Subsequent syncs, including `--resume`,
+report the conflict until you reconcile the saved changes. In the affected
+checkout, inspect `git diff <snapshot>^1 <snapshot>^2` for staged edits and
+`git diff <snapshot>^2 <snapshot>` for unstaged edits. Once you have restored
+or otherwise resolved them, run the exact `git update-ref -d` command in the
+conflict message. The snapshot stays available even if the shared stash entry
+is dropped in another worktree.
 
 **Ad-hoc sync:** You can also pass repo URLs directly without adding them to config:
 ```bash

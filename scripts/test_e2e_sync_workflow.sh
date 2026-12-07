@@ -1576,6 +1576,7 @@ test_autostash_preserves_staged_and_working_versions() {
         assert_equals 'index-only bytes' "$(git -C "$clone" show :file1.txt)" "$strategy preserves the staged version"
         assert_equals 'working-tree-only bytes' "$(cat "$clone/file1.txt")" "$strategy preserves the working-tree version"
         assert_contains "$(git -C "$clone" stash list --format=%H)" "$prior_stash" "$strategy preserves the user's earlier stash entry"
+        assert_equals '' "$(git -C "$clone" rev-parse --verify --quiet refs/worktree/ru/autostash-recovery)" "$strategy success leaves no recovery hold"
         e2e_preserve_on_failure
         e2e_cleanup
     done
@@ -1604,6 +1605,26 @@ test_autostash_reports_failed_index_restore() {
     assert_equals 'original staged' "$(git -C "$clone" show 'stash@{0}^2:file1.txt')" 'Git retains the staged version in recovery'
     assert_equals 'original unstaged' "$(git -C "$clone" show 'stash@{0}:file1.txt')" 'Git retains the working version in recovery'
     assert_equals "$clone" "$(jq -r '.pending | join(",")' "$XDG_STATE_HOME/ru/sync_state.json")" 'The failed restoration keeps the checkout pending'
+
+    local ref=refs/worktree/ru/autostash-recovery recovery sibling="$E2E_TEMP_DIR/sibling"
+    recovery=$(git -C "$clone" rev-parse --verify "$ref") || return 1
+    git -C "$clone" worktree add -q --detach "$sibling" HEAD || return 1
+    assert_equals '' "$(git -C "$sibling" rev-parse --verify --quiet "$ref")" 'A sibling checkout has no recovery hold'
+    git -C "$clone" stash drop -q || return 1
+    run_ru_sync --autostash --json
+    assert_equals 2 "$RU_EXIT_CODE" 'A fresh sync sees the hold even after the shared stash is dropped'
+    assert_contains "$RU_STDOUT" "git update-ref -d $ref $recovery" 'The result identifies the exact recovery to acknowledge'
+    assert_equals 'original staged' "$(git -C "$clone" show "$ref^2:file1.txt")" 'The index survives removal of the shared stash'
+    assert_equals 'original unstaged' "$(git -C "$clone" show "$ref:file1.txt")" 'The working tree survives removal of the shared stash'
+    git -C "$clone" restore --source="$ref^2" --staged -- file1.txt || return 1
+    git -C "$clone" restore --source="$ref" --worktree -- file1.txt || return 1
+    run_ru_sync --resume --autostash --json
+    assert_equals 2 "$RU_EXIT_CODE" 'Resume preserves the hold until the user acknowledges the recovery'
+    git -C "$clone" update-ref -d "$ref" "$recovery" || return 1
+    run_ru_sync --resume --autostash --json
+    assert_equals 0 "$RU_EXIT_CODE" 'Acknowledging the recovered snapshot allows resume to finish'
+    assert_equals 'original staged' "$(git -C "$clone" show :file1.txt)" 'Acknowledgement preserves the restored index'
+    assert_equals 'original unstaged' "$(cat "$clone/file1.txt")" 'Acknowledgement preserves the restored working tree'
     e2e_preserve_on_failure
     e2e_cleanup
 }
