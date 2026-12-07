@@ -14253,7 +14253,11 @@ checkout_requested_ref() {
     if git -C "$repo_path" show-ref --verify --quiet "refs/heads/$requested"; then
         git -C "$repo_path" checkout --no-overwrite-ignore "$requested" -- || return $?
     elif git -C "$repo_path" show-ref --verify --quiet "refs/remotes/origin/$requested"; then
-        git -C "$repo_path" checkout --no-overwrite-ignore -b "$requested" --track "refs/remotes/origin/$requested" -- || return $?
+        # Let Git set upstream when origin's fetch refspec maps this branch.
+        # An explicit pin can also fetch outside a single-branch clone's
+        # refspec. Git refuses --track there, but can still select the tip.
+        git -c branch.autoSetupMerge=true -C "$repo_path" checkout --no-overwrite-ignore \
+            -b "$requested" "refs/remotes/origin/$requested" -- || return $?
     elif git -C "$repo_path" show-ref --verify --quiet "refs/tags/$requested"; then
         git -C "$repo_path" checkout --no-overwrite-ignore --detach "refs/tags/$requested" -- || return $?
     else

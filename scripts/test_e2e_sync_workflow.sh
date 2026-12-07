@@ -1033,6 +1033,34 @@ test_sync_matching_branch_pin_needs_no_tracking_change() {
     e2e_cleanup
 }
 
+test_sync_selects_branch_outside_single_branch_clone() {
+    sync_test_setup
+    create_test_remote pins narrow 2
+    local remote="${REMOTE_REGISTRY[pins/narrow]}" clone="$RU_PROJECTS_DIR/narrow" refspec expected
+    git -C "$remote" branch release HEAD^ || return 1
+    configure_ru_repos pins/narrow@release
+    sync_test_finalize_mock
+    git clone -q --single-branch "$remote" "$clone" || return 1
+    git -C "$clone" remote set-url origin https://github.com/pins/narrow
+    git -C "$clone" config "url.$remote.insteadOf" https://github.com/pins/narrow
+    refspec=$(git -C "$clone" config --get-all remote.origin.fetch)
+
+    run_ru_sync --json
+    assert_equals 0 "$RU_EXIT_CODE" "An explicit pin selects a branch outside a single-branch clone"
+    assert_equals refs/heads/release "$(git -C "$clone" symbolic-ref HEAD)" "The requested branch is attached"
+    assert_equals "$(git -C "$remote" rev-parse release)" "$(git -C "$clone" rev-parse HEAD)" "The checkout uses the requested branch tip"
+    assert_equals "$refspec" "$(git -C "$clone" config --get-all remote.origin.fetch)" "Pin selection preserves the narrow fetch configuration"
+
+    expected=$(git -C "$remote" rev-parse HEAD)
+    git -C "$remote" update-ref refs/heads/release "$expected" || return 1
+    run_ru_sync --json
+    assert_equals 0 "$RU_EXIT_CODE" "The explicit pin continues to update without a default upstream"
+    assert_equals updated "$(jq -r '.data.repos[0].status' <<< "$RU_STDOUT")" "The subsequent fast-forward is reported"
+    assert_equals "$expected" "$(git -C "$clone" rev-parse HEAD)" "The second sync integrates the new release commit"
+    e2e_preserve_on_failure
+    e2e_cleanup
+}
+
 test_sync_branch_pin_refuses_stale_missing_origin() {
     local parallel remote branch clone before expected
     for parallel in 1 2; do
@@ -2392,6 +2420,7 @@ run_test test_custom_ports_select_distinct_services
 run_test test_sync_can_change_a_detached_pin
 run_test test_sync_branch_pin_uses_requested_origin
 run_test test_sync_matching_branch_pin_needs_no_tracking_change
+run_test test_sync_selects_branch_outside_single_branch_clone
 run_test test_sync_branch_pin_refuses_stale_missing_origin
 run_test test_sync_requires_fresh_unpinned_upstream
 run_test test_sync_detached_pin_dirty_autostash
