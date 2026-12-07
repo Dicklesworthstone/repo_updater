@@ -12659,6 +12659,7 @@ SYNC OPTIONS:
 STATUS OPTIONS:
     --fetch              Fetch remotes first (default)
     --no-fetch           Skip fetch, use cached state
+    --parallel N, -j N   Inspect N independent repositories concurrently
 
 INIT OPTIONS:
     --example            Include example repositories in initial config
@@ -16666,8 +16667,96 @@ cmd_sync() {
     exit $rc
 }
 
+# Inspect one configured checkout. The parent formats the resulting record in
+# configuration order regardless of when each Git operation finished.
+status_probe_checkout() {
+    local path="$1" url="$2" branch="$3" fetch="$FETCH_REMOTES" mismatch=false info
+    if [[ ! -d "$path" ]]; then
+        local state=missing
+        [[ ! -e "$path" ]] || state=not_git
+        printf 'false STATUS=%s AHEAD=0 BEHIND=0 DIRTY=false FRESHNESS=unavailable BRANCH=\n' "$state"
+        return
+    fi
+    # A fetch updates refs and FETCH_HEAD; check origin before allowing it.
+    if check_remote_mismatch "$path" "$url"; then
+        mismatch=true
+        fetch=false
+    fi
+    info=$(get_repo_status "$path" "$fetch" "$branch") || :
+    [[ "$info" == STATUS=* && "$info" != *$'\n'* ]] || return 1
+    printf '%s %s\n' "$mismatch" "$info"
+}
+
+# Fetches from linked worktrees write shared tracking refs. Give all checkouts
+# that share a Git directory to one worker, while other groups run concurrently.
+collect_status_probes() (
+    local width="$1" total="${#repos[@]}" directory index slot group pid row common key physical
+    local url branch custom_name path repo_id
+    local -a pids=() groups=() urls=() branches=() paths=()
+    local -A group_by_key=()
+    directory=$(mktemp_dir) || return 1
+    trap 'for pid in "${pids[@]+"${pids[@]}"}"; do wait "$pid" 2>/dev/null || :; done
+          rm -f -- "$directory"/[0-9]*
+          rmdir "$directory"' EXIT
+    trap 'exit 130' HUP INT TERM
+    for ((index=0; index<total; index++)); do
+        resolve_repo_spec "${repos[index]}" "$PROJECTS_DIR" "$LAYOUT" url branch custom_name path repo_id || return 1
+        urls[index]=$url branches[index]=$branch paths[index]=$path
+        key="row:$index"
+        if [[ "$FETCH_REMOTES" == true && -e "$path/.git" ]]; then
+            common="$path/.git"
+            if [[ ! -d "$common" || -e "$common/commondir" ]]; then
+                if common=$(git -C "$path" rev-parse --git-common-dir 2>/dev/null && printf .); then
+                    common=${common%$'\n.'}
+                    [[ "$common" == /* ]] || common="$path/$common"
+                fi
+            fi
+            if [[ -d "$common" ]] && physical=$(cd -P -- "$common" && printf '%s.' "$PWD"); then
+                key="git:$physical"
+            fi
+        fi
+        if [[ -z "${group_by_key[$key]+set}" ]]; then group_by_key[$key]=${#groups[@]}; fi
+        group=${group_by_key[$key]}
+        groups[group]+=" $index"
+    done
+    local count=${#groups[@]}
+    if (( ${#width} > ${#count} )) || (( width > count )); then width=$count; fi
+    for ((group=0; group<count; group++)); do
+        while :; do
+            for ((slot=0; slot<width; slot++)); do
+                pid=${pids[slot]:-}
+                if [[ -z "$pid" ]] || ! kill -0 "$pid" 2>/dev/null; then break; fi
+            done
+            (( slot < width )) && break
+            sleep 0.05
+        done
+        [[ -z "$pid" ]] || wait "$pid" || :
+        (
+            for index in ${groups[group]}; do
+                status_probe_checkout "${paths[index]}" "${urls[index]}" "${branches[index]}" > "$directory/$index" || :
+            done
+        ) &
+        pids[slot]=$!
+    done
+    for pid in "${pids[@]+"${pids[@]}"}"; do wait "$pid" || :; done
+    pids=()
+    for ((index=0; index<total; index++)); do
+        if IFS= read -r row < "$directory/$index" && [[ "$row" == *' STATUS='* ]]; then
+            printf '%s\n' "$row"
+        else
+            echo 'false STATUS=inspection_failed AHEAD=-1 BEHIND=-1 DIRTY=null FRESHNESS=unavailable BRANCH='
+        fi
+    done
+    echo complete
+)
+
 cmd_status() {
     local status_exit=0
+    if [[ ! "$PARALLEL" =~ ^[1-9][0-9]*$ ]]; then
+        log_error "Status parallelism must be a positive integer: $PARALLEL"
+        emit_command_refusal status invalid_parallelism 4
+        return 4
+    fi
     if ! git_routing_environment_safe; then
         log_error "Inherited Git routing overrides prevent status from inspecting the configured checkout"
         [[ "$JSON_OUTPUT" != true ]] || emit_structured "$(build_json_envelope status '{"error":{"reason":"unsafe_git_environment"}}' '{"exit_code":4}')"
@@ -16700,7 +16789,7 @@ cmd_status() {
     fi
 
     local repo_spec url branch custom_name local_path repo_id
-    local status ahead behind dirty freshness branch_name mismatch status_info status_display fetch operation recovery details
+    local status ahead behind dirty freshness branch_name mismatch status_info status_display operation recovery details
     local -a rows=()
     if [[ "$JSON_OUTPUT" != true ]]; then
         log_info "Repository Status ($total repos)"
@@ -16720,39 +16809,45 @@ cmd_status() {
         printf "%-${max_repo_len}s  %-12s %-15s %s\n" "$(printf '%*s' "$max_repo_len" '' | tr ' ' '-')" "------------" "---------------" "------------" >&2
     fi
 
-    for repo_spec in "${repos[@]}"; do
-        resolve_repo_spec "$repo_spec" "$PROJECTS_DIR" "$LAYOUT" url branch custom_name local_path repo_id || continue
-        status=missing ahead=0 behind=0 dirty=false freshness=unavailable branch_name="" mismatch=false operation="" recovery="" details=""
-        if [[ -d "$local_path" ]]; then
-            fetch="$FETCH_REMOTES"
-            # A fetch writes refs and FETCH_HEAD. Verify origin before allowing
-            # it, even when another checkout now occupies the configured path.
-            if check_remote_mismatch "$local_path" "$url"; then
-                mismatch=true
-                fetch=false
-            fi
-            status_info=$(get_repo_status "$local_path" "$fetch" "$branch") || :
-            # Read by position. Valid Git branch names can contain equals signs
-            # and text that resembles an internal status field.
-            run_with_input "$status_info" read -r status ahead behind dirty freshness branch_name operation recovery
-            status=${status#STATUS=} ahead=${ahead#AHEAD=} behind=${behind#BEHIND=}
-            dirty=${dirty#DIRTY=} freshness=${freshness#FRESHNESS=} branch_name=${branch_name#BRANCH=}
-            operation=${operation#OPERATION=} recovery=${recovery#RECOVERY=}
-            if [[ "$status" == not_git ]]; then
-                mismatch=false
-            elif [[ "$mismatch" == true && "$FETCH_REMOTES" == true ]]; then
-                status=mismatch freshness=unavailable ahead=-1 behind=-1
-                status_exit=1
-            fi
-            [[ "$status" != fetch_failed && "$status" != inspection_failed ]] || status_exit=1
-            if [[ "$status" == conflict ]]; then
-                [[ "$status_exit" -ne 0 ]] || status_exit=2
-                details=$(printf ',"operation":"%s"' "$operation")
-                [[ -z "$recovery" ]] || details+=$(printf ',"recovery_commit":"%s"' "$recovery")
-            fi
-        elif [[ -e "$local_path" ]]; then
-            status=not_git
+    local -a probes=()
+    local index=0
+    if [[ "$PARALLEL" != 1 ]] && (( ${#repos[@]} > 1 )); then
+        mapfile -t probes < <(collect_status_probes "$PARALLEL")
+        if [[ "${probes[${#repos[@]}]:-}" != complete ]]; then
+            log_error "Status workers did not finish collecting the fleet"
+            emit_command_refusal status status_collection_failed 3
+            return 3
         fi
+    fi
+    for repo_spec in "${repos[@]}"; do
+        resolve_repo_spec "$repo_spec" "$PROJECTS_DIR" "$LAYOUT" url branch custom_name local_path repo_id || return 3
+        operation="" recovery="" details=""
+        if [[ -n "${probes[index]:-}" ]]; then
+            status_info="${probes[index]}"
+        else
+            status_info=$(status_probe_checkout "$local_path" "$url" "$branch") ||
+                status_info='false STATUS=inspection_failed AHEAD=-1 BEHIND=-1 DIRTY=null FRESHNESS=unavailable BRANCH='
+        fi
+        ((index++))
+        # Read by position. Valid Git branch names can contain equals signs
+        # and text that resembles an internal status field.
+        run_with_input "$status_info" read -r mismatch status ahead behind dirty freshness branch_name operation recovery
+        status=${status#STATUS=} ahead=${ahead#AHEAD=} behind=${behind#BEHIND=}
+        dirty=${dirty#DIRTY=} freshness=${freshness#FRESHNESS=} branch_name=${branch_name#BRANCH=}
+        operation=${operation#OPERATION=} recovery=${recovery#RECOVERY=}
+        if [[ "$status" == not_git ]]; then
+            mismatch=false
+        elif [[ "$mismatch" == true && "$FETCH_REMOTES" == true ]]; then
+            status=mismatch freshness=unavailable ahead=-1 behind=-1
+            status_exit=1
+        fi
+        [[ "$status" != fetch_failed && "$status" != inspection_failed ]] || status_exit=1
+        if [[ "$status" == conflict ]]; then
+            [[ "$status_exit" -ne 0 ]] || status_exit=2
+            details=$(printf ',"operation":"%s"' "$operation")
+            [[ -z "$recovery" ]] || details+=$(printf ',"recovery_commit":"%s"' "$recovery")
+        fi
+
 
         if [[ "$JSON_OUTPUT" == true ]]; then
             rows+=("$(printf '{"repo":"%s","path":"%s","status":"%s","branch":"%s","requested_ref":"%s","ahead":%d,"behind":%d,"dirty":%s,"mismatch":%s,"freshness":"%s"%s}' \
@@ -37114,7 +37209,8 @@ _robot_docs_commands() {
       "description": "Show repository status without making changes",
       "flags": [
         {"flag": "--fetch", "description": "Fetch remotes first (default)"},
-        {"flag": "--no-fetch", "description": "Skip fetch, use cached state"}
+        {"flag": "--no-fetch", "description": "Skip fetch, use cached state"},
+        {"flag": "--parallel N, -j N", "description": "Inspect independent repositories concurrently (default: 4)"}
       ]
     },
     {

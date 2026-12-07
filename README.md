@@ -575,6 +575,7 @@ ru sync owner/repo1 owner/repo2 https://github.com/owner/repo3
 |------|-------------|
 | `--fetch` | Fetch remotes first (default) |
 | `--no-fetch` | Skip fetch, use cached state |
+| `--parallel N`, `-j N` | Inspect up to N independent repositories concurrently (default: 4). Output follows configuration order. Fetches in linked worktrees run serially when they share Git refs. |
 
 **`ru add`**
 | Flag | Description |

@@ -339,6 +339,58 @@ test_status_reports_checkout_interventions() {
     e2e_cleanup
 }
 
+test_status_parallel_fetches_independent_repositories() {
+    setup_status_env
+    init_test_config
+    local repo remote clone sibling output rc=0 probe="$E2E_TEMP_DIR/probe" real_git
+    mkdir "$probe"
+    real_git=$(command -v git)
+    for repo in first second; do
+        remote=$(create_remote_repo "$repo")
+        clone=$(clone_to_projects "$remote" "$repo")
+        git -C "$clone" config "url.file://$remote.insteadOf" "https://github.com/testowner/$repo"
+        add_repo_to_config "$repo"
+        if [[ "$repo" == first ]]; then
+            sibling="$TEST_PROJECTS_DIR/sibling"
+            git -C "$clone" worktree add -qb other "$sibling" HEAD || return 1
+            git -C "$sibling" branch -u origin/main >/dev/null
+            echo 'testowner/first as sibling' >> "$XDG_CONFIG_HOME/ru/repos.d/public.txt"
+        fi
+    done
+    # The first and second repositories must both enter fetch before either
+    # can finish. The sibling must start after the first fetch releases the
+    # shared reference database. Every fetch still goes to a real bare repo.
+    cat > "$E2E_MOCK_BIN/git" <<'SH'
+#!/usr/bin/env bash
+if [[ "$1" == -C && "$3" == fetch ]]; then
+    name=${2##*/}
+    if [[ "$name" == sibling && ! -f "$STATUS_PROBE/first.done" ]]; then exit 82; fi
+    : > "$STATUS_PROBE/$name.entered"
+    if [[ "$name" != sibling ]]; then
+        for ((n=0; n<400; n++)); do
+            [[ -f "$STATUS_PROBE/first.entered" && -f "$STATUS_PROBE/second.entered" ]] && break
+            sleep 0.05
+        done
+        [[ -f "$STATUS_PROBE/first.entered" && -f "$STATUS_PROBE/second.entered" ]] || exit 83
+    fi
+    "$STATUS_REAL_GIT" "$@" || exit $?
+    : > "$STATUS_PROBE/$name.done"
+    exit 0
+fi
+exec "$STATUS_REAL_GIT" "$@"
+SH
+    chmod +x "$E2E_MOCK_BIN/git"
+    output=$(STATUS_PROBE="$probe" STATUS_REAL_GIT="$real_git" "$E2E_RU_SCRIPT" status -j2 --json --fetch 2>/dev/null) || rc=$?
+    assert_equals 0 "$rc" "Independent fetches overlap and shared references are serialized"
+    assert_success "Parallel rows stay in configured order and every checkout is fresh" jq -e --arg p "$TEST_PROJECTS_DIR" \
+        '(.data.repos | map(.path)) == [($p+"/first"), ($p+"/sibling"), ($p+"/second")] and all(.data.repos[]; .status == "current" and .freshness == "fetched")' <<< "$output"
+    assert_success "The linked worktree was also fetched" test -f "$probe/sibling.done"
+    rc=0
+    output=$("$E2E_RU_SCRIPT" -j0 status --json 2>/dev/null) || rc=$?
+    assert_equals 4 "$rc" "Invalid status concurrency refuses the run"
+    e2e_cleanup
+}
+
 test_status_multiple_repos() {
     setup_status_env
 
@@ -694,6 +746,7 @@ run_test test_status_shows_diverged
 run_test test_status_shows_dirty
 run_test test_status_inspects_submodules_and_reports_unreadable_indexes
 run_test test_status_reports_checkout_interventions
+run_test test_status_parallel_fetches_independent_repositories
 run_test test_status_multiple_repos
 run_test test_status_uses_only_the_configured_checkout
 run_test test_status_checks_configured_branch_and_tag
