@@ -703,6 +703,21 @@ test_dep_evidence_python_pins() {
     printf '%s\n' '-r ../common.txt' 'demo-pkg==1.1.0' > "$repo/reqs/nested/runtime.txt"
     after=$(dep_update_snapshot "$repo" "$request") || return 1
     assert_success 'All equivalent direct pins may advance together' dep_update_verify "$before" "$after" "$request"
+    printf '%s\n' '-c reqs/common.txt' 'demo-pkg[extra]>=1,<2' > "$repo/requirements.txt"
+    printf '%s\n' 'demo-pkg==1.0.0' 'transitive==9.1.0' > "$repo/reqs/common.txt"
+    before=$(dep_update_snapshot "$repo" "$request") || return 1
+    evidence_json_assert "$before" '.files==["reqs/common.txt"] and .direct_versions=={"demo-pkg":"1.0.0"}' 'A constraint supplies the version only for an actual direct requirement'
+    printf '%s\n' 'demo-pkg==1.1.0' 'transitive==9.1.0' > "$repo/reqs/common.txt"
+    after=$(dep_update_snapshot "$repo" "$request") || return 1
+    assert_success 'An in-range constraint update preserves the direct declaration' dep_update_verify "$before" "$after" "$request"
+    printf '%s\n' 'demo-pkg==1.1.0' 'transitive==9.2.0' > "$repo/reqs/common.txt"
+    after=$(dep_update_snapshot "$repo" "$request") || return 1
+    rc=0; dep_update_verify "$before" "$after" "$request" >/dev/null || rc=$?
+    assert_not_equals 0 "$rc" 'A transitive-only constraint remains immutable'
+    printf '%s\n' 'demo-pkg==2.0.0' > "$repo/reqs/common.txt"
+    rc=0; dep_update_snapshot "$repo" "$request" >/dev/null || rc=$?
+    assert_not_equals 0 "$rc" 'The pin must satisfy the unchanged direct range'
+    printf '%s\n' '-r reqs/nested/runtime.txt' > "$repo/requirements.txt"
     printf '%s\n' '-r nested/runtime.txt' > "$repo/reqs/common.txt"
     rc=0; result=$(dep_update_snapshot "$repo" "$request") || rc=$?
     assert_not_equals 0 "$rc" 'An indirect include cycle fails verification'

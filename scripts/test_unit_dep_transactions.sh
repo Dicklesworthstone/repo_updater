@@ -1263,7 +1263,7 @@ test_dep_transaction_native_yarn() {
 }
 
 tx_python_wheels() {
-    python3 -I - "$1" <<'PY'
+    python3 -I - "$1" "${2:-}" <<'PY'
 import base64
 import csv
 import hashlib
@@ -1274,12 +1274,15 @@ import zipfile
 
 directory = Path(sys.argv[1])
 directory.mkdir()
-for name, version, dependencies in [
+packages = [
     ("ru-fixture-alpha", "1.0.0", ['ru-fixture-leaf==1.0.0; extra == "feature"']),
     ("ru-fixture-alpha", "1.1.0", ['ru-fixture-leaf==1.0.0; extra == "feature"']),
     ("ru-fixture-aux", "0.5.0", []),
     ("ru-fixture-leaf", "1.0.0", []),
-]:
+]
+if sys.argv[2] == "python-success":
+    packages.append(("ru-fixture-alpha", "2.0.0", ['ru-fixture-leaf==1.0.0; extra == "feature"']))
+for name, version, dependencies in packages:
     module = name.replace("-", "_")
     metadata = module + "-" + version + ".dist-info"
     files = {
@@ -1312,24 +1315,27 @@ tx_native_pip_case() {
     TX_ROOT="$root"; repo="$root/project"
     export TX_ROOT TX_MODE PATH TX_REAL_NPM PIP_NO_INDEX PIP_USER PYTHONPATH PYTHONHOME
     printf 'Retained native pip fixture %s: %s\n' "$mode" "$root" >&2
-    tx_python_wheels "$repo/wheelhouse" || return 1
+    tx_python_wheels "$repo/wheelhouse" "$mode" || return 1
     printf '\n.venv/\nwheelhouse/\n__pycache__/\n' >> "$repo/.gitignore"
     local TX_PIP_REQUIREMENTS=requirements.txt
     if [[ "$mode" == python-success ]]; then
         TX_PIP_REQUIREMENTS=requirements/pins/runtime.txt
         mkdir -p "$repo/requirements/pins" || return 1
         printf '%s\n' '--requirement=requirements/shared.txt' > "$repo/requirements.txt"
-        printf '%s\n' '-r pins/runtime.txt' > "$repo/requirements/shared.txt"
+        printf '%s\n' '--constraint=pins/runtime.txt' 'ru-fixture-alpha[feature]>=1,<2; python_version >= "3"' \
+            'ru-fixture-aux==0.5.0' > "$repo/requirements/shared.txt"
     fi
     export TX_PIP_REQUIREMENTS
-    printf '# Pinned direct requirements\nru-fixture-alpha[feature]==1.0.0; python_version >= "3"  # keep this comment\nru-fixture-alpha==0.1.0; python_version < "3"\nru-fixture-aux==0.5.0\n' > "$repo/$TX_PIP_REQUIREMENTS"
     if [[ "$mode" == python-success ]]; then
+        printf '%s\n' 'ru-fixture-alpha==1.0.0  # keep this comment' 'ru-fixture-leaf==1.0.0' > "$repo/$TX_PIP_REQUIREMENTS"
         python3 -I - "$repo/requirements.txt" <<'PY'
 from pathlib import Path
 import sys
 with Path(sys.argv[1]).open("a") as manifest:
     manifest.write("#" + " retain requirements comments" * 6000 + "\n")
 PY
+    else
+        printf '# Pinned direct requirements\nru-fixture-alpha[feature]==1.0.0; python_version >= "3"  # keep this comment\nru-fixture-alpha==0.1.0; python_version < "3"\nru-fixture-aux==0.5.0\n' > "$repo/$TX_PIP_REQUIREMENTS"
     fi
     python3 -I -m venv "$repo/.venv" > "$root/venv.stdout" 2> "$root/venv.stderr" || return 1
     # Site configuration and its relative source must survive the fresh clone.
@@ -1374,7 +1380,10 @@ python3 -I - "$repo/$TX_PIP_REQUIREMENTS" <<'PY'
 from pathlib import Path
 import sys
 path = Path(sys.argv[1])
-path.write_text(path.read_text().replace("ru-fixture-alpha[feature]==1.0.0", "ru-fixture-alpha[feature]==1.1.0"))
+text = path.read_text()
+for name in ("ru-fixture-alpha", "ru-fixture-alpha[feature]"):
+    text = text.replace(name + "==1.0.0", name + "==1.1.0")
+path.write_text(text)
 PY
 git -C "$repo" add "$TX_PIP_REQUIREMENTS" || exit 2
 git -C "$repo" commit -qm 'Update the selected Python pin' || exit 2

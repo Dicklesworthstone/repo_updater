@@ -1530,13 +1530,16 @@ def included_path(parent, token):
         fail("Requirements include must be a regular tracked file: " + relative)
     return path
 
-def requirement_lines(path, visiting, stable, hashes):
+def requirement_lines(path, constraint, visiting, roles, stable, hashes):
     relative = path.relative_to(repo).as_posix()
     if relative in visiting:
         fail("Cyclic requirements include: " + relative)
     if relative in stable:
+        if roles[relative] != constraint:
+            fail("File is used as both requirements and constraints: " + relative)
         return
     visiting.add(relative)
+    roles[relative] = constraint
     stable[relative] = []
     content = path.read_bytes()
     if mode in ("snapshot", "installed"):
@@ -1544,15 +1547,17 @@ def requirement_lines(path, visiting, stable, hashes):
             "--path=" + relative, "--stdin"], input=content).decode("ascii").strip()
     for number, raw in enumerate(content.decode("utf-8").splitlines(keepends=True), 1):
         line = re.sub(r"(^|\s+)#.*$", "", raw.lstrip("\ufeff")).strip()
-        include = re.fullmatch(r"(?:-r[ \t]*|--requirement(?:[ \t]+|=))(.+)", line)
+        include = re.fullmatch(r"(-[rc])\s*(.+)|(--requirement|--constraint)(?:[ \t]+|=)(.+)", line)
         if include:
-            tokens = shlex.split(include[1])
+            option = include[1] or include[3]
+            tokens = shlex.split(include[2] or include[4])
             if len(tokens) != 1 or not re.fullmatch(r"[\w./+ -]+", tokens[0]):
                 fail("Expected one local requirements include at {}:{}".format(relative, number))
             stable[relative].append(raw)
-            yield from requirement_lines(included_path(path.parent, tokens[0]), visiting, stable, hashes)
+            yield from requirement_lines(included_path(path.parent, tokens[0]), option in ("-c", "--constraint"),
+                                         visiting, roles, stable, hashes)
         else:
-            yield relative, number, raw, line
+            yield relative, number, raw, line, constraint
     visiting.remove(relative)
 
 def manifest(target=""):
@@ -1563,8 +1568,8 @@ def manifest(target=""):
                      "poetry.lock", "uv.lock", "pylock.toml", "requirements.in"):
         if os.path.lexists(repo / filename):
             fail("Cannot establish standalone requirements.txt ownership beside " + filename)
-    pins, stable, extras, hashes, target_files = {}, {}, {}, {}, set()
-    for relative, line_number, raw, line in requirement_lines(path, set(), stable, hashes):
+    direct, exact, limits, stable, extras, hashes, target_files = {}, {}, {}, {}, {}, {}, set()
+    for relative, line_number, raw, line, constraint in requirement_lines(path, False, set(), {}, stable, hashes):
         lines = stable[relative]
         if not line:
             lines.append(raw)
@@ -1572,8 +1577,7 @@ def manifest(target=""):
         try:
             requirement = Requirement(line)
             specs = list(requirement.specifier)
-            if (len(specs) != 1 or specs[0].operator != "==" or requirement.url
-                    or "*" in specs[0].version):
+            if requirement.url or (constraint and requirement.extras):
                 raise ValueError()
             # Match pip evaluation of a top-level requirement. Keep inactive
             # declarations byte-for-byte, even when they pin the target name.
@@ -1581,12 +1585,20 @@ def manifest(target=""):
                 lines.append(raw)
                 continue
             name = canonicalize_name(requirement.name)
-            version = str(Version(specs[0].version))
-            if name in pins and Version(pins[name]) != Version(version):
-                raise ValueError()
-            pins[name] = version
+            if not constraint:
+                direct[name] = True
             if requirement.extras:
                 extras.setdefault(name, set()).update(map(canonicalize_name, requirement.extras))
+            if len(specs) != 1 or specs[0].operator != "==" or "*" in specs[0].version:
+                # Ranges are immutable. A separate exact pin must supply the
+                # baseline for every direct dependency before we can update it.
+                limits.setdefault(name, []).append(requirement.specifier)
+                lines.append(raw)
+                continue
+            version = str(Version(specs[0].version))
+            if name in exact and Version(exact[name]) != Version(version):
+                raise ValueError()
+            exact[name] = version
             if name == target:
                 match = re.match(r"^(\ufeff?\s*[A-Za-z0-9][A-Za-z0-9._-]*\s*(?:\[[^\]]*\]\s*)?==\s*)([^\s#;]+)", raw)
                 if match is None or Version(match[2]) != Version(version):
@@ -1596,7 +1608,11 @@ def manifest(target=""):
             else:
                 lines.append(raw)
         except (ValueError, TypeError):
-            fail("Expected an exact pin or local requirements include at {}:{}".format(relative, line_number))
+            fail("Unsupported or conflicting requirement at {}:{}".format(relative, line_number))
+    for name in direct:
+        if name not in exact or not all(spec.contains(exact[name], prereleases=True) for spec in limits.get(name, [])):
+            fail("An exact pin satisfying the declared requirements is required for " + name)
+    pins = {name: exact[name] for name in direct}
     if target and target not in pins:
         fail("The requested name is not a direct requirements pin")
     for relative, expected in hashes.items():
@@ -1604,7 +1620,7 @@ def manifest(target=""):
         actual = subprocess.check_output(["git", "-C", str(repo), "hash-object", "--", relative])
         if actual.decode("ascii").strip() != expected:
             fail("Requirements changed during inspection: " + relative)
-    return pins, stable, extras, hashes, sorted(target_files)
+    return pins, stable, extras, hashes, sorted(target_files), limits
 
 def active_project():
     project_env = repo / ".venv"
@@ -1694,10 +1710,11 @@ def inspect(command, environment, directory, extras=None):
     return packages
 
 try:
-    pins, stable, extras, hashes, target_files = manifest(sys.argv[3] if mode == "snapshot" else "")
+    pins, stable, extras, hashes, target_files, limits = manifest(sys.argv[3] if mode == "snapshot" else "")
     if mode == "manifest":
         active_project()
-        print(json.dumps(pins))
+        print(json.dumps({name: {"version": version, "limits": [str(spec) for spec in limits.get(name, [])]}
+                          for name, version in pins.items()}))
     elif mode == "snapshot":
         name = sys.argv[3]
         print(json.dumps({"status": "success", "manager": "pip", "name": name,
@@ -2983,6 +3000,7 @@ import time
 
 try:
     import pip
+    from pip._vendor.packaging.specifiers import SpecifierSet
     from pip._vendor.packaging.utils import canonicalize_name
     from pip._vendor.packaging.version import Version
 except ImportError:
@@ -2993,12 +3011,14 @@ def fail(message, code):
     print(message)
     sys.exit(code)
 
-pins = {name: Version(version) for name, version in json.load(sys.stdin).items()}
+pins = json.load(sys.stdin)
 
 rows = []
 deadline = time.monotonic() + int(sys.argv[1])
 structured = Version(pip.__version__) >= Version("25.1")
-for name, current in pins.items():
+for name, pin in pins.items():
+    current = Version(pin["version"])
+    limits = [SpecifierSet(value) for value in pin["limits"]]
     try:
         with tempfile.TemporaryDirectory() as tmpdir:
             log = Path(tmpdir) / "index.log"
@@ -3038,6 +3058,10 @@ for name, current in pins.items():
         versions = [Version(value) for value in releases]
         if canonicalize_name(found) != name or not versions or latest != max(versions):
             raise ValueError
+        allowed = [v for v in versions if all(spec.contains(v, prereleases=True) for spec in limits)]
+        if not allowed:
+            fail("No release satisfies the declared requirements for " + name, 5)
+        latest = max(allowed)
     except (IndexError, KeyError, TypeError, ValueError):
         fail("pip returned incomplete version data for " + name, 6)
     if latest > current:

@@ -3215,8 +3215,13 @@ files. Include paths resolve relative to the declaring file and must stay
 inside the checkout. RU follows nested includes, compares all declarations,
 and admits edits only to the files that pin the selected package. Cycles,
 untracked files, symlinks, and remote includes fail discovery.
-Epoch and major-release increases are included with `--major`. Constraints,
-hashes, ranges, direct URLs, competing manifests, and conflicting
+Local `-c` and `--constraint` files can supply the exact version for a direct
+requirement such as `requests>=2,<3`. Discovery selects the newest release
+within the declared ranges. During an update the range stays intact and the
+selected package's exact pins can change. Constraints on transitive packages
+remain part of the verified input and never become update targets.
+Epoch and major-release increases are included with `--major`. Hashes,
+direct requirements without an exact pin, direct URLs, competing manifests, and conflicting
 active pins need a project-specific scan. Automatic updates support the
 same standalone exact pins with pip 23.0 or newer and Python virtual environment
 support. Each candidate installs into a fresh environment owned by RU. Host
@@ -3253,7 +3258,7 @@ Discovery support and automatic update verification are separate contracts:
 | Cargo | One direct registry dependency identified by its workspace member, kind and platform, resolved by `cargo metadata --locked --offline`. With Python 3.11 or newer, the selected member's explicit version requirement and `Cargo.lock` may change, including major-version updates; all other manifest settings and direct resolutions stay unchanged. Renamed dependencies and normal, development, build and target-specific declarations are supported. Shared workspace requirements, declarations the TOML reader cannot bind, and environments without `tomllib` retain lockfile-only support. The required resolution must already be available to the offline reader. |
 | Go | A root module with tracked `go.mod` and `go.sum`, an unambiguous native read-only module graph, and target archive/module checksums. Workspaces and replacement-based resolutions require manual handling. |
 | Composer | One direct locked package with native manifest/lock validation and the standard `vendor` layout. Installed package metadata must agree with the requested package and locked version. |
-| pip | Standalone tracked root `requirements.txt` containing exact direct pins. Only the selected pin can change, preserving all other file content. A fresh owned virtual environment, native pip installation report, archive hashes, installed distribution metadata and dependency checks verify the requested package and its resolved dependencies. |
+| pip | Standalone tracked root `requirements.txt` with each active direct dependency pinned in the requirements or their local constraints. Only the selected package's exact pins can change, preserving other declarations, ranges and file content. A fresh owned virtual environment, native pip installation report, archive hashes, installed distribution metadata and dependency checks verify the requested package and its resolved dependencies. |
 
 Unrelated direct dependencies and manifest settings must remain unchanged.
 The target requirement may remain unchanged when its range already permits the
