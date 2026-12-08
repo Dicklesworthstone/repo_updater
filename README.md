@@ -3108,7 +3108,7 @@ A discovery preview (`--dry-run`) requires jq and the project’s package manage
 
 `ru dep-update` detects these manifests. Automatic discovery currently has
 adapters for npm, pnpm, standalone Yarn Classic, Cargo (requires `cargo-outdated`), Go modules, Composer, and
-standalone Python requirements files with exact pins.
+standalone Python requirements files with exact pins, and locked Pipenv projects.
 
 | Manager | Detection Files | Discovery |
 |---------|-----------------|-----------|
@@ -3118,7 +3118,8 @@ standalone Python requirements files with exact pins.
 | composer | `composer.json` | `composer outdated --direct --locked --format=json` |
 | pnpm | `packageManager`, `pnpm-lock.yaml`, `pnpm-workspace.yaml` | `pnpm outdated --format json` per project |
 | yarn | `yarn.lock` | Yarn Classic `yarn outdated --json` for standalone projects with a v1 lockfile |
-| pip/pipenv | `requirements.txt`, `pyproject.toml`, `setup.py`, `Pipfile` | `pip index versions` for a standalone root `requirements.txt` with exact package pins. Other Python manifest forms return an unsupported-scan error. |
+| pip | `requirements.txt`, `pyproject.toml`, `setup.py` | `pip index versions` for a root `requirements.txt` with exact package pins. |
+| pipenv | `Pipfile`, `Pipfile.lock` | `pipenv verify` and a fresh `pipenv lock` in a temporary project, comparing active direct runtime and development requirements. |
 | bundler | `Gemfile` | Explicit unsupported-scan error |
 | maven/gradle | `pom.xml`, `build.gradle`, `build.gradle.kts` | Explicit unsupported-scan error |
 
@@ -3220,6 +3221,16 @@ RU validates the frozen lock, binds the target to its exact importer and
 declaration, and verifies the physical installed package before and after tests.
 Automatic test selection runs each updated importer's test command from that
 project's directory; `--test-cmd` can provide a combined workspace suite.
+
+For a locked Pipenv project, `ru dep-update --manager=pipenv --dry-run` reports
+the current locked version and the version Pipenv resolves under the existing
+Pipfile constraints. Both files must be tracked. The scan needs Pipenv and
+Python 3.11 or newer with pip. Select the interpreter required by the project.
+RU resolves a private copy and leaves the project lock and virtual environment
+intact. Results identify direct packages from the default or development
+category. Stale locks and failed resolutions fail the scan. Custom categories,
+non-registry dependencies, competing Python manifests and projects that load a dotenv file require a
+project-specific scan. Applying a Pipenv update is currently manual.
 
 For a standalone Python `requirements.txt`, RU reads each `name==version` pin and
 queries the indexes configured for `python3 -m pip`. It compares PEP 440

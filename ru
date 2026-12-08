@@ -975,7 +975,10 @@ detect_package_managers() {
     fi
 
     # pip (Python)
-    if [[ -f "$repo_path/pyproject.toml" ]]; then
+    if [[ -f "$repo_path/Pipfile" && -f "$repo_path/Pipfile.lock" ]]; then
+        managers+=("pipenv")
+        files["pipenv"]="Pipfile"
+    elif [[ -f "$repo_path/pyproject.toml" ]]; then
         managers+=("pip")
         files["pip"]="pyproject.toml"
     elif [[ -f "$repo_path/requirements.txt" ]]; then
@@ -3108,6 +3111,153 @@ print(json.dumps({"manager": "pip", "status": "ok", "outdated": rows}))
     esac
 }
 
+# Resolve the original Pipfile in a private project. Pipenv's installed-tree
+# report can miss every dependency on a clean checkout.
+_dep_scan_pipenv() {
+    local repo="$1" result rc=0
+    if ! command -v pipenv >/dev/null || ! command -v python3 >/dev/null; then
+        _dep_scan_error pipenv missing_tool "Pipenv discovery requires pipenv and python3"
+        return 3
+    fi
+    if ! _dep_update_evidence_file "$repo" Pipfile || ! _dep_update_evidence_file "$repo" Pipfile.lock; then
+        _dep_scan_error pipenv unsupported_scan "Pipenv discovery requires a regular tracked Pipfile and Pipfile.lock"
+        return 3
+    fi
+    result=$(python3 -I -c '
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+import tempfile
+from urllib.parse import urlsplit
+import venv
+try:
+    import tomllib
+    from pip._vendor.packaging.markers import Marker
+    from pip._vendor.packaging.specifiers import SpecifierSet
+    from pip._vendor.packaging.utils import canonicalize_name
+    from pip._vendor.packaging.version import Version
+except ImportError:
+    sys.exit(2)
+
+def reject(message):
+    raise ValueError(message)
+
+def direct_packages(manifest):
+    if set(manifest) - {"source", "packages", "dev-packages", "requires", "scripts"}:
+        reject("Custom Pipfile categories or resolver settings require a project-specific scan")
+    for source in manifest["source"]:
+        url = urlsplit(source["url"])
+        if not ((url.scheme in ("http", "https") and url.netloc) or
+                (url.scheme == "file" and not url.netloc and url.path.startswith("/"))):
+            reject("Expected an absolute Pipfile registry URL")
+    requires = manifest.get("requires", {})
+    python = ".".join(map(str, sys.version_info[:3]))
+    if (set(requires) - {"python_version", "python_full_version"} or
+            any(v not in ("*", python[:python.rfind(".")], python) for v in requires.values())):
+        reject("Select the Python interpreter required by the Pipfile")
+    direct = {}
+    for section, category in (("packages", "default"), ("dev-packages", "develop")):
+        for key, setting in manifest.get(section, {}).items():
+            name = canonicalize_name(key)
+            if not re.fullmatch(r"[a-z0-9]+(?:-[a-z0-9]+)*", name):
+                reject("Invalid registry package name in Pipfile")
+            options = {"version": setting} if isinstance(setting, str) else setting
+            if not isinstance(options, dict) or set(options) - {"version", "markers", "extras", "index"}:
+                reject("Only registry dependencies are supported: " + name)
+            if "markers" in options and not Marker(options["markers"]).evaluate({"extra": ""}):
+                continue
+            if name in direct:
+                reject("Ambiguous direct declaration for " + name)
+            version = options.get("version", "*")
+            direct[name] = (category, SpecifierSet("" if version == "*" else version))
+    return direct
+
+def versions(lock, direct):
+    if set(lock) - {"_meta", "default", "develop"}:
+        reject("Custom lock categories require a project-specific scan")
+    selected = {}
+    for name, (category, allowed) in direct.items():
+        entry = lock[category][name]
+        if (set(entry) & {"file", "path", "git", "editable", "hg", "svn", "bzr"} or
+                not entry["version"].startswith("==") or not entry.get("hashes") or
+                not all(re.fullmatch("sha256:[0-9a-f]{64}", h) for h in entry["hashes"])):
+            reject("Missing exact registry lock and hashes for " + name)
+        version = Version(entry["version"][2:])
+        if not allowed.contains(version, prereleases=True):
+            reject("Locked version does not satisfy the Pipfile for " + name)
+        selected[name] = version
+    return selected
+
+try:
+    root = Path(sys.argv[1]).resolve()
+    for filename in ("requirements.txt", "requirements.in", "setup.py", "setup.cfg", "poetry.lock", "uv.lock", "pylock.toml"):
+        if os.path.lexists(root / filename):
+            reject("Cannot establish sole Pipenv ownership beside " + filename)
+    metadata = root / "pyproject.toml"
+    if os.path.lexists(metadata):
+        if not metadata.is_file() or metadata.is_symlink():
+            reject("Expected a regular pyproject.toml")
+        data = tomllib.loads(metadata.read_text(encoding="utf-8"))
+        if set(data) - {"tool"} or set(data.get("tool", {})) - {"pytest", "ruff", "black", "mypy", "isort", "coverage"}:
+            reject("Competing project metadata requires a project-specific scan")
+    if (root / ".env").exists() or os.environ.get("PIPENV_DOTENV_LOCATION"):
+        reject("Export the project settings explicitly for a scan without a dotenv file")
+    if (root / ".venv").exists() and (root / ".venv").resolve() != Path(sys.prefix).resolve():
+        reject("Activate the project interpreter before scanning its Pipfile")
+    manifest = (root / "Pipfile").read_bytes()
+    locked = (root / "Pipfile.lock").read_bytes()
+    direct = direct_packages(tomllib.loads(manifest.decode("utf-8")))
+    before = versions(json.loads(locked), direct)
+    with tempfile.TemporaryDirectory(prefix="ru-pipenv-") as directory:
+        project = Path(directory)
+        (project / "Pipfile").write_bytes(manifest)
+        lock = project / "Pipfile.lock"
+        lock.write_bytes(locked)
+        env = dict(os.environ, PIPENV_PIPFILE=str(project / "Pipfile"), PIPENV_VENV_IN_PROJECT="1",
+                   PIPENV_IGNORE_VIRTUALENVS="1", PIPENV_DONT_LOAD_ENV="1", PIPENV_NOSPIN="1",
+                   PIPENV_DONT_USE_PYENV="1", PIPENV_DONT_USE_ASDF="1",
+                   WORKON_HOME=str(project / "environments"))
+        for key in ("VIRTUAL_ENV", "PIPENV_ACTIVE", "PIPENV_CUSTOM_VENV_NAME"):
+            env.pop(key, None)
+        def pipenv(*args):
+            subprocess.run(["pipenv", *args], cwd=project, env=env, check=True, stdout=sys.stderr)
+        pipenv("verify")
+        lock.rename(project / "baseline.lock")
+        # Lock resolution uses the native resolver. It only needs a private
+        # interpreter, not installed project packages or a seeded copy of pip.
+        venv.EnvBuilder(with_pip=False, symlinks=True).create(project / ".venv")
+        pipenv("lock", "--dev")
+        after = versions(json.loads(lock.read_bytes()), direct)
+        if (project / "Pipfile").read_bytes() != manifest:
+            reject("Pipenv changed the copied manifest during discovery")
+    if (root / "Pipfile").read_bytes() != manifest or (root / "Pipfile.lock").read_bytes() != locked:
+        reject("Pipenv inputs changed during discovery")
+    rows = []
+    for name, old in before.items():
+        new = after[name]
+        if new < old:
+            reject("Fresh resolution would downgrade " + name)
+        if new > old:
+            rows.append({"name": name, "current": str(old), "latest": str(new), "category": direct[name][0],
+                         "major_update": (old.epoch, old.release[0]) != (new.epoch, new.release[0])})
+    print(json.dumps({"manager": "pipenv", "status": "ok", "outdated": rows}))
+except subprocess.CalledProcessError:
+    sys.exit(5)
+except (ValueError, KeyError, OSError, TypeError, AttributeError) as error:
+    print("Pipenv discovery: " + str(error), file=sys.stderr)
+    sys.exit(4)
+' "$repo") || rc=$?
+    case "$rc" in
+        0) printf '%s\n' "$result" ;;
+        2) _dep_scan_error pipenv missing_tool "Pipenv discovery requires Python 3.11+ with pip" ;;
+        5) _dep_scan_error pipenv command_failed "Pipenv could not verify the original lock or resolve a new lock" ;;
+        *) _dep_scan_error pipenv unsupported_scan "Could not establish the direct locked Pipenv dependencies" ;;
+    esac
+}
+
 # Yarn Classic reports outdated packages as an NDJSON table and exits 1.
 # A successful scan of a current project may produce no stdout.
 _dep_scan_yarn_classic() {
@@ -3219,8 +3369,8 @@ _check_outdated_for_manager() {
             return "$?"
             ;;
         pipenv)
-            _dep_scan_error "$manager" unsupported_scan "Pipfile discovery requires a Pipenv scanner"
-            return 3
+            _dep_scan_pipenv "$repo_path"
+            return "$?"
             ;;
         cargo)
             tool=cargo
@@ -6730,6 +6880,14 @@ cmd_dep_update() {
             continue
         fi
 
+        if run_with_input "$outdated_json" jq -e 'any(.results[]; .manager == "pipenv" and (.outdated | length) > 0)' >/dev/null; then
+            ((failed++))
+            log_error "Pipenv updates require manual application; the resolved preview is available with --dry-run"
+            results+=("$(run_with_input "$outdated_json" jq -c --arg repo "$repo_path" \
+                '{repo:$repo,status:"failed",error_code:"unsupported_update",deps_updated:0,
+                  error:"Automatic Pipenv lock promotion is unavailable",outdated:.}')")
+            continue
+        fi
         # Detect or use custom test command
         local test_cmd="" test_detection_rc=0
         if [[ "$custom_test_cmd_set" == true ]]; then
@@ -6884,7 +7042,7 @@ _filter_major_updates() {
         .results = (.results // [] | map(
             .manager as $manager |
             .outdated = (.outdated // [] | map(select(
-                (if $manager == "pip" then
+                (if $manager == "pip" or $manager == "pipenv" then
                     if (.major_update | type) == "boolean" then .major_update else error("Missing PEP 440 classification") end
                  else is_major_update($manager) end) | not)))
         )) |
