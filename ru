@@ -3485,6 +3485,175 @@ _dep_scan_pipenv() {
     esac
 }
 
+# Resolve registry-backed Gemfiles without requiring gems to be installed in the
+# checkout. Only evaluate the supported declarative subset in the private copy.
+_dep_scan_bundler() {
+    local repo="$1" result rc=0
+    if ! _dep_update_evidence_file "$repo" Gemfile || ! _dep_update_evidence_file "$repo" Gemfile.lock; then
+        _dep_scan_error bundler unsupported_scan "Bundler requires a tracked Gemfile and Gemfile.lock"
+        return 3
+    fi
+    if ! command -v ruby >/dev/null || ! command -v bundle >/dev/null; then
+        _dep_scan_error bundler missing_tool "Bundler discovery requires ruby and bundle"
+        return 3
+    fi
+    result=$(ruby -e '
+require "json"
+require "tmpdir"
+require "ripper"
+require "open3"
+require "uri"
+begin
+  require "bundler"
+rescue LoadError
+  exit 2
+end
+
+def require_scope(condition, message)
+  raise ArgumentError, message unless condition
+end
+
+# A Gemfile is executable Ruby. Recognize literal declarations before handing
+# it to Bundler, including gem groups and the common require: false option.
+def literal(node, type)
+  if type == :string && node&.first == :string_literal
+    content = node[1]
+    return content[1][1] if content&.first == :string_content && content.size == 2 &&
+      content[1][0] == :@tstring_content && !content[1][1].include?("\\")
+  elsif type == :symbol && node&.first == :symbol_literal
+    sym = node[1]
+    return sym[1][1] if sym&.first == :symbol && sym[1][0] == :@ident
+  end
+  raise ArgumentError, "Expected literal Gemfile arguments"
+end
+
+def declaration(node)
+  if node[0] == :method_add_arg && node[1][0] == :fcall && node[2][0] == :arg_paren
+    name, args = node[1][1], node[2][1]
+  elsif node[0] == :command
+    name, args = node[1], node[2]
+  else
+    raise ArgumentError, "Unsupported executable Gemfile declaration"
+  end
+  require_scope(name[0] == :@ident && args&.first == :args_add_block && args[2] == false,
+                "Expected a static Gemfile declaration")
+  [name[1], args[1].dup]
+end
+
+def read_declarations(nodes, manifest, grouped = false)
+  nodes.each do |node|
+    next if node == [:void_stmt]
+    if node[0] == :method_add_block
+      name, args = declaration(node[1])
+      block = node[2]
+      require_scope(name == "group" && !args.empty? && block[0] == :do_block && block[1].nil? &&
+                    block[2][0] == :bodystmt && block[2][2..].all?(&:nil?), "Unsupported Gemfile block")
+      args.each { |arg| literal(arg, :symbol) }
+      read_declarations(block[2][1], manifest, true)
+      next
+    end
+    name, args = declaration(node)
+    case name
+    when "source"
+      require_scope(!grouped && !manifest[:source] && args.size == 1, "Expected one global gem registry")
+      url = URI.parse(literal(args.first, :string))
+      require_scope((%w[http https].include?(url.scheme) && url.host) ||
+                    (url.scheme == "file" && url.host.to_s.empty? && url.path.start_with?("/")), "Expected an absolute gem registry URL")
+      manifest[:source] = url.to_s.sub(%r{/+\z}, "")
+    when "ruby"
+      require_scope(!grouped && !args.empty? && Gem::Requirement.new(*args.map { |arg| literal(arg, :string) }).
+                    satisfied_by?(Gem::Version.new(RUBY_VERSION)), "Select the Ruby version required by the Gemfile")
+    when "gem"
+      gem_name = literal(args.shift, :string)
+      require_scope(gem_name.match?(/\A[A-Za-z0-9_-][A-Za-z0-9_.-]*\z/) && !manifest[:gems].key?(gem_name),
+                    "Expected a unique registry gem")
+      if args.last&.first == :bare_assoc_hash
+        opts = args.pop[1]
+        require_scope(opts.size == 1 && opts[0][0] == :assoc_new && opts[0][1][0,2] == [:@label, "require:"] &&
+                      opts[0][2][0] == :var_ref && opts[0][2][1][0] == :@kw &&
+                      %w[true false].include?(opts[0][2][1][1]), "Unsupported Gemfile dependency options")
+      end
+      manifest[:gems][gem_name] = Gem::Requirement.new(*args.map { |arg| literal(arg, :string) })
+    else
+      raise ArgumentError, "Unsupported Gemfile directive"
+    end
+  end
+end
+
+def versions(text, manifest)
+  sections = text.lines.map(&:chomp).grep(/\A\S/)
+  required = ["GEM", "PLATFORMS", "DEPENDENCIES", "BUNDLED WITH"]
+  require_scope((required - sections).empty? && (sections - required - ["RUBY VERSION", "CHECKSUMS"]).empty? &&
+                sections == sections.uniq, "Expected one complete registry lockfile")
+  lock = Bundler::LockfileParser.new(text)
+  require_scope(lock.bundler_version.to_s == Bundler::VERSION, "Select the Bundler version recorded in Gemfile.lock")
+  require_scope(lock.sources.size == 1 && lock.sources.first.is_a?(Bundler::Source::Rubygems) &&
+                lock.sources.first.remotes.map { |u| u.to_s.sub(%r{/+\z}, "") } == [manifest[:source]],
+                "Locked registry differs from the Gemfile")
+  require_scope(lock.dependencies.transform_values(&:requirement) == manifest[:gems], "Gemfile and lock declarations differ")
+  require_scope(lock.platforms.any? { |p| p.to_s == "ruby" || Gem::Platform.local === p }, "Lock excludes the active Ruby platform")
+  graph = lock.specs.group_by(&:name)
+  (lock.specs.flat_map(&:dependencies) + lock.dependencies.values).each do |dep|
+    require_scope(graph.fetch(dep.name, []).any? { |s| dep.requirement.satisfied_by?(s.version) },
+                  "Incomplete locked graph for " + dep.name)
+  end
+  manifest[:gems].keys.to_h do |name|
+    candidates = graph.fetch(name, []).select { |s| s.platform.to_s == "ruby" || Gem::Platform.local === s.platform }
+    values = candidates.map(&:version).uniq
+    require_scope(values.one? && manifest[:gems].fetch(name).satisfied_by?(values.first),
+                  "Cannot bind the locked version of " + name + " to this platform")
+    [name, values.first]
+  end
+end
+
+begin
+  root = File.realpath(ARGV.fetch(0))
+  require_scope(!%w[gems.rb gems.locked .bundle/config].any? { |f| File.exist?(File.join(root, f)) } &&
+                (!ENV["BUNDLE_GEMFILE"] || File.expand_path(ENV["BUNDLE_GEMFILE"]) == File.join(root, "Gemfile")),
+                "Competing Bundler configuration requires a project-specific scan")
+  ruby_file = File.join(root, ".ruby-version")
+  require_scope(!File.exist?(ruby_file) || File.read(ruby_file).strip.delete_prefix("ruby-") == RUBY_VERSION,
+                "Select the Ruby interpreter recorded in .ruby-version")
+  gemfile, original = %w[Gemfile Gemfile.lock].map { |f| File.binread(File.join(root, f)) }
+  ast = Ripper.sexp(gemfile)
+  require_scope(ast&.first == :program, "Malformed Gemfile")
+  manifest = {gems: {}}
+  read_declarations(ast[1], manifest)
+  require_scope(manifest[:source], "Expected a registry source")
+  rows = Dir.mktmpdir("ru-bundler-") do |tmp|
+    Dir.chdir(tmp) do
+      ENV["BUNDLE_GEMFILE"] = File.join(tmp, "Gemfile")
+      File.binwrite("Gemfile", gemfile)
+      File.binwrite("Gemfile.lock", original)
+      before = versions(original, manifest)
+      fresh, status = Open3.capture2("bundle", "lock", "--update", "--print")
+      exit 5 unless status.success?
+      after = versions(fresh, manifest)
+      before.filter_map do |name, old|
+        new_version = after.fetch(name)
+        require_scope(new_version >= old, "Fresh resolution would downgrade " + name)
+        next if new_version == old
+        {name: name, current: old.to_s, latest: new_version.to_s,
+         major_update: old.segments.first != new_version.segments.first}
+      end
+    end
+  end
+  require_scope(File.binread(File.join(root, "Gemfile")) == gemfile &&
+                File.binread(File.join(root, "Gemfile.lock")) == original, "Bundler inputs changed during discovery")
+  puts JSON.generate(manager: "bundler", status: "ok", outdated: rows)
+rescue StandardError => error
+  warn "Bundler discovery: #{error.message}"
+  exit 4
+end
+' "$repo") || rc=$?
+    case "$rc" in
+        0) printf '%s\n' "$result" ;;
+        2) _dep_scan_error bundler missing_tool "The selected Ruby needs the Bundler library" ;;
+        5) _dep_scan_error bundler command_failed "Bundler could not resolve the project registry dependencies" ;;
+        *) _dep_scan_error bundler unsupported_scan "Cannot verify the locked registry Gemfile for the current platform" ;;
+    esac
+}
+
 # Yarn Classic reports outdated packages as an NDJSON table and exits 1.
 # A successful scan of a current project may produce no stdout.
 _dep_scan_yarn_classic() {
@@ -3656,7 +3825,11 @@ _check_outdated_for_manager() {
                     else error("Composer returned a non-direct locked dependency") end)
                 else error("Invalid Composer result") end'
             ;;
-        bundler|maven|gradle)
+        bundler)
+            _dep_scan_bundler "$repo_path"
+            return "$?"
+            ;;
+        maven|gradle)
             _dep_scan_error "$manager" unsupported_scan "Dependency discovery for $manager is not implemented"
             return 3
             ;;
@@ -7156,6 +7329,14 @@ cmd_dep_update() {
             continue
         fi
 
+        if run_with_input "$outdated_json" jq -e 'any(.results[]; .manager == "bundler" and (.outdated | length) > 0)' >/dev/null; then
+            ((failed++))
+            log_error "Bundler updates require manual application; inspect the resolution with --dry-run"
+            results+=("$(run_with_input "$outdated_json" jq -c --arg repo "$repo_path" \
+                '{repo:$repo,status:"failed",error_code:"unsupported_update",deps_updated:0,
+                  error:"Automatic Bundler lock promotion is unavailable",outdated:.}')")
+            continue
+        fi
         # Detect or use custom test command
         local test_cmd="" test_detection_rc=0
         if [[ "$custom_test_cmd_set" == true ]]; then
@@ -7310,8 +7491,8 @@ _filter_major_updates() {
         .results = (.results // [] | map(
             .manager as $manager |
             .outdated = (.outdated // [] | map(select(
-                (if $manager == "pip" or $manager == "pipenv" then
-                    if (.major_update | type) == "boolean" then .major_update else error("Missing PEP 440 classification") end
+                (if $manager == "pip" or $manager == "pipenv" or $manager == "bundler" then
+                    if (.major_update | type) == "boolean" then .major_update else error("Missing native version classification") end
                  else is_major_update($manager) end) | not)))
         )) |
         .total_outdated = ([.results[].outdated | length] | add // 0)

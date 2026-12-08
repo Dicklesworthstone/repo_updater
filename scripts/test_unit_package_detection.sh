@@ -57,7 +57,7 @@ extract_function() {
 
 source <(extract_function "detect_package_managers" "$PROJECT_DIR/ru")
 for scan_function in _resolve_node_manager _dep_scan_pnpm _dep_scan_yarn_classic _dep_scan_error _dep_scan_pip_pins _check_outdated_for_manager check_outdated_deps \
-    _dep_scan_pipenv _dep_scan_npm_locked _dep_update_npm_lock_path _dep_update_npm_lock_inputs dep_update_npm_lock_snapshot _dep_update_evidence_error \
+    _dep_scan_pipenv dep_update_pipenv_run dep_update_pipenv_code _dep_scan_bundler _dep_scan_npm_locked _dep_update_npm_lock_path _dep_update_npm_lock_inputs dep_update_npm_lock_snapshot _dep_update_evidence_error \
     dep_update_checkout_identity dep_update_checkout_matches git_routing_environment_safe agent_sweep_repo_git_dir \
     repo_matches_requested_ref check_remote_mismatch get_remote_url normalize_url parse_repo_url \
     _is_safe_path_segment _set_out_var _set_out_array _is_valid_var_name \
@@ -1057,6 +1057,87 @@ test_dep_scan_pnpm_workspace() {
         cleanup_test_env
         [[ "$TF_ASSERTIONS_FAILED" -eq "$before" ]]
     )
+}
+
+# The legacy RubyGems index is a native file:// registry, so discovery never
+# depends on public registry timing or packages installed in the developer bundle.
+test_dep_discovery_native_bundler() {
+    if ! command -v bundle >/dev/null || ! ruby -rbundler -rrubygems/package -e "" 2>/dev/null; then
+        skip_test "Ruby and Bundler are required for the native registry fixture"
+        return 0
+    fi
+    local root project registry result rc before failures_before=$TF_ASSERTIONS_FAILED
+    root=$(mktemp -d) || return 1
+    project="$root/project"; registry="$root/registry"
+    mkdir -p "$project" "$registry" || return 1
+    cat > "$root/publish.rb" <<'RUBY'
+require "rubygems/package"
+require "zlib"
+require "fileutils"
+
+dir, mode = ARGV
+FileUtils.mkdir_p("#{dir}/gems")
+FileUtils.mkdir_p("#{dir}/quick/Marshal.4.8")
+packages = {"ru-app" => %w[1.0], "ru-development" => %w[1.0], "ru-leaf" => %w[1.0]}
+if mode == "outdated"
+  packages["ru-app"] += %w[1.5 2.1]
+  packages["ru-development"] << "2.0"
+  packages["ru-leaf"] << "1.1"
+end
+index = []
+packages.each do |name, versions|
+  versions.each do |version|
+    spec = Gem::Specification.new do |s|
+      s.name = name; s.version = version; s.authors = ["ru fixture"]
+      s.summary = "ru fixture"; s.files = []; s.license = "MIT"
+      s.add_dependency("ru-leaf", "~> 1.0") if name == "ru-app"
+    end
+    Gem::Package.build(spec, true, false, "#{dir}/gems/#{spec.file_name}")
+    File.binwrite("#{dir}/quick/Marshal.4.8/#{spec.full_name}.gemspec.rz", Zlib.deflate(Marshal.dump(spec)))
+    index << [name, spec.version, "ruby"]
+  end
+end
+latest = index.group_by(&:first).values.map { |rows| rows.max_by { |r| r[1] } }
+{"specs" => index, "latest_specs" => latest, "prerelease_specs" => []}.each do |name, rows|
+  Zlib::GzipWriter.open("#{dir}/#{name}.4.8.gz") { |f| f.write(Marshal.dump(rows.sort)) }
+end
+RUBY
+    ruby "$root/publish.rb" "$registry" current > "$root/index.log" || return 1
+    printf 'source "file://%s/"\ngem "ru-app", "< 2", require: false\ngroup :test do\n  gem "ru-development"\nend\n' \
+        "$registry" > "$project/Gemfile"
+    (cd "$project" && BUNDLE_GEMFILE="$project/Gemfile" bundle lock) > "$root/lock.log" 2>&1 || { cat "$root/lock.log" >&2; return 1; }
+    git -C "$project" init -q && git -C "$project" add Gemfile Gemfile.lock &&
+        git -C "$project" -c user.name=Test -c user.email=test@example.invalid commit -qm baseline || return 1
+    before=$(git -C "$project" write-tree) || return 1
+    rc=0; result=$(CI=true RU_CHECK_UPDATES=false "$PROJECT_DIR/ru" dep-update "--repo=$project" --dry-run --json) || rc=$?
+    assert_dep_scan_result "$result" "$rc" 0 '.data.skipped == 1 and .data.failed == 0' "Locked Bundler project is current"
+    ruby "$root/publish.rb" "$registry" outdated >> "$root/index.log" || return 1
+    rc=0; result=$(CI=true RU_CHECK_UPDATES=false "$PROJECT_DIR/ru" dep-update "--repo=$project" --manager=bundler --dry-run --json) || rc=$?
+    assert_dep_scan_result "$result" "$rc" 0 '.data.results[0].outdated | .total_outdated == 1 and
+        .results[0].outdated == [{name:"ru-app",current:"1.0",latest:"1.5",major_update:false}]' "Bundler selects compatible direct non-major updates"
+    rc=0; result=$(CI=true RU_CHECK_UPDATES=false "$PROJECT_DIR/ru" dep-update "--repo=$project" --major --dry-run --json) || rc=$?
+    assert_dep_scan_result "$result" "$rc" 0 '.data.results[0].outdated | .total_outdated == 2 and
+        any(.results[0].outdated[]; .name=="ru-development" and .latest=="2.0" and .major_update)' "Development gem and Ruby major versions are supported"
+    assert_equals "$before" "$(git -C "$project" write-tree)" "Bundler preview preserves the index"
+    mkdir "$root/providers" || return 1
+    local provider
+    for provider in ntm claude; do
+        printf '#!/bin/sh\ntouch "%s"\nexit 94\n' "$root/started" > "$root/providers/$provider"
+        chmod +x "$root/providers/$provider" || return 1
+    done
+    rc=0; result=$(PATH="$root/providers:$PATH" CI=true RU_CHECK_UPDATES=false "$PROJECT_DIR/ru" dep-update \
+        "--repo=$project" --manager=bundler --no-push --test-cmd=false --json) || rc=$?
+    assert_dep_scan_result "$result" "$rc" 1 '.data.results[0] | .error_code == "unsupported_update" and .deps_updated == 0' "Bundler apply reports its manual workflow"
+    assert_file_not_exists "$root/started" "Preview-only Bundler updates never launch a provider"
+    assert_equals "" "$(git -C "$project" status --porcelain --untracked-files=all)" "Bundler preview leaves the checkout untouched"
+    printf 'gem "ru-added"\n' >> "$project/Gemfile"
+    rc=0; result=$(CI=true RU_CHECK_UPDATES=false "$PROJECT_DIR/ru" dep-update "--repo=$project" --dry-run --json) || rc=$?
+    assert_dep_scan_result "$result" "$rc" 1 '.data.results[0].scan.results[0].error_code == "unsupported_scan"' "A stale Gemfile.lock fails the scan"
+    printf 'File.write("%s", "executed")\n' "$root/executed" >> "$project/Gemfile"
+    rc=0; result=$(CI=true RU_CHECK_UPDATES=false "$PROJECT_DIR/ru" dep-update "--repo=$project" --dry-run --json) || rc=$?
+    assert_dep_scan_result "$result" "$rc" 1 '.data.results[0].scan.results[0].error_code == "unsupported_scan"' "Executable Gemfiles need project-specific discovery"
+    assert_file_not_exists "$root/executed" "Discovery never executes an unsupported Gemfile"
+    [[ "$TF_ASSERTIONS_FAILED" -eq "$failures_before" ]]
 }
 
 test_dep_scan_pip_pins() {
@@ -2082,6 +2163,7 @@ main() {
     run_test test_dep_scan_composer_locked_direct_requirements
     run_test test_dep_scan_yarn_classic
     run_test test_dep_scan_pnpm_workspace
+    run_test test_dep_discovery_native_bundler
     run_test test_dep_scan_pip_pins
     run_test test_node_manager_selection
     run_test test_dep_scan_cargo_workspace_contract

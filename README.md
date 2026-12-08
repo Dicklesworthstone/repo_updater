@@ -3119,7 +3119,8 @@ A discovery preview (`--dry-run`) requires jq and the project’s package manage
 
 `ru dep-update` detects these manifests. Automatic discovery currently has
 adapters for npm, pnpm, standalone Yarn Classic, Cargo (requires `cargo-outdated`), Go modules, Composer, and
-standalone Python requirements files with exact pins, and locked Pipenv projects.
+standalone Python requirements files with exact pins, locked Pipenv projects,
+and locked Ruby projects with a single gem registry.
 
 | Manager | Detection Files | Discovery |
 |---------|-----------------|-----------|
@@ -3131,8 +3132,15 @@ standalone Python requirements files with exact pins, and locked Pipenv projects
 | yarn | `yarn.lock` | Yarn Classic `yarn outdated --json` for standalone projects with a v1 lockfile |
 | pip | `requirements.txt`, `pyproject.toml`, `setup.py` | `pip index versions` for a root `requirements.txt` with exact package pins. |
 | pipenv | `Pipfile`, `Pipfile.lock` | `pipenv verify` and a fresh `pipenv lock` in a temporary project, comparing active direct runtime and development requirements. |
-| bundler | `Gemfile` | Explicit unsupported-scan error |
+| bundler | `Gemfile`, `Gemfile.lock` | Native Bundler resolution for direct registry gems, including development and test groups. |
 | maven/gradle | `pom.xml`, `build.gradle`, `build.gradle.kts` | Explicit unsupported-scan error |
+
+For Bundler, `ru dep-update --manager=bundler --dry-run` compares the recorded
+versions with a fresh `bundle lock --update --print` resolution in a private
+copy. Use the Ruby version selected by the project and the Bundler version in
+the lockfile. RU supports literal registry, gem, Ruby version and group
+declarations. A stale lock, ambiguous platform, or executable Gemfile yields a
+scan error. Apply proposed Bundler changes manually.
 
 Missing tools, malformed output, failed commands, and unsupported scans count
 as failed repositories and give a nonzero exit status, including in `--dry-run`.
