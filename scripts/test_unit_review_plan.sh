@@ -21,6 +21,7 @@ source "$SCRIPT_DIR/test_framework.sh"
 
 # Source helpers
 source_ru_function "json_escape"
+source_ru_function "validate_gh_action_arguments"
 source_ru_function "validate_review_plan"
 source_ru_function "summarize_review_plan"
 source_ru_function "get_review_plan_json_summary"
@@ -530,6 +531,9 @@ test_validate_plan_action_payloads() {
     assert_plan_schema_pair '.gh_actions[0].target = "pr#1.5"' '.gh_actions[0].target = "pr#15"' "Fractional target number"
     assert_plan_schema_pair '.gh_actions[0].target = 42' '.gh_actions[0].target = "issue#42"' "Non-string target"
     assert_plan_schema_pair 'del(.gh_actions[0].body)' '.' "Comment lacks body"
+    assert_plan_schema_pair '.gh_actions[0].body = "fixed\u0000text"' '.' "NUL in comment"
+    assert_plan_schema_pair '.gh_actions[1].comment = 42' '.' "Non-string close comment"
+    assert_plan_schema_pair '.gh_actions = [{op:"label",target:"issue#42",labels:["fixed\nnext"]}]' '.' "Multiline label"
     assert_plan_schema_pair '.gh_actions[0].body = ""' '.' "Empty comment body"
     assert_plan_schema_pair '.gh_actions[0].body = {}' '.' "Non-string comment body"
     assert_plan_schema_pair 'del(.gh_actions[1].reason)' '.' "Close lacks reason"

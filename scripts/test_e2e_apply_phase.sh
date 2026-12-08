@@ -45,6 +45,7 @@ source_ru_function "review_checkout_selection"
 source_ru_function "ensure_dir"
 source_ru_function "json_get_field"
 source_ru_function "json_escape"
+source_ru_function "validate_gh_action_arguments"
 source_ru_function "validate_review_plan"
 source_ru_function "gh_action_identity_filter"
 source_ru_function "canonicalize_gh_action"
@@ -1353,6 +1354,31 @@ exit 0
     e2e_cleanup
 }
 
+test_cli_malformed_action_blocks_code_publication() {
+    e2e_setup
+    setup_real_review_candidate
+    local gate="$E2E_TEMP_DIR/gate-ran" calls="$E2E_TEMP_DIR/mutations" rc mode
+    printf 'TEST_COMMAND=touch %s\nLINT_COMMAND=exit 0\nREVIEW_ALLOW_PUSH=true\n' "$gate" > "$RU_CONFIG_DIR/review-policies.d/_default"
+    e2e_create_mock_gh_custom "
+case \"\$1\" in issue|pr) touch '$calls' ;; esac
+exit 0
+"
+    git -C "$APPLY_WT" -c user.name=Apply -c user.email=apply@example.invalid commit -q --allow-empty -m 'Reviewed candidate'
+    write_real_review_plan '[{"op":"comment","target":"issue#42","body":"Valid earlier action"},{"op":"label","target":"issue#42","labels":["fixed\nnext"]}]'
+    approve_real_review_plan
+    for mode in --dry-run --push; do
+        rc=0
+        "$E2E_RU_SCRIPT" review --apply "$mode" --non-interactive --json > "$E2E_LOG_DIR/malformed.stdout" 2> "$E2E_LOG_DIR/malformed.stderr" || rc=$?
+        assert_equals 4 "$rc" "Malformed batch fails plan validation with $mode"
+        assert_equals 4 "$(jq -r '._meta.exit_code' "$E2E_LOG_DIR/malformed.stdout")" "Structured result reports the invalid plan"
+        assert_file_not_exists "$gate" "Invalid plan runs no quality gates"
+        assert_equals "$APPLY_BASE" "$(git -C "$E2E_TEMP_DIR/remote.git" rev-parse main)" "Invalid plan cannot publish even an approved candidate"
+        assert_file_not_exists "$calls" "Invalid final action blocks the valid preceding comment"
+    done
+    e2e_preserve_on_failure
+    e2e_cleanup
+}
+
 test_cli_tag_review_preserves_ref_namespace() {
     local kind
     for kind in lightweight annotated; do
@@ -1427,6 +1453,7 @@ run_test test_cli_changed_publication_target_refuses
 run_test test_cli_changed_checkout_selection_refuses
 run_test test_cli_publication_freezes_receiver_at_push
 run_test test_cli_documented_close_reason
+run_test test_cli_malformed_action_blocks_code_publication
 run_test test_cli_tag_review_preserves_ref_namespace
 
 print_results

@@ -32,6 +32,7 @@ source_ru_function "parse_gh_action_target"
 source_ru_function "execute_gh_action_comment"
 source_ru_function "execute_gh_action_close"
 source_ru_function "execute_gh_action_label"
+source_ru_function "validate_gh_action_arguments"
 source_ru_function "execute_gh_actions"
 
 # Mock logging functions used by execute_gh_actions
@@ -311,7 +312,7 @@ test_action_argument_aliases_rejected_before_claim() {
     )
     for action in "${invalid_actions[@]}"; do
         case_id=$((case_id + 1))
-        printf '{"gh_actions":[%s]}\n' "$action" > "$env_root/invalid-$case_id.json"
+        printf '{"gh_actions":[{"op":"comment","target":"issue#15","body":"Valid earlier action"},%s]}\n' "$action" > "$env_root/invalid-$case_id.json"
         assert_exit_code 1 "Argument alias case $case_id is refused before claim" execute_gh_actions owner/repo "$env_root/invalid-$case_id.json"
     done
     assert_equals 0 "$(_gh_mutation_count)" "Rejected argument aliases invoke no remote calls"

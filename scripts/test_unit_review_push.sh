@@ -35,6 +35,7 @@ source_ru_function "get_review_state_file"
 source_ru_function "init_review_state"
 source_ru_function "update_review_state"
 
+source_ru_function "validate_gh_action_arguments"
 source_ru_function "validate_review_plan"
 source_ru_function "_is_valid_var_name"
 source_ru_function "_set_out_var"

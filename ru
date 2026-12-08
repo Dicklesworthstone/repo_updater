@@ -32094,6 +32094,29 @@ apply_review_plan_for_repo() {
     return 0
 }
 
+# Validate the entire batch while JSON still preserves argument types and NULs.
+# Standalone execution also accepts older close actions with a default reason.
+validate_gh_action_arguments() {
+    jq -e '
+        def argument: type == "string" and (explode | index(0) == null);
+        def text: argument and test("\\S");
+        def single_line: text and (test("[\r\n]") | not);
+        (.gh_actions // []) | type == "array" and all(
+            type == "object" and (.target | single_line and test("^(issue|pr)#[1-9][0-9]*$")) and
+            (if .op == "comment" then (.body | text)
+             elif .op == "close" then
+                 (.reason == null or (.reason | text)) and
+                 (if .target | startswith("issue#") then
+                      (.reason // "completed" | IN("completed", "not_planned", "not planned"))
+                  else true end) and
+                 (.comment == null or (.comment | argument))
+             elif .op == "label" then
+                 (.labels | type == "array" and length > 0 and all(single_line))
+             else .op == "merge" end)
+        )
+    ' "$@" >/dev/null 2>&1
+}
+
 #------------------------------------------------------------------------------
 # validate_review_plan: Validate review plan JSON schema
 #
@@ -32204,16 +32227,8 @@ validate_review_plan() {
             return 1
         fi
 
-        if ! jq -e '
-            def text: type == "string" and test("\\S");
-            .gh_actions | all(
-                if .op == "comment" then (.body | text)
-                elif .op == "close" then (.reason | text) and
-                    (if .target | startswith("issue#") then (.reason | IN("completed", "not_planned", "not planned")) else true end)
-                elif .op == "label" then (.labels | type == "array" and length > 0 and all(text))
-                else true end
-            )
-        ' "$plan_file" >/dev/null 2>&1; then
+        if ! validate_gh_action_arguments "$plan_file" ||
+           ! jq -e 'all(.gh_actions[] | select(.op == "close"); .reason != null)' "$plan_file" >/dev/null; then
             echo "Invalid gh_action payload: comment body, close reason, or labels required"
             return 1
         fi
@@ -35581,6 +35596,11 @@ execute_gh_actions() {
         return 0
     fi
 
+    if ! run_with_input "$plan_snapshot" validate_gh_action_arguments; then
+        log_error "Invalid GitHub action arguments for $repo_id"
+        return 1
+    fi
+
     plan_digest=$(review_plan_digest <(printf '%s' "$plan_snapshot")) || return 1
     action_run_id=$(run_with_input "$plan_snapshot" jq -r '.run_id // ""') || return 1
     if [[ -n "$expected_digest" && "$plan_digest" != "$expected_digest" ]]; then
@@ -35594,26 +35614,6 @@ execute_gh_actions() {
 
     while IFS= read -r action_json; do
         [[ -n "$action_json" ]] || continue
-        # Bash arguments cannot carry NUL, and command substitution removes
-        # trailing newlines. Reject malformed inputs before they can acquire a
-        # different identity from the mutation actually submitted by gh.
-        if ! run_with_input "$action_json" jq -e '
-            def argument: type == "string" and (contains("\u0000") | not);
-            def text: argument and test("\\S");
-            def single_line: text and (test("[\r\n]") | not);
-            type == "object" and (.op | argument) and
-            (.target | single_line and test("^(issue|pr)#[1-9][0-9]*$")) and
-            (if .op == "comment" then (.body | text)
-             elif .op == "close" then
-                 (.reason == null or (.reason | text)) and
-                 (.comment == null or (.comment | argument))
-             elif .op == "label" then
-                 (.labels | type == "array" and length > 0 and all(single_line))
-             else true end)
-        ' >/dev/null 2>&1; then
-            log_error "Invalid GitHub action arguments for $repo_id: use canonical targets, string text, and labels without NUL or newline bytes"
-            return 1
-        fi
         if [[ "$(review_plan_digest "$plan_file")" != "$plan_digest" ]]; then
             log_error "Review plan changed before the next GitHub action for $repo_id"
             return 1
