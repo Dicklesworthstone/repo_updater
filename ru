@@ -15416,6 +15416,19 @@ checkpoint_completed_sync_repo() {
     save_sync_state in_progress SYNC_COMPLETED SYNC_PENDING
 }
 
+# Git worktrees have private indices and FETCH_HEAD files, but share branch,
+# tag and stash refs. Return their common directory for worker scheduling.
+checkout_common_dir_key() {
+    local path="$1" common="$1/.git"
+    [[ -e "$common" ]] || return 1
+    if [[ ! -d "$common" || -e "$common/commondir" ]]; then
+        common=$(git -C "$path" rev-parse --git-common-dir 2>/dev/null && printf .) || return 1
+        common=${common%$'\n.'}
+        [[ "$common" == /* ]] || common="$path/$common"
+    fi
+    (cd -P -- "$common" && printf 'git:%s.' "$PWD")
+}
+
 # Args: repository spec array name, worker count, checkpoint completions (default true)
 run_parallel_sync() {
     local repos_name="$1"
@@ -15450,17 +15463,38 @@ run_parallel_sync() {
     # checkpoints. A killed worker cannot strand a shared work queue lock.
     local receipts
     receipts=$(mktemp_dir) || { log_error "Cannot create worker result directory"; return 3; }
-    local -a worker_pids=() worker_specs=()
+    local -a worker_pids=() worker_indices=() ready=() successor=()
+    local -A last_by_key=()
     local next=0 active=0 finished=0 slot pid spec rc=0 worker_rc row extra status
+    local index key previous url branch custom_name path repo_id
+    for ((index=0; index<total; index++)); do
+        # Queue only the first checkout in each shared repository. Finishing
+        # its worker unlocks the next checkout without occupying another slot.
+        if (( parallel_count > 1 )) &&
+           resolve_repo_spec "${repos[index]}" "$PROJECTS_DIR" "$LAYOUT" url branch custom_name path repo_id &&
+           key=$(checkout_common_dir_key "$path"); then
+            if [[ -n "${last_by_key[$key]+set}" ]]; then
+                previous=${last_by_key[$key]}
+                successor[previous]=$index
+            else
+                ready+=("$index")
+            fi
+            last_by_key[$key]=$index
+        else
+            ready+=("$index")
+        fi
+    done
     local status_field='"action":"[^"]+","status":"([a-z_]+)","duration":[0-9]+,'
-    while (( active > 0 )) || { (( next < total && rc == 0 )) && [[ "$SYNC_INTERRUPTED" != true ]]; }; do
+    while (( active > 0 )) || { (( next < ${#ready[@]} && rc == 0 )) && [[ "$SYNC_INTERRUPTED" != true ]]; }; do
         for ((slot=0; slot<parallel_count; slot++)); do
             pid="${worker_pids[slot]:-}"
             if [[ -n "$pid" ]]; then
                 if kill -0 "$pid" 2>/dev/null; then continue; fi
                 worker_rc=0
                 wait "$pid" || worker_rc=$?
-                spec="${worker_specs[slot]}"
+                index=${worker_indices[slot]}
+                spec="${repos[index]}"
+                if [[ -n "${successor[index]+set}" ]]; then ready+=("${successor[index]}"); fi
                 # Accept exactly one complete newline-terminated record from this
                 # slot, including the worker's typed invalid-spec result (exit 1).
                 status=""
@@ -15485,9 +15519,10 @@ run_parallel_sync() {
                 ((finished++))
                 printf '\r→ Progress: %d/%d' "$finished" "$total" >&2
             fi
-            if (( next < total && rc == 0 )) && [[ "$SYNC_INTERRUPTED" != true ]]; then
-                spec="${repos[next]}"
-                worker_specs[slot]="$spec"
+            if (( next < ${#ready[@]} && rc == 0 )) && [[ "$SYNC_INTERRUPTED" != true ]]; then
+                index=${ready[next]}
+                spec="${repos[index]}"
+                worker_indices[slot]=$index
                 : > "$receipts/$slot" || { rc=3; continue; }
                 (
                     RESULTS_FILE="$receipts/$slot"
@@ -16717,7 +16752,7 @@ status_probe_checkout() {
 # Fetches from linked worktrees write shared tracking refs. Give all checkouts
 # that share a Git directory to one worker, while other groups run concurrently.
 collect_status_probes() (
-    local width="$1" total="${#repos[@]}" directory index slot group pid row common key physical
+    local width="$1" total="${#repos[@]}" directory index slot group pid row key
     local url branch custom_name path repo_id
     local -a pids=() groups=() urls=() branches=() paths=()
     local -A group_by_key=()
@@ -16730,17 +16765,8 @@ collect_status_probes() (
         resolve_repo_spec "${repos[index]}" "$PROJECTS_DIR" "$LAYOUT" url branch custom_name path repo_id || return 1
         urls[index]=$url branches[index]=$branch paths[index]=$path
         key="row:$index"
-        if [[ "$FETCH_REMOTES" == true && -e "$path/.git" ]]; then
-            common="$path/.git"
-            if [[ ! -d "$common" || -e "$common/commondir" ]]; then
-                if common=$(git -C "$path" rev-parse --git-common-dir 2>/dev/null && printf .); then
-                    common=${common%$'\n.'}
-                    [[ "$common" == /* ]] || common="$path/$common"
-                fi
-            fi
-            if [[ -d "$common" ]] && physical=$(cd -P -- "$common" && printf '%s.' "$PWD"); then
-                key="git:$physical"
-            fi
+        if [[ "$FETCH_REMOTES" == true ]]; then
+            key=$(checkout_common_dir_key "$path") || key="row:$index"
         fi
         if [[ -z "${group_by_key[$key]+set}" ]]; then group_by_key[$key]=${#groups[@]}; fi
         group=${group_by_key[$key]}

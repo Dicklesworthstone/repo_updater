@@ -2044,6 +2044,54 @@ test_sync_accepts_linked_worktree_roots() {
     done
 }
 
+test_parallel_sync_serializes_linked_worktrees() {
+    sync_test_setup
+    create_test_remote roots shared 1
+    create_test_remote roots independent 1
+    configure_ru_repos 'roots/shared as primary' roots/independent
+    sync_test_finalize_mock
+    run_ru_sync -j1 --json
+    local primary="$RU_PROJECTS_DIR/primary" linked="$RU_PROJECTS_DIR/linked" branch real_git
+    branch=$(git -C "$primary" symbolic-ref --short HEAD) || return 1
+    git -C "$primary" worktree add -qb linked "$linked" HEAD || return 1
+    git -C "$linked" branch -u "origin/$branch" >/dev/null || return 1
+    printf '%s\n' 'roots/shared as primary' 'roots/shared as linked' roots/independent > "$RU_CONFIG_DIR/repos.d/public.txt"
+    add_commit_to_remote roots/shared 'shared update'
+    add_commit_to_remote roots/independent 'independent update'
+
+    # Hold the first fetch until a different repository starts. A linked
+    # fetch must wait until the primary has finished integrating its update.
+    real_git=$(command -v git)
+    cat > "$E2E_MOCK_BIN/git" <<'SH'
+#!/usr/bin/env bash
+if [[ "$1" == -C && "$3" == fetch ]]; then
+    name=${2##*/}
+    if [[ "$name" == linked ]]; then
+        [[ -f "$SYNC_PROBE/primary.integrated" ]] || exit 82
+    else
+        : > "$SYNC_PROBE/$name.fetching"
+        for ((n=0; n<200; n++)); do
+            [[ -e "$SYNC_PROBE/primary.fetching" && -e "$SYNC_PROBE/independent.fetching" ]] && break
+            sleep 0.05
+        done
+        [[ -e "$SYNC_PROBE/primary.fetching" && -e "$SYNC_PROBE/independent.fetching" ]] || exit 83
+    fi
+elif [[ "$1" == -C && "${2##*/}" == primary && "$3" == merge ]]; then
+    "$SYNC_REAL_GIT" "$@" || exit $?
+    : > "$SYNC_PROBE/primary.integrated"
+    exit 0
+fi
+exec "$SYNC_REAL_GIT" "$@"
+SH
+    chmod +x "$E2E_MOCK_BIN/git"
+    SYNC_PROBE="$E2E_TEMP_DIR" SYNC_REAL_GIT="$real_git" run_ru_sync -j2 --fetch --json
+    assert_equals 0 "$RU_EXIT_CODE" "Linked checkouts serialize without blocking independent fetches"
+    assert_equals 3 "$(jq -r '.data.summary.updated' <<< "$RU_STDOUT")" "All three worktrees integrate their remote commits"
+    assert_equals "$(git -C "${REMOTE_REGISTRY[roots/shared]}" rev-parse HEAD)" "$(git -C "$linked" rev-parse HEAD)" "Linked branch reaches the remote tip"
+    assert_equals "$(git -C "$linked" rev-parse HEAD)" "$(git -C "$primary" rev-parse HEAD)" "Primary branch also reaches the shared tip"
+    e2e_cleanup
+}
+
 test_sync_previews_preserve_pending_run() {
     sync_test_setup
     create_test_remote preview completed 1
@@ -2483,6 +2531,7 @@ run_test test_sync_refuses_inherited_git_routing
 run_test test_sync_rejects_redirected_worktree_roots
 run_test test_sync_preserves_checkout_after_status_inspection_failure
 run_test test_sync_accepts_linked_worktree_roots
+run_test test_parallel_sync_serializes_linked_worktrees
 run_test test_sync_previews_preserve_pending_run
 run_test test_serial_sync_requires_worker_receipts
 run_test test_failed_sync_resumes_only_pending_repos

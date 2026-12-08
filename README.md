@@ -970,7 +970,8 @@ updated selection.
 Configured sync and status also check the directories on disk. Two names for
 one checkout, or two group directories linked to the same clone destination,
 produce a collision before workers start. Separate linked Git worktrees have
-their own working directories and can be synced independently.
+their own working directories. Parallel sync updates worktrees that share refs
+and stash entries in configuration order. Other repositories can update concurrently.
 
 **Resolution options:**
 - Use `owner-repo` layout: `ru config --set LAYOUT=owner-repo`
