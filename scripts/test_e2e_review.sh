@@ -898,7 +898,22 @@ EOF
     "$E2E_RU_SCRIPT" add owner/bigrepo >/dev/null 2>&1
 
     local out_all="$E2E_TEMP_DIR/all.json" out_crit="$E2E_TEMP_DIR/crit.json" out_err="$E2E_TEMP_DIR/err.json" rc=0
+    # Count the GNU-date parsing attempt for each fixture timestamp. On macOS
+    # its normal BSD fallback still runs, and the same timestamp counts once.
+    export REVIEW_DATE_PROBES="$E2E_TEMP_DIR/date-probes"
+    : > "$REVIEW_DATE_PROBES"
+    date() {
+        if [[ "${1:-}" == -d && "${2:-}" == *T00:00:00Z ]]; then
+            printf '%s\n' "$2" >> "$REVIEW_DATE_PROBES"
+        fi
+        command date "$@"
+    }
+    export -f date
     "$E2E_RU_SCRIPT" --json review --dry-run --mode=local --non-interactive --priority=all >"$out_all" 2>/dev/null || rc=$?
+    unset -f date
+    assert_equals 6 "$(awk 'END {print NR}' "$REVIEW_DATE_PROBES")" "Ranking, summaries and JSON items share one conversion per distinct timestamp"
+    assert_equals 6 "$(LC_ALL=C sort -u "$REVIEW_DATE_PROBES" | awk 'END {print NR}')" "All six distinct fixture timestamps were evaluated"
+    unset REVIEW_DATE_PROBES
     assert_equals "0" "$rc" "Paginated review --priority=all exits 0"
     assert_jq_number "$out_all" '.data.summary.by_type.issues' "55" "All 55 issues across pages are discovered"
     assert_jq_number "$out_all" '.data.summary.by_type.prs' "25" "All 25 PRs across pages are discovered"

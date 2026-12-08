@@ -29617,12 +29617,11 @@ parse_graphql_work_items() {
 
 # Calculate days since a timestamp
 # Works on both Linux and macOS
-# Args: ISO8601 timestamp
+# Args: ISO8601 timestamp, optional reference epoch for a batch
 # Output: integer days
 days_since_timestamp() {
     local ts="$1"
-    local now
-    now=$(date +%s)
+    local now="${2:-$(date +%s)}"
 
     local then_ts
     # Try GNU date first (Linux)
@@ -29737,7 +29736,7 @@ load_review_priority_policies() {
 }
 
 # Calculate priority score for a work item (0-200+ scale)
-# Args: type labels created_at updated_at is_draft repo_id number
+# Args: type labels created_at updated_at is_draft repo_id number [age_days updated_days]
 # Output: integer score
 calculate_item_priority_score() {
     local item_type="$1"
@@ -29779,7 +29778,7 @@ calculate_item_priority_score() {
 
     # Component 3: Age Factor
     local age_days
-    age_days=$(days_since_timestamp "$created_at")
+    age_days="${8:-$(days_since_timestamp "$created_at")}"
 
     # Bug/security items: older = more urgent
     if [[ "$bug_label" == true ]]; then
@@ -29799,7 +29798,7 @@ calculate_item_priority_score() {
 
     # Component 4: Recency Bonus (0-15 points)
     local updated_days
-    updated_days=$(days_since_timestamp "$updated_at")
+    updated_days="${9:-$(days_since_timestamp "$updated_at")}"
     if [[ $updated_days -lt 3 ]]; then
         score=$((score + 15))
     elif [[ $updated_days -lt 7 ]]; then
@@ -29878,6 +29877,9 @@ score_and_sort_work_items() {
     local tsv_input="$1"
     local threshold="${2:-all}"
     local tsv_line repo_id item_type number title labels created_at updated_at is_draft
+    local reference_epoch timestamp
+    local -A age_by_timestamp=()
+    reference_epoch=$(date +%s) || return 1
 
     while IFS= read -r tsv_line; do
         # Bash treats tabs as IFS whitespace and collapses empty label fields.
@@ -29885,8 +29887,16 @@ score_and_sort_work_items() {
         IFS='|' run_with_input "${tsv_line//$'\t'/|}" read -r repo_id item_type number title labels created_at updated_at is_draft
         [[ -z "$repo_id" ]] && continue
 
+        for timestamp in "$created_at" "$updated_at"; do
+            # Prefix the key because even an empty timestamp must use the
+            # same date parser and fallback as the single-item path.
+            if [[ -z "${age_by_timestamp[t:$timestamp]+set}" ]]; then
+                age_by_timestamp["t:$timestamp"]=$(days_since_timestamp "$timestamp" "$reference_epoch") || return 1
+            fi
+        done
         local score
-        score=$(calculate_item_priority_score "$item_type" "$labels" "$created_at" "$updated_at" "$is_draft" "$repo_id" "$number") || return 1
+        score=$(calculate_item_priority_score "$item_type" "$labels" "$created_at" "$updated_at" "$is_draft" "$repo_id" "$number" \
+            "${age_by_timestamp[t:$created_at]}" "${age_by_timestamp[t:$updated_at]}") || return 1
 
         local level
         level=$(get_priority_level "$score")
@@ -30120,12 +30130,13 @@ discover_work_items() {
     # Rank/filter the complete backlog before applying a repository budget.
     # Keep every matching item for each selected repo, including empty labels.
     load_review_priority_policies "$all_work_items" || return 1
-    local sorted_items row item repo_id selected_count=0
+    local sorted_items row item repo_id level selected_count=0
     local -A selected_repos=()
     sorted_items=$(score_and_sort_work_items "$all_work_items" "$priority_filter") || return 1
     while IFS= read -r row; do
         [[ -n "$row" ]] || continue
         item="${row#*$'\t'}"
+        level="${item%%$'\t'*}"
         item="${item#*$'\t'}"
         repo_id="${item%%$'\t'*}"
         if [[ -z "${selected_repos[$repo_id]:-}" ]]; then
@@ -30135,7 +30146,11 @@ discover_work_items() {
             selected_repos["$repo_id"]=1
             ((selected_count++))
         fi
-        _items_ref+=("${item//$'\t'/|}")
+        item="${item//$'\t'/|}"
+        _items_ref+=("$item")
+        if declare -p review_discovery_ratings &>/dev/null; then
+            review_discovery_ratings["$item"]="${row%%$'\t'*} $level"
+        fi
     done < <(printf '%s\n' "$sorted_items")
 
     if [[ -n "$allowed_repos" ]]; then
@@ -30171,6 +30186,23 @@ discover_work_items() {
 # DISCOVERY SUMMARY DISPLAY (bd-73ys)
 # Format and display discovered work items in a user-friendly summary
 #------------------------------------------------------------------------------
+
+# Reuse the exact ranking used to select this row. Standalone callers without
+# a discovery batch can still render any item using its ordinary score.
+review_item_rating() {
+    local row="$1"
+    local -n rating_score="$2" rating_level="$3"
+    if declare -p review_discovery_ratings &>/dev/null && [[ -n "${review_discovery_ratings[$row]:-}" ]]; then
+        local rating="${review_discovery_ratings[$row]}"
+        rating_score="${rating%% *}"
+        rating_level="${rating#* }"
+        return 0
+    fi
+    local repo_id item_type number title labels created_at updated_at is_draft
+    IFS='|' run_with_input "$row" read -r repo_id item_type number title labels created_at updated_at is_draft
+    rating_score=$(calculate_item_priority_score "$item_type" "$labels" "$created_at" "$updated_at" "$is_draft" "$repo_id" "$number") || return 1
+    rating_level=$(get_priority_level "$rating_score")
+}
 
 # Format a priority level with color (ANSI or plain)
 # Args: level (CRITICAL/HIGH/NORMAL/LOW)
@@ -30247,8 +30279,7 @@ show_discovery_summary_ansi() {
 
             # Calculate score and level for display
             local score level
-            score=$(calculate_item_priority_score "$item_type" "$labels" "$created_at" "$updated_at" "$is_draft" "$repo_id" "$number")
-            level=$(get_priority_level "$score")
+            review_item_rating "$item" score level || return 1
             local badge
             badge=$(format_priority_badge "$level" "true")
 
@@ -30303,8 +30334,7 @@ show_discovery_summary_gum() {
             IFS="|" run_with_input "$item" read -r repo_id item_type number title labels created_at updated_at is_draft
 
             local score level badge_color
-            score=$(calculate_item_priority_score "$item_type" "$labels" "$created_at" "$updated_at" "$is_draft" "$repo_id" "$number")
-            level=$(get_priority_level "$score")
+            review_item_rating "$item" score level || return 1
 
             case "$level" in
                 CRITICAL) badge_color="#f38ba8" ;;
@@ -30348,8 +30378,7 @@ show_discovery_summary_json() {
             IFS="|" run_with_input "$item" read -r repo_id item_type number title labels created_at updated_at is_draft
 
             local score level
-            score=$(calculate_item_priority_score "$item_type" "$labels" "$created_at" "$updated_at" "$is_draft" "$repo_id" "$number")
-            level=$(get_priority_level "$score")
+            review_item_rating "$item" score level || return 1
 
             # Escape title for JSON (use --arg to avoid trailing newline from echo)
             local escaped_title
@@ -30397,8 +30426,7 @@ show_discovery_summary() {
 
         # Calculate score and count by priority level
         local score level
-        score=$(calculate_item_priority_score "$item_type" "$labels" "$created_at" "$updated_at" "$is_draft" "$repo_id" "$number")
-        level=$(get_priority_level "$score")
+        review_item_rating "$item" score level || return 1
 
         case "$level" in
             CRITICAL) ((critical++)) ;;
@@ -30449,8 +30477,7 @@ build_review_items_json() {
         IFS="|" run_with_input "$item" read -r repo_id item_type number title labels created_at updated_at is_draft
         [[ -z "$repo_id" ]] && continue
 
-        score=$(calculate_item_priority_score "$item_type" "$labels" "$created_at" "$updated_at" "$is_draft" "$repo_id" "$number") || return 1
-        level=$(get_priority_level "$score") || return 1
+        review_item_rating "$item" score level || return 1
 
         [[ "$number" =~ ^[0-9]+$ ]] || number=0
         # Discovery normalizes pipes and line breaks before forming item rows.
@@ -30483,8 +30510,7 @@ build_review_summary_json() {
         esac
 
         local score level
-        score=$(calculate_item_priority_score "$item_type" "$labels" "$created_at" "$updated_at" "$is_draft" "$repo_id" "$number")
-        level=$(get_priority_level "$score")
+        review_item_rating "$item" score level || return 1
 
         case "$level" in
             CRITICAL) ((critical++)) ;;
@@ -30991,6 +31017,9 @@ cmd_review_actions() {
 # cmd_review: Review GitHub issues and PRs using Claude Code
 #------------------------------------------------------------------------------
 cmd_review() {
+    # Dynamically scoped to this invocation so another discovery or a
+    # standalone item can never inherit scores from a previous review.
+    local -A review_discovery_ratings=()
     local review_start_epoch
     review_start_epoch=$(date +%s)
     REVIEW_INTERRUPTED=false
