@@ -3240,6 +3240,16 @@ tests use that environment through `PATH`, `VIRTUAL_ENV` and Python module
 execution, and RU verifies the installed distributions again after the tests.
 The original activated environment keeps its installed packages.
 
+With Python 3.11 or newer, a tracked `pyproject.toml` can accompany
+`requirements.txt`. Each active static `project.dependencies` declaration,
+including its extras, must be covered by the requirements pins. Discovery
+selects releases within the declared ranges and checks `requires-python`
+against the active interpreter. The update may edit the selected requirements
+pin only. RU verifies the original bytes of the project metadata as well.
+Tool settings for pytest, Ruff, Black, mypy, isort and coverage are supported.
+Optional dependency groups, dynamic metadata and other tool tables require a
+project-specific workflow.
+
 Python updates preserve the active interpreter and its pip sources, including
 environment variables, user/site configuration, and relative local
 `find-links` directories. Source settings are captured before agent work and

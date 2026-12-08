@@ -733,6 +733,26 @@ test_dep_evidence_python_pins() {
     printf '[project]\nname="competing"\n' > "$repo/pyproject.toml"
     rc=0; result=$(dep_update_snapshot "$repo" "$request") || rc=$?
     assert_not_equals 0 "$rc" 'An ignored competing manifest cannot gain standalone pin ownership'
+    if python3 -I -c 'import tomllib' 2>/dev/null; then
+        printf '%s\n' '[project]' 'name="fixture"' 'version="1"' 'dependencies=["demo-pkg>=1,<2"]' > "$repo/pyproject.toml"
+        git -C "$repo" add pyproject.toml || return 1
+        before=$(dep_update_snapshot "$repo" "$request") || return 1
+        printf 'demo-pkg==1.1.0\n' > "$repo/requirements.txt"
+        after=$(dep_update_snapshot "$repo" "$request") || return 1
+        assert_success 'A pin can advance within the static project requirement' dep_update_verify "$before" "$after" "$request"
+        printf '\n# A concurrent metadata change\n' >> "$repo/pyproject.toml"
+        after=$(dep_update_snapshot "$repo" "$request") || return 1
+        rc=0; dep_update_verify "$before" "$after" "$request" >/dev/null || rc=$?
+        assert_not_equals 0 "$rc" 'The entire pyproject is bound to the candidate'
+        for bad in 'missing' 'demo-pkg<1' 'demo-pkg[uninstalled]' 'demo-pkg @ https://example.invalid/demo.whl'; do
+            printf '[project]\ndependencies=["%s"]\n' "$bad" > "$repo/pyproject.toml"
+            rc=0; dep_update_snapshot "$repo" "$request" >/dev/null || rc=$?
+            assert_not_equals 0 "$rc" "Project declaration must be covered by the requirements pins: $bad"
+        done
+        printf '[tool.poetry.dependencies]\nother="*"\n' > "$repo/pyproject.toml"
+        rc=0; dep_update_snapshot "$repo" "$request" >/dev/null || rc=$?
+        assert_not_equals 0 "$rc" 'Tool-owned dependency declarations are refused'
+    fi
 }
 
 main() {

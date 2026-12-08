@@ -1324,6 +1324,11 @@ tx_native_pip_case() {
         printf '%s\n' '--requirement=requirements/shared.txt' > "$repo/requirements.txt"
         printf '%s\n' '--constraint=pins/runtime.txt' 'ru-fixture-alpha[feature]>=1,<2; python_version >= "3"' \
             'ru-fixture-aux==0.5.0' > "$repo/requirements/shared.txt"
+        if python3 -I -c 'import tomllib' 2>/dev/null; then
+            printf '%s\n' '[project]' 'name="fixture"' 'version="1"' \
+                'dependencies=["ru-fixture-alpha[feature]>=1,<2"]' '[tool.ruff]' 'line-length=96' > "$repo/pyproject.toml"
+            git -C "$repo" add pyproject.toml || return 1
+        fi
     fi
     export TX_PIP_REQUIREMENTS
     if [[ "$mode" == python-success ]]; then

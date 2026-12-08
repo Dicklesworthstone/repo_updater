@@ -1547,11 +1547,50 @@ def requirement_lines(path, constraint, visiting, roles, stable, hashes):
             yield relative, number, raw, line, constraint
     visiting.remove(relative)
 
+def pyproject_constraints(pins, extras, limits, stable, hashes):
+    path = included_path(repo, "pyproject.toml")
+    try:
+        import tomllib
+    except ImportError:
+        fail("Reading pyproject.toml alongside requirements.txt needs Python 3.11 or newer")
+    content = path.read_bytes()
+    data = tomllib.loads(content.decode("utf-8"))
+    # Only accept tooling with no separate dependency ownership. Reject new or
+    # unknown dependency managers instead of silently ignoring their inputs.
+    tools = data.get("tool", {})
+    if (set(data) - {"project", "build-system", "tool"} or not isinstance(tools, dict)
+            or set(tools) - {"pytest", "ruff", "black", "mypy", "isort", "coverage"}):
+        fail("Cannot establish requirements ownership for this pyproject.toml")
+    project = data.get("project", {})
+    if not isinstance(project, dict) or project.get("dynamic") or project.get("optional-dependencies"):
+        fail("Dynamic metadata and optional project dependencies need a project-specific scan")
+    if "requires-python" in project:
+        from pip._vendor.packaging.specifiers import SpecifierSet
+        if not SpecifierSet(project["requires-python"]).contains(".".join(map(str, sys.version_info[:3])), prereleases=True):
+            fail("Current Python does not satisfy project.requires-python")
+    declarations = project.get("dependencies", [])
+    if not isinstance(declarations, list):
+        fail("Expected project.dependencies to be an array")
+    for item in declarations:
+        requirement = Requirement(item)
+        if requirement.marker and not requirement.marker.evaluate({"extra": ""}):
+            continue
+        name = canonicalize_name(requirement.name)
+        if (requirement.url or name not in pins or
+                not set(map(canonicalize_name, requirement.extras)) <= extras.get(name, set())):
+            fail("requirements.txt must cover the active project dependency and extras for " + name)
+        limits.setdefault(name, []).append(requirement.specifier)
+    digest = hashlib.sha256(content).hexdigest()
+    stable["pyproject.toml"] = digest
+    if mode in ("snapshot", "installed"):
+        hashes["pyproject.toml"] = subprocess.check_output(["git", "-C", str(repo), "hash-object",
+            "--path=pyproject.toml", "--stdin"], input=content).decode("ascii").strip()
+
 def manifest(target=""):
     path = repo / "requirements.txt"
     if not path.is_file() or path.is_symlink():
         fail("Python updates require a regular root requirements.txt")
-    for filename in ("pyproject.toml", "setup.py", "setup.cfg", "Pipfile", "Pipfile.lock",
+    for filename in ("setup.py", "setup.cfg", "Pipfile", "Pipfile.lock",
                      "poetry.lock", "uv.lock", "pylock.toml", "requirements.in"):
         if os.path.lexists(repo / filename):
             fail("Cannot establish standalone requirements.txt ownership beside " + filename)
@@ -1596,6 +1635,8 @@ def manifest(target=""):
                 lines.append(raw)
         except (ValueError, TypeError):
             fail("Unsupported or conflicting requirement at {}:{}".format(relative, line_number))
+    if os.path.lexists(repo / "pyproject.toml"):
+        pyproject_constraints(direct, extras, limits, stable, hashes)
     for name in direct:
         if name not in exact or not all(spec.contains(exact[name], prereleases=True) for spec in limits.get(name, [])):
             fail("An exact pin satisfying the declared requirements is required for " + name)
