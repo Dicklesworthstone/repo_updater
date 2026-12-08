@@ -32984,19 +32984,58 @@ has_upstream_remote() {
 # Args:
 #   $1 - Repository path
 #   $2 - Upstream remote name (default: upstream)
+#   $3 - Fetch and verify its advertised default (default: false)
 #
 # Outputs:
 #   Default branch name, including any slash-separated prefix, on stdout
 #
 # Returns:
-#   0 on success, 1 if cannot determine
+#   0 on success, 1 if the branch is unknown, 2 if fetch or verification failed
 #------------------------------------------------------------------------------
 get_upstream_default_branch() {
     local repo_path="$1"
     local upstream_remote="${2:-upstream}"
 
-    # Try HEAD reference first (most reliable after fetch)
     local ref prefix="refs/remotes/${upstream_remote}/" branch
+    if [[ "${3:-false}" == true ]]; then
+        # A normal fetch can leave a former default in upstream/HEAD, even
+        # when that branch still exists. Only the server knows its default.
+        local advertisement value name source="" tip="" tracking actual fetch_ok=true
+        advertisement=$(run_network_command git -C "$repo_path" ls-remote --symref -- "$upstream_remote" HEAD) || return 2
+        while IFS=$'\t' read -r value name; do
+            [[ "$name" == HEAD ]] || continue
+            case "$value" in
+                "ref: refs/heads/"*) source=${value#ref: } ;;
+                *) tip=$value ;;
+            esac
+        done <<< "$advertisement"
+        branch=${source#refs/heads/}
+        [[ -n "$source" && "$branch" != HEAD && "$branch" != -* && "$tip" =~ ^([0-9a-f]{40}|[0-9a-f]{64})$ ]] &&
+            git check-ref-format "$source" || return 1
+        tracking="$prefix$branch"
+
+        # Preserve the configured fetch. A narrow fetch refspec can omit the
+        # default; fetch it explicitly before comparing the fork branch.
+        if ! run_network_command git -C "$repo_path" fetch --quiet -- "$upstream_remote"; then
+            # An explicit refspec can name a deleted former default. Surface
+            # the fetch error and verify the advertised branch separately.
+            log_warn "Configured fetch from $upstream_remote failed; fetching the advertised default $branch"
+            fetch_ok=false
+        fi
+        actual=$(git -C "$repo_path" rev-parse --verify --quiet "$tracking^{commit}") || actual=""
+        if [[ "$fetch_ok" != true || "$actual" != "$tip" ]]; then
+            run_network_command git -C "$repo_path" fetch --quiet --no-tags --refmap= -- "$upstream_remote" "$source" || return 2
+            [[ "$(git -C "$repo_path" rev-parse --verify 'FETCH_HEAD^{commit}')" == "$tip" ]] || return 2
+            # A concurrent fetch may have advanced the tracking ref; never
+            # overwrite that observation with an older one.
+            git -C "$repo_path" update-ref --no-deref "$tracking" "$tip" "$actual" || return 2
+        fi
+        git -C "$repo_path" symbolic-ref "${prefix}HEAD" "$tracking" || return 2
+        printf '%s\n' "$branch"
+        return 0
+    fi
+
+    # Offline comparisons use the last observed default.
     if ref=$(git -C "$repo_path" symbolic-ref "${prefix}HEAD" 2>/dev/null); then
         [[ "$ref" == "$prefix"?* ]] || return 1
         printf '%s\n' "${ref#"$prefix"}"
@@ -33236,10 +33275,13 @@ cmd_fork_status() {
         elif [[ "$do_fetch" == true ]] && ! checkout_error=$(fork_check_checkout "$local_path"); then
             reason=checkout_preflight_failed
             log_warn "Cannot fetch fork status for $repo_id: $checkout_error"
-        elif [[ "$do_fetch" == true ]] && ! run_network_command git -C "$local_path" fetch --quiet -- "$upstream_remote" 2>/dev/null; then
-            reason=fetch_failed
-        elif ! up_branch=$(get_upstream_default_branch "$local_path" "$upstream_remote"); then
-            reason=upstream_branch_unknown
+        elif up_branch=$(get_upstream_default_branch "$local_path" "$upstream_remote" "$do_fetch"); then
+            :
+        else
+            case $? in
+                2) reason=fetch_failed ;;
+                *) reason=upstream_branch_unknown ;;
+            esac
         fi
         if [[ -z "$reason" ]]; then
             rc=0
@@ -33565,21 +33607,13 @@ cmd_fork_sync() {
 
         checked=$((checked + 1))
 
-        # A preview compares cached refs without changing FETCH_HEAD or tracking refs.
-        if [[ "$do_fetch" == "true" && "$DRY_RUN" != true ]]; then
-            if ! run_network_command git -C "$local_path" fetch --quiet -- "$upstream_remote" 2>/dev/null; then
-                log_warn "Failed to fetch $upstream_remote for $repo_id"
-                failed=$((failed + 1))
-                write_result "$repo_id" "fork-sync" "failed" "0" "fetch failed" "$local_path"
-                continue
-            fi
-        fi
-
+        local fetch_upstream="$do_fetch"
+        [[ "$DRY_RUN" != true ]] || fetch_upstream=false
         local up_branch
-        if ! up_branch=$(get_upstream_default_branch "$local_path" "$upstream_remote"); then
-            log_warn "Cannot determine upstream branch for $repo_id"
+        if ! up_branch=$(get_upstream_default_branch "$local_path" "$upstream_remote" "$fetch_upstream"); then
+            log_warn "Cannot determine upstream default branch for $repo_id"
             failed=$((failed + 1))
-            write_result "$repo_id" "fork-sync" "failed" "0" "unknown upstream branch" "$local_path"
+            write_result "$repo_id" "fork-sync" "failed" "0" "cannot determine upstream default branch" "$local_path"
             continue
         fi
         if ! checkout_error=$(fork_check_checkout "$local_path" "$checkout_git_dir" "$checkout_head" "$checkout_ref" false "$configured_url" "$branch"); then
@@ -33830,7 +33864,7 @@ cmd_fork_clean() {
         local _fc_repo="$1" _fc_status="$2" _fc_message="$3" _fc_path="$4"
         local _fc_branch="${up_branch:-}" _fc_before="${before_sha:-}" _fc_after _fc_removed _fc_retained
         local _fc_details='{"before_sha":null,"after_sha":null,"removed_commits":null,"retained_commits":null,"counts_available":false}'
-        if [[ -z "$_fc_branch" ]]; then
+        if [[ -z "$_fc_branch" && ( "$do_fetch" != true || "$DRY_RUN" == true ) ]]; then
             _fc_branch=$(get_upstream_default_branch "$_fc_path" "$upstream_remote") || _fc_branch=""
         fi
         if [[ -n "$_fc_branch" ]] && _fc_after=$(git -C "$_fc_path" rev-parse "refs/heads/$_fc_branch" 2>/dev/null); then
@@ -33963,20 +33997,12 @@ cmd_fork_clean() {
 
         checked=$((checked + 1))
 
-        # A preview compares cached refs without changing FETCH_HEAD or tracking refs.
-        if [[ "$do_fetch" == "true" && "$DRY_RUN" != true ]]; then
-            if ! run_network_command git -C "$local_path" fetch --quiet -- "$upstream_remote" 2>/dev/null; then
-                log_warn "Failed to fetch $upstream_remote for $repo_id"
-                failed=$((failed + 1))
-                record_fork_clean_result "$repo_id" failed "fetch failed" "$local_path"
-                continue
-            fi
-        fi
-
-        if ! up_branch=$(get_upstream_default_branch "$local_path" "$upstream_remote"); then
-            log_warn "Cannot determine upstream branch for $repo_id"
+        local fetch_upstream="$do_fetch"
+        [[ "$DRY_RUN" != true ]] || fetch_upstream=false
+        if ! up_branch=$(get_upstream_default_branch "$local_path" "$upstream_remote" "$fetch_upstream"); then
+            log_warn "Cannot determine upstream default branch for $repo_id"
             failed=$((failed + 1))
-            record_fork_clean_result "$repo_id" failed "unknown upstream branch" "$local_path"
+            record_fork_clean_result "$repo_id" failed "cannot determine upstream default branch" "$local_path"
             continue
         fi
         if ! checkout_error=$(fork_check_checkout "$local_path" "$checkout_git_dir" "$checkout_head" "$checkout_ref" false "$configured_url" "$branch"); then

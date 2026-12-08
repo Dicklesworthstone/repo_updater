@@ -725,6 +725,13 @@ also refuse operations that would overwrite ignored local files. Their
 refs, or write `FETCH_HEAD`. Fetch upstream explicitly before previewing when
 you need a comparison against newly published commits.
 
+With fetching enabled, the fork commands verify the upstream server’s advertised
+default branch and its commit. If upstream switches from `main` to another
+branch, subsequent operations use that branch, including when the checkout has
+a narrow fetch refspec. A successful fetch refreshes the default used by
+`--no-fetch` and previews. A missing or detached upstream default stops the
+fetched operation before local cleanup or publication.
+
 ### Retrying Fork Cleanup Publication
 
 When `ru fork-clean --push` finishes local cleanup but a receiver rejects the

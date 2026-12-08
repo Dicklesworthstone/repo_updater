@@ -794,6 +794,66 @@ test_fork_commands_honor_the_selected_worktree_ref() {
     done
 }
 
+test_fork_commands_follow_changed_upstream_default() {
+    e2e_setup
+    mkdir -p "$E2E_TEMP_DIR/remotes"
+    local UPSTREAM_DIR ORIGIN_DIR LOCAL_DIR
+    setup_fork_env changed-default
+    init_fork_config test_owner/changed-default
+
+    local stable=release/stable base main_tip stable_tip output rc
+    base=$(git -C "$LOCAL_DIR" rev-parse HEAD)
+    git -C "$LOCAL_DIR" branch "$stable" "$base" || return 1
+    add_local_commit "$LOCAL_DIR" 'work on the former default'
+    main_tip=$(git -C "$LOCAL_DIR" rev-parse HEAD)
+    local upstream_work="$E2E_TEMP_DIR/upstream-work"
+    git clone --quiet "$UPSTREAM_DIR" "$upstream_work" || return 1
+    git -C "$upstream_work" checkout --quiet -b "$stable" || return 1
+    git -C "$upstream_work" commit --quiet --allow-empty -m 'updated release branch' || return 1
+    git -C "$upstream_work" push --quiet origin "$stable" || return 1
+    stable_tip=$(git -C "$upstream_work" rev-parse HEAD)
+    git -C "$UPSTREAM_DIR" symbolic-ref HEAD "refs/heads/$stable" || return 1
+    git -C "$LOCAL_DIR" config remote.upstream.fetch '+refs/heads/main:refs/remotes/upstream/main'
+    git -C "$LOCAL_DIR" config remote.upstream.followRemoteHEAD never
+
+    output=$("$E2E_RU_SCRIPT" fork-status --fetch --json) || return 1
+    assert_equals "$stable" "$(jq -r '.data.repos[0].upstream_branch' <<< "$output")" "Fetched status follows upstream's actual default"
+    assert_equals behind "$(jq -r '.data.repos[0].status' <<< "$output")" "Status compares the exact tip outside the ordinary fetch refspec"
+    assert_equals "refs/remotes/upstream/$stable" "$(git -C "$LOCAL_DIR" symbolic-ref refs/remotes/upstream/HEAD)" "Cached previews remember the verified default"
+
+    git -C "$LOCAL_DIR" symbolic-ref refs/remotes/upstream/HEAD refs/remotes/upstream/main
+    "$E2E_RU_SCRIPT" fork-sync --push --json > "$E2E_LOG_DIR/sync.json" || return 1
+    assert_equals "$stable_tip" "$(git -C "$LOCAL_DIR" rev-parse "refs/heads/$stable")" "Fork sync updates the renamed default"
+    assert_equals "$stable_tip" "$(git -C "$ORIGIN_DIR" rev-parse --verify "refs/heads/$stable" 2>/dev/null)" "Publication reaches the corresponding fork branch"
+    assert_equals "$base" "$(git -C "$ORIGIN_DIR" rev-parse refs/heads/main)" "Sync leaves the former default on the receiver alone"
+    assert_equals "$main_tip" "$(git -C "$LOCAL_DIR" rev-parse HEAD)" "Sync restores the original checkout"
+
+    git -C "$LOCAL_DIR" checkout --quiet "$stable" || return 1
+    git -C "$LOCAL_DIR" commit --quiet --allow-empty -m 'pollution on new default' || return 1
+    git -C "$LOCAL_DIR" checkout --quiet main || return 1
+    git -C "$LOCAL_DIR" symbolic-ref refs/remotes/upstream/HEAD refs/remotes/upstream/main
+    # The configured fetch can also name a retired branch which upstream no longer serves.
+    git -C "$LOCAL_DIR" config remote.upstream.fetch '+refs/heads/retired:refs/remotes/upstream/retired'
+    "$E2E_RU_SCRIPT" fork-clean --reset --force --json > "$E2E_LOG_DIR/clean.json" || return 1
+    assert_equals "$stable_tip" "$(git -C "$LOCAL_DIR" rev-parse "refs/heads/$stable")" "Reset cleans only the actual default"
+    assert_equals "$main_tip" "$(git -C "$LOCAL_DIR" rev-parse refs/heads/main)" "Reset preserves work on the former default"
+    assert_equals refs/heads/main "$(git -C "$LOCAL_DIR" symbolic-ref HEAD)" "Cleanup leaves the original branch checked out"
+
+    git -C "$UPSTREAM_DIR" symbolic-ref HEAD refs/heads/unavailable || return 1
+    local command
+    for command in fork-status fork-sync fork-clean; do
+        local -a options=(--fetch --json)
+        [[ "$command" != fork-clean ]] || options+=(--reset --force)
+        rc=0
+        "$E2E_RU_SCRIPT" "$command" "${options[@]}" > "$E2E_LOG_DIR/missing-$command.json" 2>/dev/null || rc=$?
+        assert_equals 1 "$rc" "$command refuses a missing advertised default despite cached branches"
+    done
+    assert_equals "$main_tip" "$(git -C "$LOCAL_DIR" rev-parse HEAD)" "Failed default discovery preserves the checkout"
+    output=$("$E2E_RU_SCRIPT" fork-status --no-fetch --json) || return 1
+    assert_equals "$stable" "$(jq -r '.data.repos[0].upstream_branch' <<< "$output")" "Offline status can still compare the last verified default"
+    e2e_cleanup
+}
+
 test_fork_dry_runs_preserve_fetch_state() {
     local command mode
     for command in fork-sync fork-clean; do
@@ -867,6 +927,7 @@ run_test test_branch_switch_preserves_ignored_work
 run_test test_noncolliding_ignored_files_allow_sync
 run_test test_fork_commands_require_configured_origin
 run_test test_fork_commands_honor_the_selected_worktree_ref
+run_test test_fork_commands_follow_changed_upstream_default
 run_test test_fork_dry_runs_preserve_fetch_state
 
 print_results
