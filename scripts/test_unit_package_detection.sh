@@ -1705,6 +1705,18 @@ test_dep_update_manager_test_selection() {
             fi
             assert_equals "$expected" "$(cat "$RU_MANAGER_TEST_TRACE")" "actual child order stops at ${RU_MANAGER_FAIL:-no failure}"
         done
+        mkdir -p "$fixture_root/project/tests" || return 1
+        printf '%s\n' '[packages]' > "$fixture_root/project/Pipfile"
+        printf '{}\n' > "$fixture_root/project/Pipfile.lock"
+        printf '%s\n' 'def test_app(): assert True' > "$fixture_root/project/tests/test_app.py"
+        _dep_scan_pipenv() {
+            printf '%s\n' '{"manager":"pipenv","status":"ok","outdated":[{"name":"app","current":"1.0.0","latest":"1.1.0","category":"default","major_update":false}]}'
+        }
+        ARGS=(--no-push --manager=pipenv "--repo=$fixture_root/project")
+        result=$(cmd_dep_update); rc=$?
+        assert_dep_scan_result "$result" "$rc" 1 \
+            '.results[0].observed_command=="python -m pytest" and .results[0].observed_plan.results[0].manager=="pipenv"' \
+            'A Pipenv update selects the Python suite when no --test-cmd was supplied'
         [[ "$TF_ASSERTIONS_FAILED" -eq "$scan_failures_before" ]]
     )
     local result_rc=$?
