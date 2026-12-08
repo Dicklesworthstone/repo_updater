@@ -36228,7 +36228,7 @@ cmd_agent_sweep() {
             --restart) restart=true ;;
             --keep-sessions) keep_sessions=true ;;
             --keep-sessions-on-fail) keep_sessions_on_fail=true ;;
-            --attach-on-fail) attach_on_fail=true ;;
+            --attach-on-fail) attach_on_fail=true; keep_sessions_on_fail=true ;;
             --execution-mode=*) execution_mode="${arg#--execution-mode=}"; execution_mode_set=true ;;
             --secret-scan=*) secret_scan_mode="${arg#--secret-scan=}"; secret_scan_set=true ;;
             --max-file-mb=*) max_file_mb_override="${arg#--max-file-mb=}" ;;
@@ -36563,9 +36563,7 @@ cmd_agent_sweep() {
 
     # Handle attach-on-fail
     if [[ "$attach_on_fail" == true && $sweep_exit -ne 0 ]]; then
-        local failed_session
-        failed_session=$(get_first_failed_session)
-        [[ -n "$failed_session" ]] && tmux attach-session -t "$failed_session" 2>/dev/null || true
+        attach_failed_sweep_session
     fi
 
     # Cleanup
@@ -37318,16 +37316,44 @@ RU_SWEEP_RESUME_CONTEXT_JSON_END
     sweep_receipt_update '.phase="complete" | .final_head=$head' --arg head "$expected_head"
 }
 
-get_first_failed_session() {
+attach_failed_sweep_session() {
     local sf="${AGENT_SWEEP_STATE_DIR:-$RU_STATE_DIR/agent-sweep}/results.ndjson"
-    if [[ ! -f "$sf" ]]; then
+    local session record pane pane_uid tmux_id server_pid condition command hint candidates
+
+    # Resume keeps the old journal. Only the latest outcome per repository
+    # and ownership records from this invocation can identify a live failure.
+    candidates=$(jq -rs 'to_entries | map(select(.value.type == "summary")) |
+        group_by(.value.repo) | map(last) | sort_by(.key) | .[].value |
+        select(.status == "failed") | .session // empty' "$sf") || {
+        log_warn "Cannot read failed sessions from the sweep journal"
+        return 1
+    }
+    # tmux needs the caller’s terminal on stdin while reading candidates.
+    while IFS= read -r -u 3 session; do
+        [[ -n "$session" ]] || continue
+        record=$(sweep_session_record "$session") && sweep_session_binding_ok "$record" || continue
+        pane_uid=$(run_with_input "$record" jq -r .pane_uid) || return 1
+        pane=$(run_with_input "$record" jq -r .pane) || return 1
+        tmux_id=$(run_with_input "$record" jq -r .tmux_session_id) || return 1
+        server_pid=$(run_with_input "$record" jq -r .server_pid) || return 1
+        # A tmux server restart can reuse both numeric IDs. Verify the full
+        # identity inside the same server request that selects the agent pane.
+        condition="#{==:#{pid}|#{session_id}|#{session_name}|#{window_index}.#{pane_index}|#{pane_id},$server_pid|$tmux_id|$session|$pane|$pane_uid}"
+        command="attach-session -t '$pane_uid'"
+        [[ -z "${TMUX:-}" ]] || command="switch-client -t '$pane_uid'"
+        local -a attach=(tmux if-shell -F -t "$pane_uid" "$condition" "$command"
+            "display-message -p 'The retained sweep session changed. Attachment skipped.'")
+        if is_interactive && [[ "$JSON_OUTPUT" != true && "$NON_INTERACTIVE" != true ]]; then
+            if "${attach[@]}"; then
+                return 0
+            fi
+            log_warn "Could not attach to failed session $session"
+        fi
+        printf -v hint ' %q' "${attach[@]}"
+        log_warn "Retained failed session $session. To inspect it, run:$hint"
         return 0
-    fi
-    if command -v jq &>/dev/null; then
-        jq -r 'select(.type=="summary" and .status=="failed") | .session // empty' "$sf" 2>/dev/null | head -1
-    else
-        grep '"type":"summary"' "$sf" | grep '"status":"failed"' | head -1 | sed -nE 's/.*"session":"([^"]*)".*/\1/p'
-    fi
+    done 3< <(printf '%s\n' "$candidates")
+    log_warn "No live failed session from this invocation is available to attach"
 }
 
 record_repo_result() {

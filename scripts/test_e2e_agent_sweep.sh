@@ -54,6 +54,71 @@ create_dirty_repo() {
     echo "$repo_dir"
 }
 
+test_agent_sweep_attach_on_fail_recovers_current_pane() {
+    local test_name="agent-sweep: attach-on-fail retains the current invocation's failed agent"
+    log_test_start "$test_name"
+    if ! command -v python3 >/dev/null 2>&1; then
+        skip_test "Interactive agent-sweep recovery requires python3 for its PTY"
+        return 0
+    fi
+    e2e_setup
+    e2e_create_mock_ntm
+    e2e_init_ru
+    local repo_dir checkpoint head first current output rc=0
+    repo_dir=$(create_dirty_repo testrepo)
+    e2e_add_repo example/testrepo
+    head=$(git -C "$repo_dir" rev-parse HEAD)
+    checkpoint="$XDG_STATE_HOME/ru/agent-sweep/state.json"
+    export NTM_MOCK_SCENARIO=agent_error
+
+    output=$("$E2E_RU_SCRIPT" agent-sweep --json --attach-on-fail 2>"$E2E_TEMP_DIR/structured.stderr") || rc=$?
+    assert_equals 1 "$rc" "retention preserves workflow failure status"
+    assert_equals 1 "$(printf '%s' "$output" | jq -s 'length')" "structured stdout has one document"
+    assert_equals 1 "$(printf '%s' "$output" | jq -r '._meta.exit_code')" "structured status records the failure"
+    first=$(cat "$NTM_MOCK_STATE_FILE")
+    assert_true "tmux has-session -t '=$first'" "the failed session is live after the CLI exits"
+    assert_contains "$(cat "$E2E_TEMP_DIR/structured.stderr")" "Retained failed session $first." "automation receives an attach instruction on stderr"
+    assert_file_not_exists "$NTM_MOCK_STATE_FILE.attached" "structured output never attaches a terminal"
+    assert_file_exists "$checkpoint" "a failed diagnostic session keeps the resume checkpoint"
+
+    # Use a PTY so the normal CLI takes the interactive branch on Linux and
+    # macOS. The fixture tmux records the pane selected by the server guard.
+    rc=0
+    python3 - "$E2E_RU_SCRIPT" >"$E2E_TEMP_DIR/interactive.log" <<'PY' || rc=$?
+import os
+import pty
+import subprocess
+import sys
+
+master, slave = pty.openpty()
+env = dict(os.environ, TERM="xterm")
+env.pop("TMUX", None)
+proc = subprocess.Popen([sys.argv[1], "agent-sweep", "--resume", "--attach-on-fail"],
+                        stdin=slave, stdout=slave, stderr=slave, env=env)
+os.close(slave)
+while True:
+    try:
+        chunk = os.read(master, 4096)
+    except OSError:
+        break
+    if not chunk:
+        break
+    sys.stdout.buffer.write(chunk)
+os.close(master)
+sys.exit(proc.wait())
+PY
+    assert_equals 1 "$rc" "interactive resume returns its original failure status"
+    current=$(cat "$NTM_MOCK_STATE_FILE")
+    assert_true "[[ '$current' != '$first' ]]" "resume creates a distinct owned session"
+    assert_equals "$current" "$(cat "$NTM_MOCK_STATE_FILE.attached" 2>/dev/null)" "interactive resume opens only its new failed pane"
+    assert_true "tmux has-session -t '=$first'" "diagnosing the retry leaves the previous session intact"
+    assert_equals "$head" "$(git -C "$repo_dir" rev-parse HEAD)" "failed planning and attachment preserve HEAD"
+    assert_equals dirty "$(cat "$repo_dir/modified.txt")" "the original dirty work remains"
+    unset NTM_MOCK_SCENARIO
+    e2e_cleanup
+    log_test_pass "$test_name"
+}
+
 test_agent_sweep_dry_run_lists_repo() {
     local test_name="agent-sweep: dry-run lists dirty repo"
     log_test_start "$test_name"
@@ -1542,6 +1607,7 @@ test_agent_workflows_require_configured_checkout() {
 setup_cleanup_trap
 run_test test_agent_workflows_require_configured_checkout
 run_test test_agent_sweep_dry_run_lists_repo
+run_test test_agent_sweep_attach_on_fail_recovers_current_pane
 run_test test_agent_sweep_requires_complete_discovery
 run_test test_agent_sweep_delivers_large_context_once_per_phase
 run_test test_agent_sweep_rejects_unconfirmed_robot_operations

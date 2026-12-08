@@ -2955,7 +2955,7 @@ rm -rf ~/.local/state/ru/agent-sweep/instance.lock
 
 **Fixes:**
 1. Increase timeouts: `--phase2-timeout=1200`
-2. Attach to session: `ru agent-sweep --attach-on-fail`
+2. Start the sweep with `--attach-on-fail` to retain failed sessions and open the agent pane from the first live failure. A resumed sweep selects from the current invocation. In a terminal, ru attaches to the pane or switches your existing tmux client. With structured output, redirected input/output, or `--non-interactive`, ru prints the attach command on stderr and returns the sweep’s failure status.
 3. Keep sessions for debugging: `--keep-sessions-on-fail`
 ```bash
 # List active sessions

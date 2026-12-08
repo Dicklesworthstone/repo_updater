@@ -189,6 +189,16 @@ EOF
     if-shell)
         [[ "${2:-}" == -F && "${3:-}" == -t ]] || exit 2
         resolve_session "${4%:}" || exit 1
+        if [[ "$4" == %* ]]; then
+            expected="#{==:#{pid}|#{session_id}|#{session_name}|#{window_index}.#{pane_index}|#{pane_id},7777|\$$identity|$session|0.1|%$identity}"
+            [[ "${5:-}" == "$expected" ]] || exit 1
+            case "${6:-}" in
+                "attach-session -t '%$identity'"|"switch-client -t '%$identity'")
+                    printf '%s\n' "$session" > "$state_file.attached"
+                    exit 0 ;;
+                *) exit 2 ;;
+            esac
+        fi
         expected="#{&&:#{==:#{pid},7777},#{&&:#{==:#{session_id},\$$identity},#{==:#{session_name},$session}}}"
         [[ "${5:-}" == "$expected" ]] || exit 0
         [[ "${6:-}" == "kill-session -t '\$$identity'" ]] || exit 2
