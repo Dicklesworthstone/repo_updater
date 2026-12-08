@@ -1230,7 +1230,8 @@ detect_dep_update_test_command() {
         if type == "object" and .status == "ok" and .failed_managers == 0
             and (.results | type == "array")
             and all(.results[]; .status == "ok" and
-                (.manager == "npm" or .manager == "pnpm" or .manager == "yarn" or .manager == "cargo" or .manager == "go" or .manager == "composer" or .manager == "pip" or .manager == "pipenv" or .manager == "bundler")
+                (.manager == "npm" or .manager == "pnpm" or .manager == "yarn" or .manager == "cargo" or .manager == "go" or .manager == "composer" or .manager == "pip" or .manager == "pipenv" or .manager == "bundler"
+                 or (.manager == "maven" and .outdated == []))
                 and (.outdated | type == "array"))
         then [.results[] | select(.outdated | length > 0) | .manager] |
             reduce .[] as $manager ([]; if index($manager) == null then . + [$manager] else . end) |

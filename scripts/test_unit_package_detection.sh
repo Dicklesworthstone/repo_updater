@@ -1689,6 +1689,25 @@ test_dep_update_manager_test_selection() {
         assert_dep_scan_result "$result" "$rc" 1 \
             '.results[0].observed_command=="python -m pytest" and .results[0].observed_plan.results[0].manager=="pipenv"' \
             'A Pipenv update selects the Python suite when no --test-cmd was supplied'
+        printf '%s\n' '<project/>' > "$fixture_root/project/pom.xml"
+        scan='{"status":"ok","failed_managers":0,"total_outdated":1,"results":[
+            {"manager":"npm","status":"ok","outdated":[{"name":"node_dep","current":"1.0.0","latest":"1.1.0"}]},
+            {"manager":"maven","status":"ok","outdated":[]}]}'
+        check_outdated_deps() { printf '%s\n' "$scan"; }
+        ARGS=(--no-push "--repo=$fixture_root/project")
+        result=$(cmd_dep_update); rc=$?
+        assert_dep_scan_result "$result" "$rc" 1 \
+            '.results[0].observed_command=="npm test" and .results[0].observed_plan.total_outdated==1' \
+            'A current Maven project does not block the selected npm update'
+        local maven_row
+        for maven_row in '{"manager":"maven","status":"error","outdated":[]}' \
+            '{"manager":"maven","status":"ok","outdated":null}' \
+            '{"manager":"maven","status":"ok","outdated":[{"name":"app"}]}' \
+            '{"manager":"unknown","status":"ok","outdated":[]}'; do
+            bad_scan=$(printf '%s\n' "$scan" | jq -c --argjson row "$maven_row" '.results[1]=$row') || return 1
+            result=$(detect_dep_update_test_command "$fixture_root/project" "$bad_scan" 2>/dev/null); rc=$?
+            assert_equals 1 "$rc" "Rejected companion manager cannot select a partial suite: $maven_row"
+        done
         [[ "$TF_ASSERTIONS_FAILED" -eq "$scan_failures_before" ]]
     )
     local result_rc=$?
