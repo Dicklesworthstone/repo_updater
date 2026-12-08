@@ -29550,6 +29550,34 @@ filter_recently_reviewed_work_items() {
     done < <(printf '%s\n' "$tsv_input")
 }
 
+# Freeze applicable priority policies once for discovery, summaries, and prompts.
+# Keep only repositories with overrides so ordinary scoring needs no extra jq.
+load_review_priority_policies() {
+    declare -gA REVIEW_PRIORITY_POLICIES=()
+    local backlog="$1" dir repo policy
+    dir=$(get_review_policy_dir) || return 1
+    [[ -d "$dir" && -n "$backlog" ]] || return 0
+    while IFS= read -r repo; do
+        [[ -n "$repo" ]] || continue
+        if ! policy=$(load_policy_for_repo "$repo" | jq -ce '
+            def points: if type == "number" and . == floor and . >= -9007199254740991 and . <= 9007199254740991
+                then . else error("Priority points must be an exact integer") end;
+            (.base_priority | points) as $base |
+            (.label_priority_boost | if . == "" then [] else split(",") end |
+                map(if test("^[A-Za-z0-9_-]+=-?[0-9]+\\z") then
+                    split("=") | {key:(.[0] | ascii_downcase), value:(.[1] | tonumber | points)}
+                    else error("Expected label=integer in LABEL_PRIORITY_BOOST") end) |
+                from_entries) as $labels |
+            {base:$base,labels:$labels}
+        '); then
+            log_error "Could not read review priority policy for $repo"
+            return 1
+        fi
+        [[ "$policy" == '{"base":0,"labels":{}}' ]] || REVIEW_PRIORITY_POLICIES["$repo"]="$policy"
+    done < <(printf '%s\n' "$backlog" | cut -f1 | LC_ALL=C sort -u)
+    return 0
+}
+
 # Calculate priority score for a work item (0-200+ scale)
 # Args: type labels created_at updated_at is_draft repo_id number
 # Output: integer score
@@ -29626,6 +29654,19 @@ calculate_item_priority_score() {
 
     # Ensure non-negative
     [[ $score -lt 0 ]] && score=0
+    local repo_id="${6:-}"
+    if declare -p REVIEW_PRIORITY_POLICIES &>/dev/null && [[ -n "$repo_id" && -n "${REVIEW_PRIORITY_POLICIES[$repo_id]:-}" ]]; then
+        # Use the full label set even when the native scorer found a critical
+        # label early. The repository and each matching label contribute once.
+        jq -ner --argjson score "$score" --argjson critical "$critical_label" \
+            --argjson policy "${REVIEW_PRIORITY_POLICIES[$repo_id]}" --arg labels "$labels" '
+            reduce ($labels | ascii_downcase | split(",") | unique[]) as $label
+                ($score + $policy.base; . + ($policy.labels[$label] // 0)) |
+            [., (if $critical then 150 else 0 end)] | max |
+            if . <= 9007199254740991 then . else error("Review score exceeds exact integer range") end
+        '
+        return
+    fi
 
     echo "$score"
 }
@@ -29687,7 +29728,7 @@ score_and_sort_work_items() {
         [[ -z "$repo_id" ]] && continue
 
         local score
-        score=$(calculate_item_priority_score "$item_type" "$labels" "$created_at" "$updated_at" "$is_draft" "$repo_id" "$number")
+        score=$(calculate_item_priority_score "$item_type" "$labels" "$created_at" "$updated_at" "$is_draft" "$repo_id" "$number") || return 1
 
         local level
         level=$(get_priority_level "$score")
@@ -29920,6 +29961,7 @@ discover_work_items() {
 
     # Rank/filter the complete backlog before applying a repository budget.
     # Keep every matching item for each selected repo, including empty labels.
+    load_review_priority_policies "$all_work_items" || return 1
     local sorted_items row item repo_id selected_count=0
     local -A selected_repos=()
     sorted_items=$(score_and_sort_work_items "$all_work_items" "$priority_filter") || return 1

@@ -1667,8 +1667,12 @@ ru uses a multi-factor scoring system to prioritize work items intelligently:
 | ≥50 | NORMAL | Regular features and issues |
 | <50 | LOW | Backlog items |
 
-Security and critical labels keep a minimum score of 150 even when recently
-reviewed. Discovery follows all issue, PR and label pages before filtering and
+Review policies add `BASE_PRIORITY` points to each item in the repository,
+plus each matching `LABEL_PRIORITY_BOOST` adjustment. For example,
+`LABEL_PRIORITY_BOOST=platform=50,release=35` adds 85 points to an item
+with both labels. Matching uses complete, case-insensitive label names.
+Negative adjustments can lower priority. Security and critical labels retain
+a minimum score of 150. Discovery follows all issue, PR and label pages before filtering and
 ranking. `--max-repos` selects the highest-priority repositories and retains all
 matching items in each selected repository. An API or pagination failure fails
 discovery rather than reporting a complete empty backlog.

@@ -776,7 +776,7 @@ if [[ "\$cmd" == "api" && "\$sub" == "graphql" ]]; then
       "isArchived": false,
       "isFork": false,
       "updatedAt": "2026-01-01T00:00:00Z",
-      "issues": { "pageInfo": { "hasNextPage": false, "endCursor": null }, "nodes": [{ "number": 1, "title": "Issue 1", "createdAt": "2025-12-01T00:00:00Z", "updatedAt": "2026-01-02T00:00:00Z", "labels": { "totalCount": 0, "nodes": [] } }] },
+      "issues": { "pageInfo": { "hasNextPage": false, "endCursor": null }, "nodes": [{ "number": 1, "title": "Issue 1", "createdAt": "2000-01-01T00:00:00Z", "updatedAt": "2000-01-01T00:00:00Z", "labels": { "totalCount": 1, "nodes": [{"name":"platform-tools"}] } }] },
       "pullRequests": { "pageInfo": { "hasNextPage": false, "endCursor": null }, "nodes": [] }
     },
     "repo1": {
@@ -784,7 +784,7 @@ if [[ "\$cmd" == "api" && "\$sub" == "graphql" ]]; then
       "isArchived": false,
       "isFork": false,
       "updatedAt": "2026-01-01T00:00:00Z",
-      "issues": { "pageInfo": { "hasNextPage": false, "endCursor": null }, "nodes": [{ "number": 2, "title": "Issue 2", "createdAt": "2025-12-01T00:00:00Z", "updatedAt": "2026-01-02T00:00:00Z", "labels": { "totalCount": 0, "nodes": [] } }] },
+      "issues": { "pageInfo": { "hasNextPage": false, "endCursor": null }, "nodes": [{ "number": 2, "title": "Issue 2", "createdAt": "2000-01-01T00:00:00Z", "updatedAt": "2000-01-01T00:00:00Z", "labels": { "totalCount": 2, "nodes": [{"name":"PLATFORM"},{"name":"release"}] } }] },
       "pullRequests": { "pageInfo": { "hasNextPage": false, "endCursor": null }, "nodes": [] }
     },
     "repo2": {
@@ -792,7 +792,7 @@ if [[ "\$cmd" == "api" && "\$sub" == "graphql" ]]; then
       "isArchived": false,
       "isFork": false,
       "updatedAt": "2026-01-01T00:00:00Z",
-      "issues": { "pageInfo": { "hasNextPage": false, "endCursor": null }, "nodes": [{ "number": 3, "title": "Issue 3", "createdAt": "2025-12-01T00:00:00Z", "updatedAt": "2026-01-02T00:00:00Z", "labels": { "totalCount": 0, "nodes": [] } }] },
+      "issues": { "pageInfo": { "hasNextPage": false, "endCursor": null }, "nodes": [{ "number": 3, "title": "Issue 3", "createdAt": "2000-01-01T00:00:00Z", "updatedAt": "2000-01-01T00:00:00Z", "labels": { "totalCount": 1, "nodes": [{"name":"security"}] } }] },
       "pullRequests": { "pageInfo": { "hasNextPage": false, "endCursor": null }, "nodes": [] }
     }
   }
@@ -816,14 +816,24 @@ EOF
 
     assert_equals "0" "$exit_code" "review --dry-run with --max-repos exits 0"
 
-    # Verify repos_queued respects the limit
-    local repos_count
-    repos_count=$(jq -r '.data.repos | length' "$out_json" 2>/dev/null || echo "0")
-    if [[ "$repos_count" -le 2 ]]; then
-        pass "repos_queued respects --max-repos=2 limit (got $repos_count)"
-    else
-        fail "repos_queued exceeds --max-repos=2 limit (got $repos_count)"
-    fi
+    assert_equals '[[3,210],[1,0]]' "$(jq -c '[.data.items[] | [.number,.score]]' "$out_json")" "Without policy, native scores and deterministic repo tie order select the batch"
+
+    local policy_dir="$RU_CONFIG_DIR/review-policies.d"
+    mkdir -p "$policy_dir"
+    printf 'BASE_PRIORITY=20\nLABEL_PRIORITY_BOOST=platform=50,release=35\n' > "$policy_dir/_default"
+    printf 'BASE_PRIORITY=40\n' > "$policy_dir/owner_*"
+    printf 'BASE_PRIORITY=75\n' > "$policy_dir/owner_repo2"
+    printf 'BASE_PRIORITY=-1000\n' > "$policy_dir/owner_repo3"
+    local -a review_args=(--json review --dry-run --mode=local --non-interactive)
+    "$E2E_RU_SCRIPT" "${review_args[@]}" >"$out_json" || return 1
+    assert_equals '[[2,160,"CRITICAL"],[3,150,"CRITICAL"],[1,40,"LOW"]]' "$(jq -c '[.data.items[] | [.number,.score,.priority]]' "$out_json")" "Exact and glob policy override defaults; both full matching labels count and security retains its floor"
+    assert_equals '{"critical":2,"high":0,"normal":0,"low":1}' "$(jq -c '.data.summary.by_priority' "$out_json")" "Summary uses the same effective priorities"
+    "$E2E_RU_SCRIPT" "${review_args[@]}" --priority=critical --max-repos=1 >"$out_json" || return 1
+    assert_equals '[2]' "$(jq -c '[.data.items[].number]' "$out_json")" "Priority filter and repository budget select the promoted repository first"
+    printf 'LABEL_PRIORITY_BOOST=release=invalid\n' > "$policy_dir/owner_repo2"
+    exit_code=0
+    "$E2E_RU_SCRIPT" "${review_args[@]}" >"$out_json" 2>/dev/null || exit_code=$?
+    assert_equals 3 "$exit_code" "Invalid policy fails discovery instead of returning a plausible order"
 
     e2e_cleanup
 }
