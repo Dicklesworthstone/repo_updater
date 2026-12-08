@@ -560,8 +560,11 @@ versions also leave a backup on a successful merge. Sync verifies both restored
 trees and leaves that backup and previous stash entries intact. When Git cannot
 restore both versions, `ru` pins the original snapshot in this checkout at
 `refs/worktree/ru/autostash-recovery`. Subsequent syncs, including `--resume`,
-report the conflict until you reconcile the saved changes. In the affected
-checkout, inspect `git diff <snapshot>^1 <snapshot>^2` for staged edits and
+report the conflict until you reconcile the saved changes. Sync also pins the
+snapshot if Git pauses a merge or rebase with an autostash awaiting restoration.
+Finish or abort the Git operation first. For a rebase, you can request index
+restoration with `git -c stash.index=true rebase --continue` or
+`git -c stash.index=true rebase --abort`. In the affected checkout, inspect `git diff <snapshot>^1 <snapshot>^2` for staged edits and
 `git diff <snapshot>^2 <snapshot>` for unstaged edits. Once you have restored
 or otherwise resolved them, run the exact `git update-ref -d` command in the
 conflict message. The snapshot stays available even if the shared stash entry

@@ -1629,6 +1629,66 @@ test_autostash_reports_failed_index_restore() {
     e2e_cleanup
 }
 
+test_autostash_pins_staging_across_paused_integrations() {
+    if ! git help --config | grep -Fx stash.index >/dev/null; then
+        skip_test "Git cannot restore an index during autostash"
+        return
+    fi
+    local scenario clone local_path strategy ref=refs/worktree/ru/autostash-recovery saved
+    for scenario in rebase rebase-apply merge no-commit; do
+        sync_test_setup
+        create_test_remote real paused 1
+        configure_ru_repos real/paused
+        sync_test_finalize_mock
+        run_ru_sync --json
+        clone="$RU_PROJECTS_DIR/paused"
+        strategy="$scenario"
+        local_path=changes.txt
+        if [[ "$scenario" == rebase-apply ]]; then
+            strategy=rebase
+            git -C "$clone" config rebase.backend apply || return 1
+        elif [[ "$scenario" == merge ]]; then
+            git -C "$clone" refs migrate --ref-format=reftable || return 1
+        elif [[ "$scenario" == no-commit ]]; then
+            # Git returns zero with an autostash pending until the merge ends.
+            strategy=merge
+            local_path=local.txt
+            git -C "$clone" config "branch.$(git -C "$clone" branch --show-current).mergeOptions" --no-commit || return 1
+        fi
+        printf 'local commit\n' > "$clone/$local_path"
+        git -C "$clone" add -- "$local_path" && git -C "$clone" commit -qm local || return 1
+        add_commit_to_remote real/paused incoming
+        printf 'my staged version\n' > "$clone/file1.txt"
+        git -C "$clone" add -- file1.txt || return 1
+        printf 'my working version\n' > "$clone/file1.txt"
+
+        RU_UPDATE_STRATEGY="$strategy" run_ru_sync --autostash --json
+        assert_equals 2 "$RU_EXIT_CODE" "$scenario with deferred autostash requires recovery"
+        assert_equals conflict "$(jq -r '.data.repos[0].status' <<< "$RU_STDOUT")" "$scenario cannot complete before edits are restored"
+        saved=$(git -C "$clone" rev-parse --verify --quiet "$ref")
+        assert_not_equals '' "$saved" "$scenario pins the original index and working tree"
+        assert_contains "$RU_STDOUT" "git update-ref -d $ref $saved" "$scenario identifies the saved snapshot"
+
+        if [[ "$scenario" == rebase-apply ]]; then
+            printf 'resolved local and upstream\n' > "$clone/$local_path"
+            git -C "$clone" add -- "$local_path" || return 1
+            GIT_EDITOR=true git -c stash.index=true -C "$clone" rebase --continue || return 1
+            assert_equals 'my staged version' "$(git -C "$clone" show :file1.txt)" "Continuing with stash.index restores staging"
+            assert_equals 'my working version' "$(cat "$clone/file1.txt")" "Continuing with stash.index restores the working version"
+        else
+            # Native Git now runs without ru's process-local stash.index setting.
+            git -C "$clone" "$strategy" --abort || return 1
+        fi
+        assert_equals 'my staged version' "$(git -C "$clone" show "$ref^2:file1.txt")" "$scenario keeps the staged bytes reachable afterwards"
+        assert_equals 'my working version' "$(git -C "$clone" show "$ref:file1.txt")" "$scenario keeps the unstaged bytes reachable afterwards"
+        run_ru_sync --autostash --resume --json
+        assert_equals 2 "$RU_EXIT_CODE" "$scenario resume preserves the snapshot until acknowledgement"
+        assert_equals "$saved" "$(git -C "$clone" rev-parse --verify --quiet "$ref")" "$scenario resume leaves the original recovery intact"
+        e2e_preserve_on_failure
+        e2e_cleanup
+    done
+}
+
 test_autostash_conflict_cannot_report_updated() {
     sync_test_setup
     create_test_remote real autostash 1
@@ -2610,6 +2670,7 @@ run_test test_configured_sync_integrates_divergence
 run_test test_sync_requires_committed_merge_targets
 run_test test_autostash_preserves_staged_and_working_versions
 run_test test_autostash_reports_failed_index_restore
+run_test test_autostash_pins_staging_across_paused_integrations
 run_test test_autostash_conflict_cannot_report_updated
 run_test test_sync_preserves_ignored_paths_during_merge_and_rebase
 run_test test_sync_rebase_preserves_ignored_paths_from_replayed_commits

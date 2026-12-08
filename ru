@@ -14872,7 +14872,7 @@ do_clone() {
 
 sync_autostash_recovery_message() {
     local saved="$1" ref=refs/worktree/ru/autostash-recovery
-    printf 'Autostash conflict: reconcile the saved edits in this checkout.\nInspect staged edits:\n  git diff %s^1 %s^2\nInspect unstaged edits:\n  git diff %s^2 %s\nAfter recovery, acknowledge this snapshot:\n  git update-ref -d %s %s\n' \
+    printf 'Autostash conflict: finish or abort any active Git operation, then reconcile the saved edits in this checkout.\nInspect staged edits:\n  git diff %s^1 %s^2\nInspect unstaged edits:\n  git diff %s^2 %s\nAfter recovery, acknowledge this snapshot:\n  git update-ref -d %s %s\n' \
         "$saved" "$saved" "$saved" "$saved" "$ref" "$saved"
 }
 
@@ -14893,7 +14893,7 @@ sync_hold_autostash_recovery() {
 # contains two versions of an edit, that loses the staged version. Check the
 # installed Git's capabilities before allowing an integration to move HEAD.
 sync_integrate_with_staging() {
-    local repo="$1" autostash="$2" rc previous_stash current_stash saved restored expected actual before after
+    local repo="$1" autostash="$2" rc git_dir previous_stash current_stash saved restored expected actual before after
     shift 2
     if [[ "$autostash" != true ]] || git -C "$repo" diff --cached --quiet --ignore-submodules=none --; then
         run_network_command git -C "$repo" "$@"
@@ -14909,7 +14909,17 @@ sync_integrate_with_staging() {
     saved=$(git -C "$repo" stash create) || return 1
     [[ -n "$saved" ]] || return 1
     previous_stash=$(git -C "$repo" rev-parse --verify -q refs/stash) || previous_stash=""
-    run_network_command git -c stash.index=true -C "$repo" "$@" || return $?
+    git_dir=$(git -C "$repo" rev-parse --absolute-git-dir) || return 1
+    rc=0
+    run_network_command git -c stash.index=true -C "$repo" "$@" || rc=$?
+    # A later git --continue or --abort runs without our stash.index setting.
+    # Pin both versions now, even if a configured --no-commit returned zero.
+    if [[ -f "$git_dir/rebase-merge/autostash" || -f "$git_dir/rebase-apply/autostash" ]] ||
+       git -C "$repo" show-ref --exists MERGE_AUTOSTASH 2>/dev/null; then
+        sync_hold_autostash_recovery "$repo" "$saved" || :
+        return "$(( rc == 0 ? 1 : rc ))"
+    fi
+    [[ "$rc" -eq 0 ]] || return "$rc"
     current_stash=$(git -C "$repo" rev-parse --verify -q refs/stash) || current_stash=""
     # With --index, Git may save the autostash after a failed index restore
     # without leaving unmerged entries or a nonzero merge/rebase exit code.
