@@ -3121,7 +3121,7 @@ A discovery preview (`--dry-run`) requires jq and the project’s package manage
 `ru dep-update` detects these manifests. Automatic discovery currently has
 adapters for npm, pnpm, standalone Yarn Classic, Cargo (requires `cargo-outdated`), Go modules, Composer, and
 standalone Python requirements files with exact pins, locked Pipenv projects,
-and locked Ruby projects with a single gem registry.
+locked Ruby projects with a single gem registry, and standalone Maven projects.
 
 | Manager | Detection Files | Discovery |
 |---------|-----------------|-----------|
@@ -3134,7 +3134,22 @@ and locked Ruby projects with a single gem registry.
 | pip | `requirements.txt`, `pyproject.toml`, `setup.py` | `pip index versions` for a root `requirements.txt` with exact package pins. |
 | pipenv | `Pipfile`, `Pipfile.lock` | `pipenv verify` and a fresh `pipenv lock` in a temporary project, comparing active direct runtime and development requirements. |
 | bundler | `Gemfile`, `Gemfile.lock` | Native Bundler resolution for direct registry gems, including development and test groups. |
-| maven/gradle | `pom.xml`, `build.gradle`, `build.gradle.kts` | Explicit unsupported-scan error |
+| maven | `pom.xml` | Native Maven Resolver inventory of direct release JARs, including locally managed versions, scopes and classifiers. |
+| gradle | `build.gradle`, `build.gradle.kts` | Explicit unsupported-scan error |
+
+For Maven, run `ru dep-update --manager=maven --dry-run` with Maven 3.8 or
+3.9, a JDK 11 or later and Python 3. RU uses Maven’s settings and mirrors
+to check the project’s effective direct dependencies. The scan runs in a
+temporary project with a fresh local artifact cache, ignores snapshots and
+checks that the declared and proposed JARs exist. A missing artifact or
+failed metadata transfer fails the scan. JSON records include scope and
+classifier. Filters accept full coordinates, such as
+`--include='org.example:*'`; add `--major` to include major-version changes.
+
+The POM must be tracked and standalone. Parent POMs, reactors, project
+profiles, imported BOMs, custom build extensions and project-specific Maven
+wrappers or `.mvn` configuration require a project-specific scan. Maven
+discovery supports preview only. Apply the proposed changes manually.
 
 For Bundler, `ru dep-update --manager=bundler --dry-run` compares the recorded
 versions with a fresh `bundle lock --update --print` resolution in a private

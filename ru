@@ -3742,6 +3742,221 @@ _dep_scan_yarn_classic() {
     printf '%s\n' "$rows" | jq -c '{manager:"yarn",status:"ok",outdated:.}'
 }
 
+# Read Maven's effective direct dependencies and its native version results.
+# A private validate lifecycle needs no reporting plugin or project build.
+_dep_scan_maven() {
+    local repo="$1" rc=0 result
+    if ! command -v mvn >/dev/null || ! command -v python3 >/dev/null; then
+        _dep_scan_error maven missing_tool "Maven discovery requires Maven 3.8/3.9, a JDK and Python 3"
+        return 3
+    fi
+    if ! _dep_update_evidence_file "$repo" pom.xml; then
+        _dep_scan_error maven unsupported_scan "Maven discovery requires a regular tracked pom.xml"
+        return 3
+    fi
+    result=$(python3 -I - "$repo" <<'PY'
+import json
+import os
+from pathlib import Path
+import re
+import shlex
+import subprocess
+import sys
+import tempfile
+from urllib.parse import urlsplit
+import xml.etree.ElementTree as ET
+from zipfile import ZipFile
+
+# Ask the same Resolver session that built Maven's model. The Versions plugin's
+# human-readable output does not establish successful lookups for current rows.
+participant = r"""
+package ru.maven;
+
+import java.nio.charset.StandardCharsets;
+import java.nio.file.*;
+import java.util.*;
+import org.apache.maven.AbstractMavenLifecycleParticipant;
+import org.apache.maven.MavenExecutionException;
+import org.apache.maven.artifact.ArtifactUtils;
+import org.apache.maven.execution.MavenSession;
+import org.apache.maven.model.Dependency;
+import org.apache.maven.project.MavenProject;
+import org.eclipse.aether.RepositorySystem;
+import org.eclipse.aether.artifact.Artifact;
+import org.eclipse.aether.artifact.DefaultArtifact;
+import org.eclipse.aether.repository.RemoteRepository;
+import org.eclipse.aether.resolution.*;
+import org.eclipse.aether.transfer.MetadataNotFoundException;
+import org.eclipse.aether.version.Version;
+
+public final class Inventory extends AbstractMavenLifecycleParticipant {
+    @Override
+    @SuppressWarnings("deprecation")
+    public void afterProjectsRead(MavenSession session) throws MavenExecutionException {
+        try {
+            MavenProject project = session.getProjects().get(0);
+            Path root = Paths.get("").toRealPath();
+            if (session.getProjects().size() != 1 || session.getRepositorySession().isOffline()
+                    || !project.getBasedir().toPath().toRealPath().equals(root)
+                    || !session.getLocalRepository().getBasedir().equals(root.resolve("repository").toString())) {
+                throw new IllegalStateException("Expected one online Maven project and its private local repository");
+            }
+            RepositorySystem resolver = session.getContainer().lookup(RepositorySystem.class);
+            List<RemoteRepository> sources = project.getRemoteProjectRepositories();
+            List<String> records = new ArrayList<>();
+            for (Dependency dep : project.getDependencies()) {
+                String current = dep.getVersion(), scope = dep.getScope(), classifier = dep.getClassifier();
+                if (classifier == null) classifier = "";
+                if (current == null || !current.matches("[A-Za-z0-9][A-Za-z0-9._+-]*")
+                        || current.equals("LATEST") || current.equals("RELEASE") || ArtifactUtils.isSnapshot(current)
+                        || !dep.getType().equals("jar") || !classifier.matches("[A-Za-z0-9_.-]*")
+                        || !Arrays.asList("compile","provided","runtime","test").contains(scope)) {
+                    throw new IllegalArgumentException("Expected a direct JAR with an exact release version: " + dep);
+                }
+                Artifact artifact = new DefaultArtifact(dep.getGroupId(), dep.getArtifactId(), classifier, "jar", current);
+                VersionRangeResult lookup = resolver.resolveVersionRange(session.getRepositorySession(),
+                        new VersionRangeRequest(artifact.setVersion("(,)"), sources, null));
+                for (Exception error : lookup.getExceptions()) {
+                    // A repository need not host this coordinate. Transfer and
+                    // parse errors leave the highest available release unknown.
+                    if (!(error instanceof MetadataNotFoundException)) throw error;
+                }
+                String latest = null;
+                boolean currentAdvertised = false;
+                for (Version version : lookup.getVersions()) {
+                    String value = version.toString();
+                    if (lookup.getRepository(version) instanceof RemoteRepository && !ArtifactUtils.isSnapshot(value)) {
+                        latest = value; // Resolver supplies ascending Maven version order.
+                        if (value.equals(current)) currentAdvertised = true;
+                    }
+                }
+                if (!currentAdvertised || latest == null || !latest.matches("[A-Za-z0-9][A-Za-z0-9._+-]*")) {
+                    throw new IllegalStateException("Incomplete remote release metadata for " + artifact);
+                }
+                // Maven aliases such as 1.0 and 1.0.0 can compare equal.
+                if (new org.apache.maven.artifact.versioning.ComparableVersion(current).compareTo(
+                        new org.apache.maven.artifact.versioning.ComparableVersion(latest)) == 0) latest = current;
+                // Metadata belongs to the group/artifact, not its classifier.
+                // Verify the actual current and selected artifacts exist.
+                for (String value : new LinkedHashSet<>(Arrays.asList(current, latest))) {
+                    resolver.resolveArtifact(session.getRepositorySession(),
+                            new ArtifactRequest(artifact.setVersion(value), sources, null));
+                }
+                records.add(String.join("\t", dep.getGroupId(), dep.getArtifactId(), scope, classifier, current, latest));
+            }
+            Files.write(root.resolve("inventory.tsv"), records, StandardCharsets.UTF_8, StandardOpenOption.CREATE_NEW);
+        } catch (Exception error) {
+            throw new MavenExecutionException("Maven dependency inventory failed: " + error.getMessage(), error);
+        }
+    }
+}
+"""
+descriptor = """<component-set><components><component>
+<role>org.apache.maven.AbstractMavenLifecycleParticipant</role><role-hint>ru-inventory</role-hint>
+<implementation>ru.maven.Inventory</implementation></component></components></component-set>"""
+
+def scan():
+    root = Path(sys.argv[1]).resolve()
+    pom = root / "pom.xml"
+    original = pom.read_bytes()
+    project = ET.fromstring(original)
+    namespace = "{http://maven.apache.org/POM/4.0.0}" if project.tag.startswith("{") else ""
+    if project.tag != namespace + "project" or project.findtext(namespace + "modelVersion") != "4.0.0":
+        raise ValueError("Expected a Maven 4.0.0 POM")
+    def find(path):
+        return project.findall("/".join(namespace + part for part in path.split("/")))
+    if any(find(tag) for tag in ("parent", "modules", "profiles", "build/extensions/extension")) or any(
+            (e.text or "").strip().lower() != "false" for e in find("build/plugins/plugin/extensions")):
+        raise ValueError("Parent, reactor, profile and build-extension projects require their original Maven context")
+    if os.path.lexists(root / "mvnw") or any(os.path.lexists(path / ".mvn") for path in (root, *root.parents)):
+        raise ValueError("A Maven wrapper or project-specific .mvn configuration needs its original build context")
+    if any((dep.findtext(namespace + "scope") or "").strip() == "import"
+           for dep in find("dependencyManagement/dependencies/dependency")):
+        raise ValueError("Imported dependency management requires its original Maven context")
+    for repository in find("repositories/repository"):
+        value = (repository.findtext(namespace + "url") or "").strip()
+        url = urlsplit(value)
+        if "$" in value or not ((url.scheme in ("http", "https") and url.netloc) or
+                                (url.scheme == "file" and url.path.startswith("/"))):
+            raise ValueError("Project repositories require absolute literal URLs")
+    # Retain coordinates, properties, repository policies and local dependency
+    # management. Project build plugins must never run during discovery.
+    for item in list(project):
+        if item.tag in (namespace + "build", namespace + "reporting"):
+            project.remove(item)
+    direct_count = len(find("dependencies/dependency"))
+    args = shlex.split(os.environ.get("MAVEN_ARGS", ""))
+    settings_args = []
+    while args:
+        option = args.pop(0)
+        if option in ("-s", "--settings", "-gs", "--global-settings") and args:
+            settings_args += [option, str((root / args.pop(0)).resolve())]
+        elif option not in ("-B", "--batch-mode", "-ntp", "--no-transfer-progress", "-U", "--update-snapshots"):
+            raise ValueError("Unsupported project, goal or resolver override in MAVEN_ARGS")
+    env = os.environ.copy()
+    for key in ("MAVEN_ARGS", "MAVEN_PROJECTBASEDIR", "MAVEN_BASEDIR"):
+        env.pop(key, None)
+    with tempfile.TemporaryDirectory(prefix="ru-maven-") as tmp:
+        work = Path(tmp).resolve()
+        def run(args, capture=False):
+            return subprocess.run(args, cwd=work, env=env, check=True, stdout=subprocess.PIPE if capture else sys.stderr, text=True)
+        details = run(["mvn", "-B", "-Dstyle.color=never", "--version"], True).stdout
+        home = re.search(r"^Maven home: (.+)$", details, re.M)
+        runtime = re.search(r"^Java version: .*?, runtime: (.+)$", details, re.M)
+        if not re.search(r"^Apache Maven 3\.(8|9)\.", details, re.M) or not home or not runtime:
+            raise ValueError("Select Maven 3.8 or 3.9 with a JDK 11 or later")
+        java = Path(runtime.group(1).strip()) / "bin" / "java"
+        jars = sorted((Path(home.group(1).strip()) / "lib").glob("*.jar"))
+        classes = work / "classes"
+        classes.mkdir()
+        (work / "Inventory.java").write_text(participant, encoding="utf-8")
+        run([str(java), "--module", "jdk.compiler/com.sun.tools.javac.Main", "-proc:none",
+             "-classpath", os.pathsep.join(map(str, jars)), "-d", str(classes), "Inventory.java"])
+        with ZipFile(work / "inventory.jar", "x") as archive:
+            archive.writestr("META-INF/plexus/components.xml", descriptor)
+            for path in classes.rglob("*.class"):
+                archive.write(path, path.relative_to(classes))
+        if namespace:
+            ET.register_namespace("", namespace[1:-1])
+        ET.ElementTree(project).write(work / "pom.xml", encoding="utf-8", xml_declaration=True)
+        run(["mvn", "-B", "-N", "-q", "-U", *settings_args, "-Dstyle.color=never",
+             "-Dmaven.repo.local=" + str(work / "repository"),
+             "-Dmaven.ext.class.path=" + str(work / "inventory.jar"), "validate"])
+        lines = (work / "inventory.tsv").read_text(encoding="utf-8").splitlines()
+    if len(lines) != direct_count or pom.read_bytes() != original:
+        raise ValueError("POM or direct dependency inventory changed during discovery")
+    seen, rows = set(), []
+    for line in lines:
+        group, artifact, scope, classifier, current, latest = line.split("\t")
+        if not all(re.fullmatch(r"[A-Za-z0-9_.-]+", x) for x in (group, artifact)):
+            raise ValueError("Invalid Maven dependency identity")
+        name = group + ":" + artifact + (":jar:" + classifier if classifier else "")
+        if name in seen:
+            raise ValueError("Ambiguous direct Maven dependency: " + name)
+        seen.add(name)
+        if current != latest:
+            old, new = (re.match(r"^[vV]?(\d+)", version) for version in (current, latest))
+            rows.append(dict(name=name, group_id=group, artifact_id=artifact, scope=scope, classifier=classifier or None,
+                             current=current, latest=latest, major_update=int(old[1]) != int(new[1]) if old and new else None))
+    return rows
+
+try:
+    print(json.dumps({"manager":"maven", "status":"ok", "outdated":scan()}))
+except subprocess.CalledProcessError as error:
+    print("Maven could not resolve the project: " + str(error), file=sys.stderr)
+    sys.exit(5)
+except (OSError, ValueError, ET.ParseError) as error:
+    print("Maven discovery: " + str(error), file=sys.stderr)
+    sys.exit(4)
+PY
+    ) || rc=$?
+    case "$rc" in
+        0) printf '%s\n' "$result" ;;
+        5) _dep_scan_error maven command_failed "Maven could not resolve the direct releases and artifacts" ;;
+        *) _dep_scan_error maven unsupported_scan "Could not establish a standalone Maven project and complete direct release inventory" ;;
+    esac
+}
+
 # Internal function to check outdated deps for a specific manager.
 # Usage: _check_outdated_for_manager <repo_path> <manager>
 _check_outdated_for_manager() {
@@ -3861,7 +4076,11 @@ _check_outdated_for_manager() {
             _dep_scan_bundler "$repo_path"
             return "$?"
             ;;
-        maven|gradle)
+        maven)
+            _dep_scan_maven "$repo_path"
+            return "$?"
+            ;;
+        gradle)
             _dep_scan_error "$manager" unsupported_scan "Dependency discovery for $manager is not implemented"
             return 3
             ;;
@@ -7377,6 +7596,14 @@ cmd_dep_update() {
             continue
         fi
 
+        if run_with_input "$outdated_json" jq -e 'any(.results[]; .manager == "maven" and (.outdated | length) > 0)' >/dev/null; then
+            ((failed++))
+            log_error "Maven updates require manual application; use --dry-run to inspect the resolved versions"
+            results+=("$(run_with_input "$outdated_json" jq -c --arg repo "$repo_path" \
+                '{repo:$repo,status:"failed",error_code:"unsupported_update",deps_updated:0,
+                  error:"Automatic Maven dependency promotion is unavailable",outdated:.}')")
+            continue
+        fi
         if run_with_input "$outdated_json" jq -e 'any(.results[]; .manager == "bundler" and (.outdated | length) > 0)' >/dev/null; then
             ((failed++))
             log_error "Bundler updates require manual application; inspect the resolution with --dry-run"
@@ -7539,7 +7766,7 @@ _filter_major_updates() {
         .results = (.results // [] | map(
             .manager as $manager |
             .outdated = (.outdated // [] | map(select(
-                (if $manager == "pip" or $manager == "pipenv" or $manager == "bundler" then
+                (if $manager == "pip" or $manager == "pipenv" or $manager == "bundler" or $manager == "maven" then
                     if (.major_update | type) == "boolean" then .major_update else error("Missing native version classification") end
                  else is_major_update($manager) end) | not)))
         )) |
