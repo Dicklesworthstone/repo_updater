@@ -6277,7 +6277,7 @@ dep_update_go_workspace_safe() {
 # Bind discovery and later mutations to the selected checkout, including the
 # configured repository/ref rather than merely whichever project occupies its path.
 dep_update_checkout_identity() {
-    local repo="$1" expected_url="${2:-}" requested_ref="${3:-}" root git_dir
+    local repo="$1" expected_url="${2:-}" requested_ref="${3:-}" root git_dir nodes
     git_routing_environment_safe || return 1
     root=$(git -C "$repo" rev-parse --show-toplevel 2>/dev/null) || {
         log_error "Dependency target is not a Git worktree: $repo"
@@ -6297,8 +6297,9 @@ dep_update_checkout_identity() {
         log_error "Dependency target is not on configured branch/tag '$requested_ref': $repo"
         return 1
     fi
-    jq -cn --arg repo "$root" --arg git_dir "$git_dir" --arg url "$expected_url" --arg ref "$requested_ref" \
-        '{repo:$repo,git_dir:$git_dir,expected_url:$url,requested_ref:$ref}'
+    nodes=$(sweep_checkout_nodes "$root" "$git_dir") || return 1
+    jq -cn --arg repo "$root" --arg git_dir "$git_dir" --arg url "$expected_url" --arg ref "$requested_ref" --arg nodes "$nodes" \
+        '{repo:$repo,git_dir:$git_dir,expected_url:$url,requested_ref:$ref,nodes:$nodes}'
 }
 
 dep_update_checkout_matches() {
@@ -6446,11 +6447,12 @@ dep_update_publication_receipt() {
         def oid: type == "string" and test("^[0-9a-f]{40}([0-9a-f]{24})?$");
         def text: type == "string" and length > 0;
         select(length == 1) | .[0] |
-        select(.schema == 1 and .workflow == "dep-update" and .evidence_dir == $evidence and
+        select((.schema == 1 or .schema == 2) and .workflow == "dep-update" and .evidence_dir == $evidence and
             (.repo | text and startswith("/")) and (.git_dir | text and startswith("/")) and
             (. as $receipt |
                 (.checkout | type == "object" and .repo == $receipt.repo and .git_dir == $receipt.git_dir and
-                    (.expected_url | type == "string") and (.requested_ref | type == "string"))) and
+                    (.expected_url | type == "string") and (.requested_ref | type == "string") and
+                    (if $receipt.schema == 2 then (.nodes | text) else (has("nodes") | not) end))) and
             (.before_head | oid) and (.after_head | oid) and (.after_tree | oid) and
             .before_head != .after_head and (.ref | text and startswith("refs/heads/")) and
             (.target | type == "object") and (.target.remote | text) and
@@ -6490,12 +6492,13 @@ save_dep_update_publication() {
     git_dir=$(agent_sweep_repo_git_dir "$repo") || return 1
     tree=$(git -C "$repo" rev-parse "$head^{tree}") || return 1
     [[ -n "$checkout" ]] || checkout=$(dep_update_checkout_identity "$repo") || return 1
+    dep_update_checkout_matches "$repo" "$checkout" || return 1
     receipt=$(printf '%s\n' "$target" "$records" | jq -cn \
         --arg repo "$repo" --arg git_dir "$git_dir" --arg evidence "$evidence" \
         --argjson checkout "$checkout" \
         --arg before "$before" --arg head "$head" --arg tree "$tree" --arg ref "$ref" '
         input as $target | input as $records |
-        {schema:1,workflow:"dep-update",repo:$repo,git_dir:$git_dir,evidence_dir:$evidence,checkout:$checkout,
+        {schema:2,workflow:"dep-update",repo:$repo,git_dir:$git_dir,evidence_dir:$evidence,checkout:$checkout,
          before_head:$before,after_head:$head,after_tree:$tree,ref:$ref,target:$target,
          updates:[$records[] | select(.status == "updated")],
          unresolved_dependencies:([$records[] | select(.status != "updated" and .status != "skipped")] | length)}
@@ -6519,6 +6522,16 @@ retry_dep_update_publication_work() {
     dep_update_checkout_binding=$(run_with_input "$receipt" jq -ce '.checkout | select(type == "object")') || return 1
     dep_update_checkout_root="$repo"
     git_routing_environment_safe || return 1
+    # Older receipts recorded only paths, origin and ref. Verify those fields,
+    # then pin the physical checkout for all remaining checks in this retry.
+    if run_with_input "$receipt" jq -e '.schema == 1' >/dev/null; then
+        local rebound legacy_url legacy_ref
+        legacy_url=$(run_with_input "$dep_update_checkout_binding" jq -er .expected_url) || return 1
+        legacy_ref=$(run_with_input "$dep_update_checkout_binding" jq -er .requested_ref) || return 1
+        rebound=$(dep_update_checkout_identity "$repo" "$legacy_url" "$legacy_ref") || return 1
+        run_with_input "$rebound" jq -e --argjson old "$dep_update_checkout_binding" 'del(.nodes) == $old' >/dev/null || return 1
+        dep_update_checkout_binding="$rebound"
+    fi
     [[ "$(agent_sweep_repo_root "$repo")" == "$repo" ]] || return 1
     git_dir=$(agent_sweep_repo_git_dir "$repo") || return 1
     [[ "$git_dir" == "$(run_with_input "$receipt" jq -r '.git_dir')" ]] || return 1
@@ -11528,8 +11541,8 @@ agent_sweep_validate_targets() {
 # A path and origin can both survive replacement by a different clone. Include
 # the worktree, its private Git directory, and the shared store of a linked tree.
 sweep_checkout_nodes() {
-    local root="$1" git_dir common nodes
-    git_dir=$(git -C "$root" rev-parse --absolute-git-dir) || return 1
+    local root="$1" git_dir="${2:-}" common nodes
+    [[ -n "$git_dir" ]] || git_dir=$(git -C "$root" rev-parse --absolute-git-dir) || return 1
     common=$(git -C "$root" rev-parse --git-common-dir) || return 1
     [[ "$common" == /* ]] || common="$root/$common"
     nodes=$(_prune_identity_keys "$root" "$git_dir" "$common") || return 1

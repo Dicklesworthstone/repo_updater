@@ -58,7 +58,7 @@ extract_function() {
 source <(extract_function "detect_package_managers" "$PROJECT_DIR/ru")
 for scan_function in _resolve_node_manager _dep_scan_pnpm _dep_scan_yarn_classic _dep_scan_error _dep_scan_pip_pins _check_outdated_for_manager check_outdated_deps \
     _dep_scan_pipenv dep_update_pipenv_run dep_update_pipenv_code _dep_scan_bundler _dep_scan_npm_locked _dep_update_npm_lock_path _dep_update_npm_lock_inputs dep_update_npm_lock_snapshot _dep_update_evidence_error \
-    dep_update_checkout_identity dep_update_checkout_matches git_routing_environment_safe agent_sweep_repo_git_dir \
+    dep_update_checkout_identity dep_update_checkout_matches git_routing_environment_safe agent_sweep_repo_git_dir sweep_checkout_nodes _prune_identity_keys \
     repo_matches_requested_ref check_remote_mismatch get_remote_url normalize_url parse_repo_url \
     _is_safe_path_segment _set_out_var _set_out_array _is_valid_var_name \
     cmd_dep_update _dep_update_skipped_json _dep_update_timeout_json supervise_ai_deadline _filter_outdated_deps _filter_major_updates \

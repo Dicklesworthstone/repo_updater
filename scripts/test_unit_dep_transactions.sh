@@ -121,6 +121,12 @@ if [[ "${1:-}" == view && -n "${TX_SCAN_PLAN:-}" ]]; then
     case "$TX_MODE" in
         scanner-remote) git -C "$TX_ROOT/project" remote set-url origin https://github.com/other/project.git || exit 2 ;;
         scanner-ref) git -C "$TX_ROOT/project" switch -q release || exit 2 ;;
+        scanner-replaced)
+            if [[ ! -d "$TX_ROOT/selected-original" ]]; then
+                cp -a "$TX_ROOT/project" "$TX_ROOT/duplicate" &&
+                    mv "$TX_ROOT/project" "$TX_ROOT/selected-original" &&
+                    mv "$TX_ROOT/duplicate" "$TX_ROOT/project" || exit 2
+            fi ;;
     esac
     exit 0
 fi
@@ -392,7 +398,7 @@ test_dep_cli_selected_checkout_identity() {
     assert_equals 4 "$rc" 'An empty explicit repository cannot select every configured project'
     assert_file_not_exists "$root/npm.calls" 'Empty repository selection starts no package manager'
     assert_equals 0 "$(cat "$root/agent.count")" 'Empty repository selection starts no provider'
-    for mode in wrong-origin wrong-pin tag-on-branch nested collision scanner-remote scanner-ref; do
+    for mode in wrong-origin wrong-pin tag-on-branch nested collision scanner-remote scanner-ref scanner-replaced; do
         root=$(tx_configured_fixture "$mode") || return 1
         TX_ROOT="$root"; TX_MODE="$mode"; repo="$root/project"; NPM_CONFIG_CACHE="$root/npm-cache"
         printf 'Retained selected checkout fixture %s: %s\n' "$mode" "$root" >&2
@@ -496,9 +502,21 @@ test_dep_cli_selected_checkout_promotion_and_recovery() {
                 assert_equals 1 "$rc" 'Retry refuses a changed configured origin despite an unchanged push URL'
                 assert_equals "$received_count" "$(wc -l < "$root/received-updates")" 'Identity refusal never contacts the receiver'
                 git -C "$repo" remote set-url origin https://github.com/owner/project.git || return 1
+                mv "$repo" "$root/retained-checkout" && cp -a "$root/retained-checkout" "$repo" || return 1
+                rc=0; tx_retry_cli "--retry-push=$evidence" || rc=$?
+                assert_equals 1 "$rc" 'Exact checkout copy cannot publish the original transaction'
+                assert_equals "$received_count" "$(wc -l < "$root/received-updates")" 'Replacement checkout leaves the real receiver untouched'
+                mv "$repo" "$root/replacement" && mv "$root/retained-checkout" "$repo" || return 1
+                jq 'del(.checkout.nodes)' "$root/publication-original.json" > "$evidence/publication-recovery.json" || return 1
+                rc=0; tx_retry_cli "--retry-push=$evidence" || rc=$?
+                assert_equals 1 "$rc" 'New receipts require the recorded physical checkout'
+                cp "$root/publication-original.json" "$evidence/publication-recovery.json" || return 1
                 rc=0; tx_retry_cli "--retry-push=$evidence" || rc=$?
                 assert_equals 0 "$rc" 'Restoring the configured origin permits exact-commit publication recovery'
                 assert_equals "$after" "$(git -C "$root/receiver.git" rev-parse refs/heads/main)" 'Recovery publishes exactly the tested original commit'
+                jq '.schema=1 | del(.checkout.nodes)' "$root/publication-original.json" > "$evidence/publication-recovery.json" || return 1
+                rc=0; tx_retry_cli "--retry-push=$evidence" || rc=$?
+                assert_equals 0 "$rc" 'A legacy receipt verifies the matching checkout and existing published commit'
                 assert_equals "$args_hash" "$(git hash-object "$root/ntm.args")" 'Identity recovery runs no additional agent'
                 assert_equals "$tests_hash" "$(git hash-object "$root/tests.trace")" 'Identity recovery preserves the original test evidence' ;;
         esac
