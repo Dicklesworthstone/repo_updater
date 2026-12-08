@@ -1647,9 +1647,24 @@ test_autostash_conflict_cannot_report_updated() {
     assert_equals conflict "$(jq -r '.data.repos[0].status' <<< "$RU_STDOUT")" "An unresolved index is reported as a conflict"
     assert_equals 'incoming version' "$(git -C "$clone" show :2:file1.txt)" "Incoming file survives in the index"
     assert_equals 'my local version' "$(git -C "$clone" show :3:file1.txt)" "Local file survives in the index"
+    local tracking_before index_before fetch_before="$E2E_TEMP_DIR/previous-fetch"
+    tracking_before=$(git -C "$clone" rev-parse '@{u}') || return 1
+    index_before=$(git -C "$clone" ls-files --unmerged) || return 1
+    cp "$clone/.git/FETCH_HEAD" "$fetch_before" || return 1
+    add_commit_to_remote real/autostash 'later upstream change'
+    run_ru_sync --fetch --json
+    assert_equals 2 "$RU_EXIT_CODE" "Unmerged entries take precedence over ordinary dirty work"
+    assert_equals conflict "$(jq -r '.data.repos[0].status' <<< "$RU_STDOUT")" "Conflict is visible even without --autostash"
+    assert_success "Sync preserves FETCH_HEAD while the index is unresolved" cmp "$fetch_before" "$clone/.git/FETCH_HEAD"
+    assert_equals "$tracking_before" "$(git -C "$clone" rev-parse '@{u}')" "Sync leaves tracking refs untouched until resolution"
+    assert_equals "$index_before" "$(git -C "$clone" ls-files --unmerged)" "Every conflict stage remains intact"
     run_ru_sync --autostash --json
     assert_equals 2 "$RU_EXIT_CODE" "Repeating sync with an unresolved index still requires intervention"
     assert_equals conflict "$(jq -r '.data.repos[0].status' <<< "$RU_STDOUT")" "Current upstream tip cannot hide unresolved conflicts"
+    git -C "$clone" checkout --ours -- file1.txt && git -C "$clone" add -- file1.txt || return 1
+    run_ru_sync --resume --autostash --json
+    assert_equals 0 "$RU_EXIT_CODE" "Resolving the index permits the pending sync to finish"
+    assert_equals "$(git -C "$remote" rev-parse HEAD)" "$(git -C "$clone" rev-parse HEAD)" "Resume integrates the deferred remote update"
     e2e_preserve_on_failure
     e2e_cleanup
 }

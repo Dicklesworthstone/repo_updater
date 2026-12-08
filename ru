@@ -14214,30 +14214,28 @@ get_repo_status() {
     fi
 
     local freshness=cached operation="" recovery="" git_dir marker unmerged
-    # Sync performs its own intervention checks before invoking this helper.
-    # Status must inspect the same worktree before overwriting FETCH_HEAD.
-    if [[ "$report_pin_drift" == true ]]; then
-        if ! git_dir=$(git -C "$repo_path" rev-parse --absolute-git-dir); then
+    # A fetch writes FETCH_HEAD and shared refs. Inspect the operation and
+    # index first, including when sync needs to select a different pin.
+    if ! git_dir=$(git -C "$repo_path" rev-parse --absolute-git-dir); then
+        echo "STATUS=inspection_failed AHEAD=-1 BEHIND=-1 DIRTY=null FRESHNESS=unavailable BRANCH="
+        return 1
+    fi
+    if recovery=$(git -C "$repo_path" rev-parse --verify --quiet refs/worktree/ru/autostash-recovery); then
+        operation=autostash_recovery
+    else
+        for marker in rebase-merge rebase-apply MERGE_HEAD CHERRY_PICK_HEAD REVERT_HEAD sequencer BISECT_START; do
+            if [[ -e "$git_dir/$marker" ]]; then
+                operation=$marker
+                break
+            fi
+        done
+    fi
+    if [[ -z "$operation" ]]; then
+        if ! unmerged=$(git -C "$repo_path" ls-files --unmerged); then
             echo "STATUS=inspection_failed AHEAD=-1 BEHIND=-1 DIRTY=null FRESHNESS=unavailable BRANCH="
             return 1
         fi
-        if recovery=$(git -C "$repo_path" rev-parse --verify --quiet refs/worktree/ru/autostash-recovery); then
-            operation=autostash_recovery
-        else
-            for marker in rebase-merge rebase-apply MERGE_HEAD CHERRY_PICK_HEAD REVERT_HEAD sequencer BISECT_START; do
-                if [[ -e "$git_dir/$marker" ]]; then
-                    operation=$marker
-                    break
-                fi
-            done
-        fi
-        if [[ -z "$operation" ]]; then
-            if ! unmerged=$(git -C "$repo_path" ls-files --unmerged); then
-                echo "STATUS=inspection_failed AHEAD=-1 BEHIND=-1 DIRTY=null FRESHNESS=unavailable BRANCH="
-                return 1
-            fi
-            [[ -z "$unmerged" ]] || operation=unmerged_index
-        fi
+        [[ -z "$unmerged" ]] || operation=unmerged_index
     fi
     # A failed requested fetch cannot certify cached refs as current.
     if [[ "$do_fetch" == "true" && -z "$operation" ]]; then
@@ -15232,31 +15230,6 @@ process_single_repo_worker() {
             return 0
         fi
 
-        # Git operations may own a clean checkout, including a detached HEAD
-        # paused by bisect or rebase. Each linked worktree has its own gitdir.
-        local git_dir marker
-        if ! git_dir=$(git -C "$local_path" rev-parse --absolute-git-dir) || [[ -z "$git_dir" ]]; then
-            write_result "$repo_label" "pull" "failed" "0" "cannot inspect Git operation state" "$local_path"
-            echo "FAIL:failed:$repo_label"
-            return 0
-        fi
-        local recovery_oid recovery_message
-        if recovery_oid=$(git -C "$local_path" rev-parse --verify --quiet refs/worktree/ru/autostash-recovery); then
-            recovery_message=$(sync_autostash_recovery_message "$recovery_oid")
-            log_warn "$repo_label: $recovery_message" >&2
-            write_result "$repo_label" "pull" "conflict" "0" "$recovery_message" "$local_path"
-            echo "CONFLICT:conflict:$repo_label"
-            return 0
-        fi
-        for marker in MERGE_HEAD CHERRY_PICK_HEAD REVERT_HEAD rebase-merge rebase-apply sequencer BISECT_START; do
-            if [[ -e "$git_dir/$marker" ]]; then
-                log_warn "Git operation in progress ($marker): $repo_label" >&2
-                write_result "$repo_label" "pull" "conflict" "0" "Git operation in progress ($marker)" "$local_path"
-                echo "CONFLICT:conflict:$repo_label"
-                return 0
-            fi
-        done
-
         local status_info dirty status status_rc
         # Even a preliminary fetch updates refs and FETCH_HEAD.
         [[ "$DRY_RUN" == true ]] && fetch_remotes=false
@@ -15278,6 +15251,19 @@ process_single_repo_worker() {
             echo "FAIL:failed:$repo_label"
             return 0
         fi
+        if [[ "$status" == conflict ]]; then
+            local operation=${status_info#* OPERATION=} message
+            operation=${operation%% *}
+            case "$operation" in
+                autostash_recovery) message=$(sync_autostash_recovery_message "${status_info##* RECOVERY=}") ;;
+                unmerged_index) message="unmerged entries in index" ;;
+                *) message="Git operation in progress ($operation)" ;;
+            esac
+            log_warn "$repo_label: $message" >&2
+            write_result "$repo_label" pull conflict 0 "$message" "$local_path"
+            echo "CONFLICT:conflict:$repo_label"
+            return 0
+        fi
         # An incomplete or unexpected status is not permission to pull. In
         # particular, a checkout may have changed after the first root check.
         if [[ ! "$status" =~ ^(current|behind|ahead|diverged|no_upstream)$ ||
@@ -15293,13 +15279,6 @@ process_single_repo_worker() {
             log_warn "Dirty: $repo_label (uncommitted changes)" >&2
             write_result "$repo_label" "pull" "dirty" "0" "" "$local_path"
             echo "CONFLICT:dirty:$repo_label"
-            return 0
-        fi
-
-        if [[ "$dirty" == true && -n "$(git -C "$local_path" ls-files --unmerged)" ]]; then
-            log_warn "Unresolved conflicts: $repo_label" >&2
-            write_result "$repo_label" "pull" "conflict" "0" "unmerged entries in index" "$local_path"
-            echo "CONFLICT:conflict:$repo_label"
             return 0
         fi
 

@@ -544,6 +544,8 @@ ru [command] [options]
 | `--resume` | Resume an interrupted sync from where it left off |
 | `--restart` | Discard interrupted sync state and start fresh |
 
+Sync checks for unfinished Git operations and unresolved index entries before fetching.
+A conflict skips that checkout’s fetch and preserves its `FETCH_HEAD` until you resolve it.
 Sync checks the fetched commits before merging, rebasing, or autostashing.
 If an incoming path or a replayed local commit would overwrite an ignored file,
 sync leaves the local data and staging intact and keeps that repo pending.
