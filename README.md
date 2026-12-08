@@ -2791,6 +2791,8 @@ outcome completes a repository; failed, skipped, or missing outcomes remain pend
 New sweeps record the filesystem identities of the selected worktrees and their
 Git directories before preflight. Resume checks the entire original selection,
 including completed repositories and targets that failed before an agent started.
+Workers recheck that identity after planning, before applying a commit or release
+plan, and before running the post-hook.
 If a checkout was moved away or replaced by another clone at the same path,
 restore the original checkout to resume, or use `--restart` for the new selection.
 Older checkpoints use the workflow receipts available from their run.

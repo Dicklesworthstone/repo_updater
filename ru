@@ -10887,6 +10887,7 @@ sweep_workflow_binding() {
     [[ "$4" == . || "$4" == *$'\n.' ]] || return 1
     local path="$1" spec="$2" key="$3" root gitdir anchor ref policy destination
     root=$(agent_sweep_repo_root "$path") || return 1
+    sweep_require_selected_checkout "$root" "$spec" || return 1
     gitdir=$(agent_sweep_repo_git_dir "$root") || return 1
     ref=$(git -C "$root" symbolic-ref --quiet HEAD) || return 1
     anchor=$(git -C "$root" rev-parse --verify "refs/agent-sweep/pre-run-${RUN_ID}-$key^{commit}") || return 1
@@ -11077,6 +11078,19 @@ sweep_checkout_nodes() {
     [[ "$common" == /* ]] || common="$root/$common"
     nodes=$(_prune_identity_keys "$root" "$git_dir" "$common") || return 1
     printf '%s\n' "${nodes//$'\n'/,}"
+}
+
+sweep_require_selected_checkout() {
+    local rp="$1" repo_spec="$2" selected_nodes current_nodes
+    selected_nodes=$(run_with_input "$SWEEP_OPTIONS" jq -er --arg spec "$repo_spec" '
+        if has("checkout_ids") then .checkout_ids[$spec] | strings | select(length > 0) else "" end') || return 1
+    if [[ -n "$selected_nodes" ]]; then
+        current_nodes=$(sweep_checkout_nodes "$rp") || return 1
+        if [[ "$selected_nodes" != "$current_nodes" ]]; then
+            log_error "Selected sweep checkout changed for $repo_spec"
+            return 1
+        fi
+    fi
 }
 
 sweep_checkout_scope() {
@@ -37036,16 +37050,7 @@ run_single_agent_workflow() {
     local configured_url configured_branch configured_name
     parse_repo_spec "$repo_spec" configured_url configured_branch configured_name || return 1
     validate_configured_checkout "$rp" "$configured_url" "$configured_branch" || return 1
-    local selected_nodes current_nodes
-    selected_nodes=$(run_with_input "$SWEEP_OPTIONS" jq -er --arg spec "$repo_spec" '
-        if has("checkout_ids") then .checkout_ids[$spec] | strings | select(length > 0) else "" end') || return 1
-    if [[ -n "$selected_nodes" ]]; then
-        current_nodes=$(sweep_checkout_nodes "$rp") || return 1
-        if [[ "$selected_nodes" != "$current_nodes" ]]; then
-            log_error "Selected sweep checkout changed before processing $repo_spec"
-            return 1
-        fi
-    fi
+    sweep_require_selected_checkout "$rp" "$repo_spec" || return 1
     repo_key=$(agent_sweep_repo_key "$rp") || return 1
     sweep_receipt_check_target "$repo_spec" "$repo_key" || return 1
 

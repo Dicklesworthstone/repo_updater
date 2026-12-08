@@ -1193,7 +1193,7 @@ test_agent_sweep_resume_retries_only_failed_targets() {
     local target original held before_state replacement_head
     before_state=$(cat "$state_dir/state.json")
     export NTM_MOCK_ARGS_LOG="$E2E_TEMP_DIR/replacement-agent-calls"
-    for target in done retry; do
+    for target in "done" retry; do
         original="$RU_PROJECTS_DIR/$target"
         held="$E2E_TEMP_DIR/held-$target"
         mv "$original" "$held"
@@ -1239,6 +1239,53 @@ test_agent_sweep_resume_retries_only_failed_targets() {
     assert_equals '2 2 0' "$(printf '%s\n' "$output" | jq -r '.data.summary | "\(.total) \(.succeeded) \(.failed)"')" "summary uses each target's latest result"
     assert_true "[[ ! -f \"$state_dir/state.json\" ]]" "checkpoint is removed only after all targets succeed"
 
+    e2e_cleanup
+    log_test_pass "$test_name"
+}
+
+test_agent_sweep_rechecks_checkout_after_planning() {
+    local test_name="agent-sweep: a copied checkout cannot inherit a live commit plan"
+    log_test_start "$test_name"
+    e2e_setup
+    e2e_create_mock_ntm
+    e2e_init_ru
+    local repo_dir before state_dir rc=0
+    repo_dir=$(create_dirty_repo testrepo)
+    before=$(git -C "$repo_dir" rev-parse HEAD)
+    state_dir="$XDG_STATE_HOME/ru/agent-sweep"
+    e2e_add_repo example/testrepo
+    export SWEEP_TEST_CHECKOUT="$repo_dir" SWEEP_TEST_HELD="$E2E_TEMP_DIR/original"
+    export SWEEP_TEST_TMUX="$E2E_PROJECT_DIR/scripts/test_bin/tmux"
+    cat > "$E2E_MOCK_BIN/tmux" <<'MOCK'
+#!/usr/bin/env bash
+if [[ "$1" == capture-pane && ! -e "$SWEEP_TEST_HELD" ]] &&
+   grep -q '^RU_SWEEP_REPLY_ID=' "$NTM_MOCK_LAST_PROMPT" 2>/dev/null; then
+    # Copy the .git directory too: HEAD, branch, remote and backup ref all
+    # still match, but this worktree and its index belong to a different copy.
+    mv "$SWEEP_TEST_CHECKOUT" "$SWEEP_TEST_HELD" || exit 1
+    cp -R "$SWEEP_TEST_HELD" "$SWEEP_TEST_CHECKOUT" || exit 1
+    printf 'replacement bytes\n' > "$SWEEP_TEST_CHECKOUT/modified.txt"
+fi
+exec "$SWEEP_TEST_TMUX" "$@"
+MOCK
+    chmod +x "$E2E_MOCK_BIN/tmux"
+    "$E2E_RU_SCRIPT" agent-sweep > /dev/null 2>"$E2E_TEMP_DIR/swapped.stderr" || rc=$?
+    assert_equals 1 "$rc" "a replacement between planning and application fails the workflow"
+    assert_contains "$(cat "$E2E_TEMP_DIR/swapped.stderr")" "checkout changed for example/testrepo" "refusal identifies the replacement"
+    assert_equals "$before" "$(git -C "$repo_dir" rev-parse HEAD)" "the copied checkout receives no commit"
+    assert_equals "$before" "$(git -C "$SWEEP_TEST_HELD" rev-parse HEAD)" "the original checkout receives no commit"
+    assert_equals 'replacement bytes' "$(cat "$repo_dir/modified.txt")" "the replacement keeps its own work"
+    assert_equals dirty "$(cat "$SWEEP_TEST_HELD/modified.txt")" "the original keeps its approved work"
+    assert_equals interrupted "$(jq -r .status "$state_dir/state.json")" "the original checkpoint remains resumable"
+
+    mv "$repo_dir" "$E2E_TEMP_DIR/rejected-copy"
+    mv "$SWEEP_TEST_HELD" "$repo_dir"
+    cp "$SWEEP_TEST_TMUX" "$E2E_MOCK_BIN/tmux"
+    rc=0
+    "$E2E_RU_SCRIPT" agent-sweep --resume >/dev/null 2>"$E2E_TEMP_DIR/restored.stderr" || rc=$?
+    assert_equals 0 "$rc" "the restored original can resume"
+    assert_equals dirty "$(git -C "$repo_dir" show HEAD:modified.txt 2>/dev/null)" "only the original work is committed"
+    unset SWEEP_TEST_CHECKOUT SWEEP_TEST_HELD SWEEP_TEST_TMUX
     e2e_cleanup
     log_test_pass "$test_name"
 }
@@ -1667,6 +1714,7 @@ run_test test_ai_sync_leading_dry_run_is_a_dry_run
 run_test test_ai_sync_include_exclude_globs
 run_test test_agent_sweep_show_denylist_json_and_space_repos
 run_test test_agent_sweep_resume_retries_only_failed_targets
+run_test test_agent_sweep_rechecks_checkout_after_planning
 run_test test_agent_sweep_skipped_target_remains_pending
 run_test test_agent_sweep_clean_pending_requires_recovery
 run_test test_agent_sweep_preview_needs_no_agent_tools
