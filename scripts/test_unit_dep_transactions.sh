@@ -1387,6 +1387,151 @@ test_dep_discovery_native_pipenv() {
     tx_json_assert "$(cat "$root/stale.json")" '.data.failed==1 and .data.results[0].scan.results[0].error_code=="command_failed"' 'A stale Pipfile.lock cannot certify the project as current'
 }
 
+tx_native_bundler_case() {
+    local mode="$1" root repo registry before after result approved_digest rc=0 failures_before=$TF_ASSERTIONS_FAILED
+    local TX_ROOT TX_MODE HOME PATH="$TX_ORIGINAL_PATH" GIT_CONFIG_NOSYSTEM CI RU_CHECK_UPDATES RU_FIXTURE_INCLUDE_RAKE=0
+    local -a publication=() tests=('--test-cmd=bundle exec ruby runtime_check.rb')
+    root=$(tx_create_fixture "$mode" '["ru-app"]') || return 1
+    repo="$root/project"; registry="$root/registry"
+    export TX_ROOT="$root" TX_MODE="$mode" PATH="$root/bin:$TX_ORIGINAL_PATH" CI=true RU_CHECK_UPDATES=false
+    export HOME="$root/home" GIT_CONFIG_NOSYSTEM=1
+    mkdir -p "$HOME" "$registry" "$root/resolver" || return 1
+    printf 'Retained native Bundler fixture %s: %s\n' "$mode" "$root" >&2
+    if [[ "$mode" == bundler-push ]] && ruby -rrake -e "" 2>/dev/null; then
+        export RU_FIXTURE_INCLUDE_RAKE=1
+        tests=()
+    fi
+    ruby "$TX_SCRIPT_DIR/fixtures/bundler_registry.rb" "$registry" current > "$root/registry.log" || return 1
+    git -C "$repo" rm -q package.json package-lock.json || return 1
+    printf 'source "file://%s/"\ngem "ru-app", "< 2"\ngroup :development do\n  gem "ru-development"\nend\n' "$registry" > "$repo/Gemfile"
+    if [[ "$RU_FIXTURE_INCLUDE_RAKE" == 1 ]]; then
+        printf 'gem "rake"\n' >> "$repo/Gemfile"
+        printf 'task :test do\n  load "runtime_check.rb"\nend\n' > "$repo/Rakefile"
+        git -C "$repo" add Rakefile || return 1
+    fi
+    (cd "$repo" && bundle lock) > "$root/lock.log" 2>&1 || { cat "$root/lock.log" >&2; return 1; }
+    cat > "$repo/runtime_check.rb" <<'RUBY'
+require "bundler"
+require "json"
+require "ru_app"
+require "ru_development"
+require "ru_leaf"
+
+root = ENV.fetch("TX_ROOT")
+mode = ENV.fetch("TX_MODE")
+paths = %w[ru-app ru-development ru-leaf].map { |name| File.realpath(Gem.loaded_specs.fetch(name).full_gem_path) }
+versions = [RuApp::VERSION, RuDevelopment::VERSION, RuLeaf::VERSION]
+head = IO.popen(["git", "rev-parse", "HEAD"], &:read).strip
+tree = IO.popen(["git", "rev-parse", "HEAD^{tree}"], &:read).strip
+File.write("#{root}/runtime.json", JSON.generate(head: head, versions: versions, origin: RuApp::ORIGIN))
+raise "Unexpected installed gems" unless versions == %w[1.5 1.0 1.0]
+raise "A replaced registry archive reached test execution" unless RuApp::ORIGIN == "original"
+raise "Resolved outside private bundle" unless paths.all? { |p| p.start_with?(Bundler.bundle_path.realpath.to_s + "/") }
+raise "Installed in caller checkout" if paths.any? { |p| p.start_with?("#{root}/project/") }
+exit 17 if mode == "bundler-test-failure"
+if mode == "bundler-test-tamper"
+  File.open("#{paths.first}/lib/ru_app.rb", "a") { |f| f.puts "# changed after import" }
+end
+File.write("#{root}/tested", "#{head} #{tree}\n")
+RUBY
+    git -C "$repo" add Gemfile Gemfile.lock runtime_check.rb || return 1
+    git -C "$repo" commit -qm 'Seed locked Ruby application' || return 1
+    before=$(git -C "$repo" rev-parse HEAD) || return 1
+    git -C "$root/receiver.git" fetch -q "$repo" refs/heads/main:refs/heads/main || return 1
+    git -C "$repo" fetch -q origin || return 1
+    printf '%s\n' '{"results":[{"outdated":[{"name":"ru-app"}]}]}' > "$root/plan.json"
+    ruby "$TX_SCRIPT_DIR/fixtures/bundler_registry.rb" "$registry" app-update >> "$root/registry.log" || return 1
+    approved_digest=$(ruby -rdigest -e 'puts Digest::SHA256.file(ARGV.fetch(0)).hexdigest' "$registry/gems/ru-app-1.5.gem") || return 1
+    cp "$repo/Gemfile" "$repo/Gemfile.lock" "$root/resolver/" || return 1
+    (cd "$root/resolver" && bundle lock --update ru-app --conservative) >> "$root/lock.log" 2>&1 || { cat "$root/lock.log" >&2; return 1; }
+    cp "$root/resolver/Gemfile.lock" "$root/proposed.lock" || return 1
+    assert_file_contains "$root/proposed.lock" 'ru-app (1.5)' "$mode has a native single-target resolution"
+    case "$mode" in
+        bundler-collateral)
+            sed 's/ru-development (1.0)/ru-development (2.0)/' "$root/proposed.lock" > "$root/collateral.lock" || return 1
+            cp "$root/collateral.lock" "$root/proposed.lock" || return 1 ;;
+        bundler-registry-swap)
+            ruby "$TX_SCRIPT_DIR/fixtures/bundler_registry.rb" "$root/alternate" replacement >> "$root/registry.log" || return 1
+            assert_fails "Replacement archives have different bytes at the same version" cmp \
+                "$registry/gems/ru-app-1.5.gem" "$root/alternate/gems/ru-app-1.5.gem" ;;
+        bundler-no-push) publication+=(--no-push) ;;
+    esac
+    cat > "$root/agent.sh" <<'AGENT'
+#!/usr/bin/env bash
+set -eu
+repo=$(cat "$TX_ROOT/ntm.repo")
+if [[ "$TX_MODE" == bundler-registry-swap ]]; then
+    cp "$TX_ROOT/alternate/gems/ru-app-1.5.gem" "$TX_ROOT/registry/gems/ru-app-1.5.gem"
+fi
+cp "$TX_ROOT/proposed.lock" "$repo/Gemfile.lock"
+git -C "$repo" add Gemfile.lock
+git -C "$repo" commit -qm 'Refresh the requested Ruby lock entry'
+AGENT
+    "$TX_PROJECT_DIR/ru" dep-update "--repo=$repo" --manager=bundler --agent=codex --timeout=90 \
+        "${publication[@]}" "${tests[@]}" --json > "$root/cli.json" 2> "$root/cli.stderr" || rc=$?
+    result=$(jq -ce '.data.results[0]' "$root/cli.json") || return 1
+    after=$(git -C "$repo" rev-parse HEAD) || return 1
+    assert_equals 1 "$(cat "$root/agent.count")" "$mode launched the provider once"
+    if [[ "$mode" == bundler-push || "$mode" == bundler-no-push || ( "$mode" == bundler-registry-swap && "$rc" == 0 ) ]]; then
+        assert_equals 0 "$rc" "$mode succeeds in the update CLI"
+        tx_json_assert "$result" '.deps_updated==1 and (.dependencies|length)==1 and (.dependencies[0] |
+            .name=="ru-app" and .status=="updated" and .before_version=="1.0" and
+            .installed.actual_version=="1.5" and .installed_after_tests.actual_version=="1.5" and
+            (.installed.installed_tree_sha256 | length == 64) and
+            .installed.installed_tree_sha256==.installed_after_tests.installed_tree_sha256 and .tests.ran and .tests.ok)' \
+            "$mode records the baseline lock version and the installed tree verified before and after tests"
+        if [[ "$RU_FIXTURE_INCLUDE_RAKE" == 1 ]]; then
+            assert_equals 'bundle exec rake test' "$(jq -r '.dependencies[0].tests.command' <<< "$result")" \
+                "Explicit Bundler selection detects and runs the default project Rake task"
+        fi
+        assert_equals "$approved_digest" "$(jq -r '.dependencies[0].installed.archive_sha256' <<< "$result")" \
+            "$mode verified the original served gem archive"
+        assert_equals Gemfile.lock "$(git -C "$repo" diff --name-only "$before" "$after")" "$mode only changed the lockfile"
+        assert_success "$mode promoted the independent native lock bytes" cmp "$root/resolver/Gemfile.lock" "$repo/Gemfile.lock"
+        assert_equals "$before" "$(git -C "$repo" rev-parse HEAD^)" "$mode promotes one commit"
+        assert_equals "$after" "$(jq -r .head "$root/runtime.json")" "$mode promotes the commit the Ruby imports exercised"
+        assert_success "$mode imported original bytes plus development and transitive gems" \
+            jq -e '.versions==["1.5","1.0","1.0"] and .origin=="original"' "$root/runtime.json"
+    else
+        assert_not_equals 0 "$rc" "$mode fails the transaction"
+        assert_equals "$before" "$after" "$mode preserves the caller branch"
+        tx_json_assert "$result" '.deps_updated==0 and .dependencies[0].rollback.status=="isolated"' "$mode records isolated failure"
+        case "$mode" in
+            bundler-test-failure)
+                tx_json_assert "$result" '.dependencies[0] | .error_code=="tests_failed" and .tests.ran and (.tests.ok==false)' \
+                    "The project test failure is recorded"
+                assert_file_exists "$root/runtime.json" "The failure followed actual Ruby imports" ;;
+            bundler-test-tamper)
+                tx_json_assert "$result" '.dependencies[0] | .error_code=="post_test_dependency_changed" and .tests.ok' \
+                    "A passing test that changes installed Ruby code prevents promotion"
+                assert_file_exists "$root/tested" "The project test completed after changing the installed module" ;;
+            *) assert_file_not_exists "$root/runtime.json" "$mode is refused before project code executes" ;;
+        esac
+    fi
+    if [[ "$rc" == 0 && "$mode" != bundler-no-push ]]; then
+        assert_file_exists "$root/received-updates" "$mode is accepted by the tested-tree receiver"
+        assert_equals "$after" "$(git -C "$root/receiver.git" rev-parse refs/heads/main)" "$mode publishes exactly the tested commit"
+    else
+        assert_file_not_exists "$root/received-updates" "$mode makes no publication attempt"
+        assert_equals "$before" "$(git -C "$root/receiver.git" rev-parse refs/heads/main)" "$mode leaves the receiving branch unchanged"
+    fi
+    assert_equals "" "$(git -C "$repo" status --porcelain --untracked-files=all)" "$mode leaves the original checkout clean"
+    [[ "$TF_ASSERTIONS_FAILED" -eq "$failures_before" ]]
+}
+
+test_dep_transaction_native_bundler() {
+    if ! command -v bundle >/dev/null || ! ruby -rbundler -rrubygems/package -e "" 2>/dev/null; then
+        skip_test "Ruby and Bundler are required for native dependency transactions"
+        return 0
+    fi
+    local mode failures=0
+    for mode in bundler-no-push bundler-push bundler-collateral bundler-test-failure bundler-test-tamper bundler-registry-swap; do
+        tx_native_bundler_case "$mode" || ((failures+=1))
+    done
+    [[ "$failures" -eq 0 ]]
+}
+
+
 tx_native_pipenv_case() {
     local seed="$1" mode="$2" root repo before after result expected_error rc=0
     local TX_ROOT TX_MODE="$mode" PATH="$TX_ORIGINAL_PATH" failures_before=$TF_ASSERTIONS_FAILED
@@ -1805,6 +1950,7 @@ if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
         run_test test_dep_transaction_native_pip
         run_test test_dep_discovery_native_pipenv
         run_test test_dep_transaction_native_pipenv
+        run_test test_dep_transaction_native_bundler
         run_test test_dep_transaction_python_scope_deadline
     fi
     print_results

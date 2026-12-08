@@ -1085,7 +1085,7 @@ detect_test_command() {
     if [[ -z "$repo_path" || ! -d "$repo_path" ]]; then
         return 1
     fi
-    case "$requested_manager" in ''|npm|pnpm|yarn|cargo|go|composer|pip|pipenv) ;; *) return 1 ;; esac
+    case "$requested_manager" in ''|npm|pnpm|yarn|cargo|go|composer|pip|pipenv|bundler) ;; *) return 1 ;; esac
 
     # 1. Check package.json scripts.test (npm/node projects)
     if [[ ( -z "$requested_manager" || "$requested_manager" == npm || "$requested_manager" == pnpm || "$requested_manager" == yarn ) && -f "$repo_path/package.json" ]]; then
@@ -1164,7 +1164,7 @@ detect_test_command() {
     fi
 
     # 5. Ruby - bundler/rake
-    if [[ -z "$requested_manager" && -f "$repo_path/Gemfile" ]]; then
+    if [[ ( -z "$requested_manager" || "$requested_manager" == bundler ) && -f "$repo_path/Gemfile" ]]; then
         if grep -q "rspec" "$repo_path/Gemfile" 2>/dev/null; then
             echo "bundle exec rspec"
             return 0
@@ -1230,7 +1230,7 @@ detect_dep_update_test_command() {
         if type == "object" and .status == "ok" and .failed_managers == 0
             and (.results | type == "array")
             and all(.results[]; .status == "ok" and
-                (.manager == "npm" or .manager == "pnpm" or .manager == "yarn" or .manager == "cargo" or .manager == "go" or .manager == "composer" or .manager == "pip" or .manager == "pipenv")
+                (.manager == "npm" or .manager == "pnpm" or .manager == "yarn" or .manager == "cargo" or .manager == "go" or .manager == "composer" or .manager == "pip" or .manager == "pipenv" or .manager == "bundler")
                 and (.outdated | type == "array"))
         then [.results[] | select(.outdated | length > 0) | .manager] |
             reduce .[] as $manager ([]; if index($manager) == null then . + [$manager] else . end) |
@@ -2292,6 +2292,14 @@ dep_update_snapshot() {
             printf '%s\n' "$state"
             return 0
             ;;
+        bundler)
+            if ! state=$(dep_update_bundler_run "$repo" "${3:-snapshot}" "$dep_update_bundler_context" "$request" "$artifact_dir"); then
+                _dep_update_evidence_error bundler "$name" unsupported_update "Could not verify an isolated, target-only Bundler resolution"
+                return 3
+            fi
+            printf '%s\n' "$state"
+            return 0
+            ;;
         pnpm) dep_update_pnpm_snapshot "$repo" "$request"; return $? ;;
         yarn) dep_update_yarn_snapshot "$repo" "$request"; return $? ;;
         npm)
@@ -2580,6 +2588,8 @@ dep_update_verify() {
             $before.lock_metadata != $after.lock_metadata or $before.target_source != $after.target_source or
             ($before.direct_versions | del(.[$before.dependency_key])) != ($after.direct_versions | del(.[$after.dependency_key]))
         then result("failed";"unexpected_dependency_change";"Another direct dependency, manifest setting or identity changed")
+        elif $dep.manager == "bundler" and ($before.native_target == null or $before.native_target != $after.resolution.entry)
+        then result("failed";"native_resolution_mismatch";"Gemfile.lock differs from the independently resolved native lock")
         elif $dep.manager == "pipenv" and ($before.native_target == null or $before.native_target != $after.resolution.entry)
         then result("failed";"native_resolution_mismatch";"The selected entry differs from the independently resolved native Pipenv lock")
         elif normalized($after.actual_version) != normalized($dep.latest)
@@ -2682,6 +2692,14 @@ dep_update_verify_installed() {
                 return 3
             fi
             ;;
+        bundler)
+            local ruby_installed
+            if ! ruby_installed=$(dep_update_bundler_run "$repo" installed "$dep_update_bundler_context" "$request" "$artifact_dir" "${bundler_installed_digest:-}"); then
+                _dep_update_evidence_error bundler "$name" installed_validation_failed "Installed Ruby files differ from the approved bundle"
+                return 3
+            fi
+            printf '%s\n' "$ruby_installed"
+            return 0 ;;
         pipenv)
             local installed
             if ! installed=$(run_with_input "$snapshot" dep_update_pipenv_run "$repo" installed "$dep_update_pipenv_context" "$dependency_python_env" "$name" "${4:-}"); then
@@ -3519,22 +3537,17 @@ _dep_scan_pipenv() {
 
 # Resolve registry-backed Gemfiles without requiring gems to be installed in the
 # checkout. Only evaluate the supported declarative subset in the private copy.
-_dep_scan_bundler() {
-    local repo="$1" result rc=0
-    if ! _dep_update_evidence_file "$repo" Gemfile || ! _dep_update_evidence_file "$repo" Gemfile.lock; then
-        _dep_scan_error bundler unsupported_scan "Bundler requires a tracked Gemfile and Gemfile.lock"
-        return 3
-    fi
-    if ! command -v ruby >/dev/null || ! command -v bundle >/dev/null; then
-        _dep_scan_error bundler missing_tool "Bundler discovery requires ruby and bundle"
-        return 3
-    fi
-    result=$(ruby -e '
+dep_update_bundler_code() {
+    printf '%s\n' '
 require "json"
 require "tmpdir"
 require "ripper"
 require "open3"
 require "uri"
+require "digest"
+require "fileutils"
+require "find"
+require "rubygems/package"
 begin
   require "bundler"
 rescue LoadError
@@ -3638,6 +3651,151 @@ def versions(text, manifest)
   end
 end
 
+# Preserve every byte outside the selected version and its checksum.
+def non_target_lock(text, name)
+  section = nil
+  gem = Regexp.escape(name)
+  text.lines.map do |line|
+    section = line.chomp if line.match?(/\A[A-Z]/)
+    if section == "GEM" && line.match?(/\A    #{gem} \([^\n]+\)\n\z/)
+      "    #{name} (selected)\n"
+    elsif section == "CHECKSUMS" && line.match?(/\A  #{gem} \([^\n]+\).*\n\z/)
+      "  #{name} (selected)\n"
+    else
+      line
+    end
+  end.join
+end
+
+def frozen_settings(project, install)
+  overrides = ENV.keys.grep(/\ABUNDLE_/).to_h { |key| [key, nil] }
+  overrides.merge("BUNDLE_IGNORE_CONFIG" => "1", "BUNDLE_FROZEN" => "true",
+                  "BUNDLE_DISABLE_SHARED_GEMS" => "true", "BUNDLE_PATH" => install,
+                  "BUNDLE_GEMFILE" => File.join(project, "Gemfile"), "BUNDLE_PLUGINS" => "false")
+end
+
+def bundle_cli
+  [RbConfig.ruby, Gem.bin_path("bundler", "bundle", Bundler::VERSION)]
+end
+
+def native_bundle(env, project, *args)
+  require_scope(system(env, *bundle_cli, *args, chdir: project, out: $stderr), "Native Bundler operation failed")
+end
+
+def tree_digest(root, permissions)
+  require_scope(File.directory?(root) && !File.symlink?(root), "Expected a private gem directory")
+  digest = Digest::SHA256.new
+  Find.find(root) do |path|
+    next if path == root
+    stat = File.lstat(path)
+    require_scope(stat.file? || stat.directory?, "Unsupported installed file type")
+    next if stat.directory? && !permissions
+    mode = permissions ? (stat.mode & 0o7777) : (stat.mode & 0o111)
+    digest << JSON.generate([path.delete_prefix(root + "/"), stat.ftype, mode,
+                             stat.file? ? Digest::SHA256.file(path).hexdigest : nil]) << "\n"
+  end
+  digest.hexdigest
+end
+
+def locked_specs(text)
+  records = Bundler::LockfileParser.new(text).specs
+  require_scope(records.all? { |s| s.platform.to_s == "ruby" && s.name != "bundler" } &&
+                records.map(&:name).uniq.size == records.size, "Writes require an unambiguous pure-Ruby lock")
+  records.to_h { |s| [s.name, s.version.to_s] }
+end
+
+def approved_archives(directory, locked)
+  require_scope(Dir.glob(File.join(directory, "*.gem")).size == locked.size, "Incomplete native Bundler cache")
+  locked.to_h do |name, version|
+    file = File.join(directory, "#{name}-#{version}.gem")
+    require_scope(File.file?(file) && !File.symlink?(file), "Missing native archive for " + name)
+    spec = Gem::Package.new(file).spec
+    require_scope(spec.name == name && spec.version.to_s == version && spec.platform.to_s == "ruby" &&
+                  spec.extensions.empty? && spec.files.none? { |p| File.basename(p) == "rubygems_plugin.rb" }, "Unsupported gem archive for " + name)
+    [name, Digest::SHA256.file(file).hexdigest]
+  end
+end
+
+def transaction(root, mode, manifest, gemfile, original)
+  context_path = ARGV[2]
+  require_scope(!File.exist?(File.join(root, "vendor", "cache")) && !File.symlink?(File.join(root, "vendor", "cache")),
+                "Vendored gems require a project-specific workflow")
+  binding = {"gemfile" => Digest::SHA256.hexdigest(gemfile), "ruby" => File.realpath(RbConfig.ruby),
+             "version" => RUBY_VERSION, "platform" => Gem::Platform.local.to_s, "bundler" => Bundler::VERSION}
+  if mode == "context"
+    puts JSON.generate(binding)
+    return
+  end
+  require_scope(JSON.parse(File.binread(context_path)) == binding, "Bundler project or interpreter changed")
+  return if mode == "scope"
+  request = JSON.parse(ARGV.fetch(3))
+  name = request.fetch("name")
+  evidence = ARGV.fetch(4)
+  project = File.join(evidence, "approved-bundle")
+  install = File.join(evidence, "installed-gems")
+  cache = File.join(project, "vendor", "cache")
+  env = frozen_settings(project, install)
+  current = versions(original, manifest)
+  require_scope(current.key?(name), "Selected gem is not a direct requirement")
+  graph = locked_specs(original)
+  if mode == "baseline" || mode == "snapshot"
+    state = {status: "success", manager: "bundler", name: name, dependency_key: name,
+             actual_version: current.fetch(name).to_s, manifest_path: "Gemfile", lockfile_path: "Gemfile.lock",
+             files: ["Gemfile", "Gemfile.lock"], file_hashes: {"Gemfile" => binding["gemfile"], "Gemfile.lock" => Digest::SHA256.hexdigest(original)},
+             stable_manifest: binding["gemfile"], target_source: manifest[:source], target_requirements: {gem: manifest[:gems].fetch(name).to_s},
+             direct_versions: current.transform_values(&:to_s), lock_metadata: Digest::SHA256.hexdigest(non_target_lock(original, name)),
+             resolution: {entry: Digest::SHA256.hexdigest(original)}}
+    if mode == "baseline"
+      Dir.mkdir(project, 0o700)
+      File.binwrite(File.join(project, "Gemfile"), gemfile)
+      lock = File.join(project, "Gemfile.lock")
+      File.binwrite(lock, original)
+      fresh, ok = Open3.capture2(env.merge("BUNDLE_FROZEN" => "false"), *bundle_cli, "lock", "--update", name,
+                                 "--conservative", "--print", chdir: project)
+      require_scope(ok.success? && versions(fresh, manifest).fetch(name).to_s == request.fetch("latest") &&
+                    non_target_lock(fresh, name) == non_target_lock(original, name), "Resolution requires collateral lock changes")
+      File.binwrite(lock, fresh)
+      native_bundle(frozen_settings(project, File.join(evidence, "download-gems")), project, "cache", "--no-install")
+      require_scope(File.binread(lock) == fresh, "Bundler modified the approved lock")
+      state[:native_target] = Digest::SHA256.hexdigest(fresh)
+      state[:approved_archives] = approved_archives(cache, locked_specs(fresh))
+    end
+    puts JSON.generate(state)
+    return
+  end
+  before = JSON.parse(File.binread(File.join(evidence, "dependency-before.json")))
+  require_scope(Digest::SHA256.hexdigest(original) == before.fetch("native_target") &&
+                File.binread(File.join(project, "Gemfile")) == gemfile &&
+                File.binread(File.join(project, "Gemfile.lock")) == original, "Approved bundle identity changed")
+  archives = before.fetch("approved_archives")
+  require_scope(approved_archives(cache, graph) == archives, "Approved gem archive changed")
+  if mode == "install"
+    require_scope(!File.exist?(install) && !File.symlink?(install), "Expected a fresh private bundle")
+    native_bundle(env, project, "install", "--local")
+    return
+  end
+  require_scope(mode == "installed", "Unknown Bundler operation")
+  # Recheck bytes before evaluating installed gemspecs after the test command.
+  digest = tree_digest(install, true)
+  expected = ARGV.fetch(5)
+  require_scope(expected.empty? || expected == digest, "Installed bundle changed during tests")
+  frozen_settings(root, install).each { |key, value| ENV[key] = value }
+  Bundler.reset!
+  specs = Bundler.load.specs.reject { |s| s.name == "bundler" }
+  require_scope(specs.to_h { |s| [s.name, s.version.to_s] } == graph, "Installed bundle differs from the lock")
+  specs.each do |spec|
+    dir = File.realpath(spec.full_gem_path)
+    require_scope(dir.start_with?(File.realpath(install) + "/"), "Gem escaped the private bundle")
+    Dir.mktmpdir("ru-gem-") do |unpacked|
+      Gem::Package.new(File.join(cache, "#{spec.full_name}.gem")).extract_files(unpacked)
+      require_scope(tree_digest(dir, false) == tree_digest(unpacked, false), "Installed files differ from the archive for " + spec.name)
+    end
+  end
+  puts JSON.generate(status: "success", manager: "bundler", name: name, actual_version: graph.fetch(name), installed: true,
+                     installed_tree_sha256: digest, archive_sha256: archives.fetch(name), resolved_packages: graph,
+                     environment: install, version_evidence: "native-lock-and-verified-gem-archives")
+end
+
 begin
   root = File.realpath(ARGV.fetch(0))
   require_scope(!%w[gems.rb gems.locked .bundle/config].any? { |f| File.exist?(File.join(root, f)) } &&
@@ -3652,13 +3810,17 @@ begin
   manifest = {gems: {}}
   read_declarations(ast[1], manifest)
   require_scope(manifest[:source], "Expected a registry source")
+  if ARGV[1] != "scan"
+    transaction(root, ARGV.fetch(1), manifest, gemfile, original)
+    exit 0
+  end
   rows = Dir.mktmpdir("ru-bundler-") do |tmp|
     Dir.chdir(tmp) do
       ENV["BUNDLE_GEMFILE"] = File.join(tmp, "Gemfile")
       File.binwrite("Gemfile", gemfile)
       File.binwrite("Gemfile.lock", original)
       before = versions(original, manifest)
-      fresh, status = Open3.capture2("bundle", "lock", "--update", "--print")
+      fresh, status = Open3.capture2(*bundle_cli, "lock", "--update", "--print")
       exit 5 unless status.success?
       after = versions(fresh, manifest)
       before.filter_map do |name, old|
@@ -3677,7 +3839,27 @@ rescue StandardError => error
   warn "Bundler discovery: #{error.message}"
   exit 4
 end
-' "$repo") || rc=$?
+'
+}
+
+dep_update_bundler_run() {
+    local repo="$1"
+    shift
+    _dep_update_evidence_file "$repo" Gemfile && _dep_update_evidence_file "$repo" Gemfile.lock || return 4
+    (cd "$repo" && ruby -e "$(dep_update_bundler_code)" -- "$PWD" "$@")
+}
+
+_dep_scan_bundler() {
+    local repo="$1" result rc=0
+    if ! _dep_update_evidence_file "$repo" Gemfile || ! _dep_update_evidence_file "$repo" Gemfile.lock; then
+        _dep_scan_error bundler unsupported_scan "Bundler requires a tracked Gemfile and Gemfile.lock"
+        return 3
+    fi
+    if ! command -v ruby >/dev/null || ! command -v bundle >/dev/null; then
+        _dep_scan_error bundler missing_tool "Bundler discovery requires ruby and bundle"
+        return 3
+    fi
+    result=$(dep_update_bundler_run "$repo" scan) || rc=$?
     case "$rc" in
         0) printf '%s\n' "$result" ;;
         2) _dep_scan_error bundler missing_tool "The selected Ruby needs the Bundler library" ;;
@@ -5342,7 +5524,8 @@ run_ai_session_workflow() {
     local dependency_request="${session_dependency_request:-null}" dependency_before=null dependency_json=null dependency_exit=0
     local dep_update_python_context="${dep_update_python_context:-}" dependency_python_env=""
     local dep_update_pipenv_context="${dep_update_pipenv_context:-}" pipenv_baseline_install=null pipenv_installed_digest=""
-    local selected_head ownership_common ownership_common_id ownership_json ownership_worker_pid="${BASHPID:-$$}"
+    local dep_update_bundler_context="${dep_update_bundler_context:-}" bundler_installed_digest=""
+    local selected_head ownership_common ownership_common_id ownership_json ownership_worker_pid="${BASHPID:-$}"
     printf 'preflight\n' > "$artifact_dir/phase"
     if [[ "$dependency_request" != null ]] && ! git_routing_environment_safe; then
         run_with_input "$dependency_request" jq -c \
@@ -5394,6 +5577,10 @@ run_ai_session_workflow() {
             dependency_python_env="$artifact_dir/python-environment"
         fi
         dep_update_repo_matches "$repo_path" "$before_head" "$before_ref" || return 2
+        if [[ -z "$dep_update_bundler_context" ]] && run_with_input "$dependency_request" jq -e '.manager == "bundler"' >/dev/null; then
+            dep_update_bundler_context="$artifact_dir/bundler-context.json"
+            dep_update_bundler_run "$repo_path" context > "$dep_update_bundler_context" || return 1
+        fi
         dependency_before=$(dep_update_snapshot "$repo_path" "$dependency_request" baseline) || dependency_exit=$?
         printf '%s\n' "$dependency_before" > "$artifact_dir/dependency-before.json" || return 2
         if [[ "$dependency_exit" -ne 0 ]]; then
@@ -5537,6 +5724,9 @@ run_ai_session_workflow() {
                         dependency_json=$(printf '%s\n' "$dependency_json" "$installed_result" | jq -cn 'input as $dependency | input as $installed |
                             $dependency + {status:"unverified",error_code:"installed_version_unverified",error:"Installed package does not prove the requested version",installed:$installed}') || return 2
                     else
+                        if [[ -n "$dep_update_bundler_context" ]]; then
+                            bundler_installed_digest=$(run_with_input "$installed_result" jq -er '.installed_tree_sha256 | select(test("^[0-9a-f]{64}$"))') || return 2
+                        fi
                         dependency_json=$(printf '%s\n' "$dependency_json" "$installed_result" "$pipenv_baseline_install" | jq -cn 'input as $dependency | input as $installed | input as $baseline |
                                 $dependency + {installed:$installed} + (if $baseline != null then {installed_before_update:$baseline} else {} end) |
                                 if $installed.manager == "pip" or $installed.manager == "pipenv" then . + {version_evidence:$installed.version_evidence,
@@ -5564,7 +5754,15 @@ run_ai_session_workflow() {
                 fi
             fi
             printf 'tests\n' > "$artifact_dir/phase"
-            tests_json=$(verify_ai_session_tests "$repo_path" "$session_test_command" "$timeout_seconds" "$artifact_dir" "$work_json") || tests_exit=$?
+            tests_json=$(
+                if [[ -n "$dep_update_bundler_context" ]]; then
+                    local setting
+                    for setting in ${!BUNDLE_@}; do unset "$setting"; done
+                    export BUNDLE_GEMFILE="$repo_path/Gemfile" BUNDLE_PATH="$artifact_dir/installed-gems" BUNDLE_IGNORE_CONFIG=1
+                    export BUNDLE_FROZEN=true BUNDLE_DISABLE_SHARED_GEMS=true BUNDLE_PLUGINS=false RUBYOPT=-rbundler/setup
+                fi
+                verify_ai_session_tests "$repo_path" "$session_test_command" "$timeout_seconds" "$artifact_dir" "$work_json"
+            ) || tests_exit=$?
             ( set -C; printf '%s\n' "$tests_json" > "$artifact_dir/tests.json" ) || return 2
         fi
         if [[ "$dependency_request" != null && "$dependency_exit" -eq 0 && "$tests_exit" -eq 0 ]]; then
@@ -6589,6 +6787,9 @@ dep_update_repo_matches() {
             (cd "$path" && "$python" -I -c "$(dep_update_pip_code)" scope "$path" "$dep_update_python_context") || return 1
         fi
     fi
+    if [[ -n "${dep_update_bundler_context:-}" ]]; then
+        dep_update_bundler_run "$path" scope "$dep_update_bundler_context" || return 1
+    fi
     if [[ -n "${dep_update_pipenv_context:-}" ]]; then
         dep_update_pipenv_run "$path" scope "$dep_update_pipenv_context" || return 1
     fi
@@ -6642,6 +6843,11 @@ dep_update_install_command() {
             cargo) command='cargo fetch --locked' ;;
             go) command='go mod download' ;;
             composer) command='composer install --no-interaction --no-scripts --no-plugins --no-progress' ;;
+            bundler)
+                [[ -n "${dep_update_bundler_context:-}" && -n "${artifact_dir:-}" && -n "${2:-}" ]] || return 1
+                printf -v command 'ruby -e %q -- %q install %q %q %q' "$(dep_update_bundler_code)" \
+                    "$2" "$dep_update_bundler_context" "$1" "$artifact_dir"
+                ;;
             pipenv)
                 [[ -n "${dep_update_pipenv_context:-}" && -n "${dependency_python_env:-}" && -n "${2:-}" ]] || return 1
                 python=$(jq -er '.python' "$dep_update_pipenv_context") || return 1
@@ -6901,7 +7107,7 @@ run_dep_update_transactions() {
     local started=$SECONDS deadline count requests evidence head ref initial_head common lock lock_cleanup target=null npm_lock=""
     local status=success result_exit=0 publication=not_requested error="" error_code=repository_preflight_failed records='[]' updated_count=0
     local request ordinal=0 attempt candidate_repo prompt single_plan session session_exit remaining candidate record dep_status operation_exit
-    local dep_update_python_context="" dep_update_pipenv_context="" dep_update_yarn_context=""
+    local dep_update_python_context="" dep_update_pipenv_context="" dep_update_yarn_context="" dep_update_bundler_context=""
     if [[ ! "$timeout_seconds" =~ ^[1-9][0-9]*$ || ${#timeout_seconds} -gt 5 || "$timeout_seconds" -gt 86400 ||
           ! "$max_attempts" =~ ^[1-9][0-9]*$ || ${#max_attempts} -gt 3 || "$max_attempts" -gt 100 ||
           ! "$test_command" =~ [^[:space:]] || ( "$no_push" != true && "$no_push" != false ) ]]; then
@@ -7035,6 +7241,17 @@ run_dep_update_transactions() {
             if [[ "$operation_exit" -eq 124 ]]; then status=timeout; error_code=deadline_expired; fi
         fi
     fi
+    if [[ -z "$error" ]] && run_with_input "$requests" jq -e 'any(.[]; .manager == "bundler")' >/dev/null; then
+        dep_update_bundler_context="$evidence/bundler-context.json"
+        operation_exit=0
+        run_inherited_ai_deadline "$deadline" "$dep_update_bundler_context" "$evidence/bundler-context.stderr" \
+            dep_update_bundler_run "$repo" context || operation_exit=$?
+        if [[ "$operation_exit" -ne 0 ]]; then
+            error='Bundler updates require tracked, reproducible registry inputs and the selected Ruby runtime'
+            error_code=unsupported_update
+            if [[ "$operation_exit" -eq 124 ]]; then status=timeout; error_code=deadline_expired; fi
+        fi
+    fi
     if [[ -z "$error" ]] && run_with_input "$requests" jq -e 'any(.[]; .manager == "pipenv")' >/dev/null; then
         dep_update_pipenv_context="$evidence/pipenv-context.json"
         operation_exit=0
@@ -7091,6 +7308,8 @@ run_dep_update_transactions() {
             prompt=$(generate_depupdate_prompt_combined "$candidate_repo" "$single_plan" "$test_command" "--max-attempts=$max_attempts") || return 2
             if run_with_input "$request" jq -e '.manager == "pipenv"' >/dev/null; then
                 prompt+=$'\nFor Pipenv, preserve the Pipfile byte-for-byte and every other lock entry. Apply only the selected entry from the native Pipenv resolution. Leave collateral lock changes for a separate update.'
+            elif run_with_input "$request" jq -e '.manager == "bundler"' >/dev/null; then
+                prompt+=$'\nFor Bundler, keep Gemfile unchanged. Run bundle lock --conservative --update NAME with the requested gem name. Preserve every other locked gem and dependency.'
             fi
             printf '%s\n\n%s\n' "$prompt" \
                 'This session owns exactly the single dependency listed above. Change only its manifest/lockfile requirements and necessary transitive lock entries. Do not change test commands, source files, other direct dependencies, Git configuration, branches, or publish anything. ru installs the locked packages, independently tests the candidate and retains one verified commit. Leave unsupported migrations for manual review.' > "$attempt/prompt.txt" || return 2
@@ -7604,12 +7823,12 @@ cmd_dep_update() {
                   error:"Automatic Maven dependency promotion is unavailable",outdated:.}')")
             continue
         fi
-        if run_with_input "$outdated_json" jq -e 'any(.results[]; .manager == "bundler" and (.outdated | length) > 0)' >/dev/null; then
+        if run_with_input "$outdated_json" jq -e 'any(.results[]; .manager == "bundler" and (.outdated | length) > 0) and any(.results[]; .manager != "bundler" and (.outdated | length) > 0)' >/dev/null; then
             ((failed++))
-            log_error "Bundler updates require manual application; inspect the resolution with --dry-run"
+            log_error "Select --manager=bundler to update gems separately from other package managers"
             results+=("$(run_with_input "$outdated_json" jq -c --arg repo "$repo_path" \
                 '{repo:$repo,status:"failed",error_code:"unsupported_update",deps_updated:0,
-                  error:"Automatic Bundler lock promotion is unavailable",outdated:.}')")
+                  error:"Select --manager=bundler for a separate Ruby update",outdated:.}')")
             continue
         fi
         # Detect or use custom test command

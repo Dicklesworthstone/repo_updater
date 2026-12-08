@@ -3156,7 +3156,17 @@ versions with a fresh `bundle lock --update --print` resolution in a private
 copy. Use the Ruby version selected by the project and the Bundler version in
 the lockfile. RU supports literal registry, gem, Ruby version and group
 declarations. A stale lock, ambiguous platform, or executable Gemfile yields a
-scan error. Apply proposed Bundler changes manually.
+scan error.
+
+For a single-registry, pure-Ruby project, `ru dep-update --manager=bundler`
+can apply a direct gem update. RU runs a conservative native resolution for
+that gem and requires every other lock entry and the Gemfile to stay unchanged.
+Before starting the agent it downloads the resolved archives and records their
+SHA-256 hashes. It installs the candidate bundle offline from those archives,
+runs the project tests in the private bundle, and checks the installed files
+against the archives and the pre-test installation before promoting the commit.
+Native extensions, vendored archives, and updates requiring collateral changes
+need a project-specific workflow.
 
 Missing tools, malformed output, failed commands, and unsupported scans count
 as failed repositories and give a nonzero exit status, including in `--dry-run`.
