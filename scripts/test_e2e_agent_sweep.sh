@@ -1188,6 +1188,39 @@ test_agent_sweep_resume_retries_only_failed_targets() {
     mv "$done_repo" "$E2E_TEMP_DIR/completed-alias"
     mv "$E2E_TEMP_DIR/completed-checkout" "$done_repo"
 
+    # Replacing a completed checkout must not inherit its success, and a
+    # preflight failure has no per-workflow receipt to protect its retry.
+    local target original held before_state replacement_head
+    before_state=$(cat "$state_dir/state.json")
+    export NTM_MOCK_ARGS_LOG="$E2E_TEMP_DIR/replacement-agent-calls"
+    for target in done retry; do
+        original="$RU_PROJECTS_DIR/$target"
+        held="$E2E_TEMP_DIR/held-$target"
+        mv "$original" "$held"
+        git clone --quiet --no-hardlinks "$held" "$original" || return 1
+        git -C "$original" remote set-url origin "https://github.com/example/$target.git"
+        git -C "$original" config "url.$E2E_TEMP_DIR/remotes/$target.git.insteadOf" "https://github.com/example/$target.git"
+        git -C "$original" config user.name "Replacement Owner"
+        git -C "$original" config user.email replacement@example.test
+        printf '%s\n' "separate working copy" > "$original/modified.txt"
+        replacement_head=$(git -C "$original" rev-parse HEAD)
+        exit_code=0
+        "$E2E_RU_SCRIPT" agent-sweep --resume --dry-run > /dev/null 2>"$E2E_TEMP_DIR/$target-preview.stderr" || exit_code=$?
+        assert_equals 4 "$exit_code" "$target same-origin replacement is rejected during preview"
+        exit_code=0
+        "$E2E_RU_SCRIPT" agent-sweep --resume > /dev/null 2>"$E2E_TEMP_DIR/$target-resume.stderr" || exit_code=$?
+        assert_equals 4 "$exit_code" "$target same-origin replacement cannot inherit the checkpoint"
+        assert_contains "$(cat "$E2E_TEMP_DIR/$target-resume.stderr")" "checkout changed for example/$target" "refusal identifies the replaced checkout"
+        assert_equals "$replacement_head" "$(git -C "$original" rev-parse HEAD)" "replacement HEAD is unchanged"
+        assert_equals "separate working copy" "$(cat "$original/modified.txt")" "replacement work remains intact"
+        assert_equals "$before_state" "$(cat "$state_dir/state.json")" "replacement leaves the checkpoint unmodified"
+        assert_equals "$journal_before" "$(cat "$state_dir/results.ndjson")" "replacement leaves the journal unmodified"
+        assert_true "[[ ! -s \"$NTM_MOCK_ARGS_LOG\" ]]" "no agent starts in either checkout"
+        mv "$original" "$E2E_TEMP_DIR/replacement-$target"
+        mv "$held" "$original"
+    done
+    unset NTM_MOCK_ARGS_LOG
+
     # The live config now names a different dirty repo. Resume must use the
     # original saved targets and restore apply/warn without requiring flags.
     unexpected_repo=$(create_dirty_repo unexpected)
@@ -1226,6 +1259,10 @@ test_agent_sweep_skipped_target_remains_pending() {
     assert_equals 1 "$exit_code" "a skipped-only run cannot report complete success"
     assert_equals '[]' "$(jq -c .repos_completed "$state_dir/state.json")" "skips never become durable successes"
     assert_equals interrupted "$(jq -r .status "$state_dir/state.json")" "the skipped target retains its checkpoint"
+    # Older checkpoints had no directory identities. Preserve their existing
+    # workflow-receipt recovery when the previously disabled repo is enabled.
+    jq 'del(.options.checkout_ids)' "$state_dir/state.json" > "$E2E_TEMP_DIR/legacy-state.json" || return 1
+    mv "$E2E_TEMP_DIR/legacy-state.json" "$state_dir/state.json"
     printf '{"agent_sweep":{"enabled":true}}\n' > "$repo_dir/.ru-agent.json"
     exit_code=0
     "$E2E_RU_SCRIPT" agent-sweep --resume >/dev/null 2>"$E2E_TEMP_DIR/retry.stderr" || exit_code=$?

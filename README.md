@@ -2785,6 +2785,12 @@ Agent-sweep tracks progress for resume capability:
 `--resume` preserves the original repository set, location/layout, execution mode,
 release choice, and secret/file-size options. Only the latest successful journal
 outcome completes a repository; failed, skipped, or missing outcomes remain pending.
+New sweeps record the filesystem identities of the selected worktrees and their
+Git directories before preflight. Resume checks the entire original selection,
+including completed repositories and targets that failed before an agent started.
+If a checkout was moved away or replaced by another clone at the same path,
+restore the original checkout to resume, or use `--restart` for the new selection.
+Older checkpoints use the workflow receipts available from their run.
 The summary shows the latest outcome while the journal retains earlier attempts.
 An unfinished run requires an explicit `--resume` or `--restart` before a new
 execution can begin. Restart archives the previous journal and checkpoint, then

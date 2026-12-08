@@ -11068,6 +11068,31 @@ agent_sweep_validate_targets() {
     return 0
 }
 
+# A path and origin can both survive replacement by a different clone. Include
+# the worktree, its private Git directory, and the shared store of a linked tree.
+sweep_checkout_nodes() {
+    local root="$1" git_dir common nodes
+    git_dir=$(git -C "$root" rev-parse --absolute-git-dir) || return 1
+    common=$(git -C "$root" rev-parse --git-common-dir) || return 1
+    [[ "$common" == /* ]] || common="$root/$common"
+    nodes=$(_prune_identity_keys "$root" "$git_dir" "$common") || return 1
+    printf '%s\n' "${nodes//$'\n'/,}"
+}
+
+sweep_checkout_scope() {
+    local -n scope_specs=$1
+    local spec path nodes entries="" separator=""
+    for spec in ${scope_specs[@]+"${scope_specs[@]}"}; do
+        path=$(repo_spec_to_path "$spec") && nodes=$(sweep_checkout_nodes "$path") || {
+            log_error "Cannot identify selected sweep checkout for $spec"
+            return 1
+        }
+        entries+="$separator\"$(json_escape "$spec")\":\"$nodes\""
+        separator=","
+    done
+    printf '{%s}\n' "$entries"
+}
+
 # Set up artifact directory for a specific repo.
 # Usage: setup_repo_artifact_dir repo_path
 # Returns: Path to repo artifact directory (creates if needed)
@@ -36625,6 +36650,25 @@ cmd_agent_sweep() {
         return 4
     fi
 
+    # Bind the entire original selection before preflight or worker side
+    # effects. An interrupted run can have targets with no workflow receipt.
+    local checkout_ids='{}' changed
+    if [[ "$resume" == true ]]; then
+        if run_with_input "$SWEEP_OPTIONS" jq -e 'has("checkout_ids")' >/dev/null; then
+            checkout_ids=$(sweep_checkout_scope "$target_set") || { release_lock; return 4; }
+            changed=$(run_with_input "$SWEEP_OPTIONS"$'\n'"$checkout_ids" jq -ers '
+                .[0].checkout_ids as $saved | .[1] as $now |
+                (($saved + $now) | keys | map(select($saved[.] != $now[.])) | join(", "))') || { release_lock; return 4; }
+            if [[ -n "$changed" ]]; then
+                log_error "Selected sweep checkout changed for $changed; restore the original checkout or use --restart"
+                release_lock
+                return 4
+            fi
+        fi
+    elif [[ "$dry_run" != true ]]; then
+        checkout_ids=$(sweep_checkout_scope "$target_set") || { release_lock; return 4; }
+    fi
+
     # Handle empty case
     if [[ ${#dirty_repos[@]} -eq 0 ]]; then
         if [[ "$restart" == true && "$dry_run" != true && -f "$state_dir/state.json" ]]; then
@@ -36679,10 +36723,12 @@ cmd_agent_sweep() {
     fi
     [[ "$resume" == true ]] || SWEEP_REPOS=("${dirty_repos[@]}")
     SWEEP_WITH_RELEASE="$with_release"
-    SWEEP_OPTIONS=$(jq -cn --arg dir "${PROJECTS_DIR:-${RU_PROJECTS_DIR:-/data/projects}}" \
-        --arg layout "${LAYOUT:-flat}" --arg mode "$execution_mode" --arg scan "$secret_scan_mode" \
-        --arg max_file_mb "$max_file_mb_override" --arg filter "$repos_filter" \
-        '{projects_dir:$dir,layout:$layout,execution_mode:$mode,secret_scan:$scan,max_file_mb:$max_file_mb,repos_filter:$filter}') || { release_lock; return 3; }
+    if [[ "$resume" != true ]]; then
+        SWEEP_OPTIONS=$(run_with_input "$checkout_ids" jq -c --arg dir "${PROJECTS_DIR:-${RU_PROJECTS_DIR:-/data/projects}}" \
+            --arg layout "${LAYOUT:-flat}" --arg mode "$execution_mode" --arg scan "$secret_scan_mode" \
+            --arg max_file_mb "$max_file_mb_override" --arg filter "$repos_filter" \
+            '{projects_dir:$dir,layout:$layout,execution_mode:$mode,secret_scan:$scan,max_file_mb:$max_file_mb,repos_filter:$filter,checkout_ids:.}') || { release_lock; return 3; }
+    fi
     save_agent_sweep_state in_progress || { release_lock; return 3; }
     local invocation_dir
     invocation_dir=$(mktemp -d "$RUN_ARTIFACTS_DIR/invocation.XXXXXX") || { release_lock; return 3; }
@@ -36980,6 +37026,16 @@ run_single_agent_workflow() {
     local configured_url configured_branch configured_name
     parse_repo_spec "$repo_spec" configured_url configured_branch configured_name || return 1
     validate_configured_checkout "$rp" "$configured_url" "$configured_branch" || return 1
+    local selected_nodes current_nodes
+    selected_nodes=$(run_with_input "$SWEEP_OPTIONS" jq -er --arg spec "$repo_spec" '
+        if has("checkout_ids") then .checkout_ids[$spec] | strings | select(length > 0) else "" end') || return 1
+    if [[ -n "$selected_nodes" ]]; then
+        current_nodes=$(sweep_checkout_nodes "$rp") || return 1
+        if [[ "$selected_nodes" != "$current_nodes" ]]; then
+            log_error "Selected sweep checkout changed before processing $repo_spec"
+            return 1
+        fi
+    fi
     repo_key=$(agent_sweep_repo_key "$rp") || return 1
     sweep_receipt_check_target "$repo_spec" "$repo_key" || return 1
 
