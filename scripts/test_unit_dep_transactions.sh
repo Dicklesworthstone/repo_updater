@@ -1305,18 +1305,9 @@ for name, version, dependencies in packages:
 PY
 }
 
-test_dep_discovery_native_pipenv() {
-    if ! command -v pipenv >/dev/null || ! python3 -I -c 'import tomllib, pip' 2>/dev/null; then
-        skip_test "Pipenv and Python 3.11+ with pip are required for the native resolver fixture"
-        return 0
-    fi
-    local root repo index py before rc=0 name file result
-    local VIRTUAL_ENV PIPENV_ACTIVE PIPENV_PYPI_MIRROR PIP_INDEX_URL PIP_EXTRA_INDEX_URL PIP_NO_INDEX PIP_FIND_LINKS
-    local PIP_CONFIG_FILE PIPENV_IGNORE_VIRTUALENVS PIPENV_NOSPIN PIPENV_VENV_IN_PROJECT WORKON_HOME PIPENV_CACHE_DIR
-    root=$(mktemp -d "${TMPDIR:-/tmp}/ru-pipenv-test.XXXXXX") || return 1
-    repo="$root/project"; index="$root/simple"
+tx_pipenv_seed_lock() {
+    local root="$1" repo="$2" index="$1/simple" file name
     mkdir -p "$repo" "$index" || return 1
-    git -C "$repo" init -q || return 1
     tx_python_wheels "$root/wheelhouse" python-success || return 1
     for file in "$root"/wheelhouse/*.whl; do
         name=${file##*/}; name=${name%%-*}; name=${name//_/-}
@@ -1327,35 +1318,43 @@ test_dep_discovery_native_pipenv() {
     printf '[[source]]\nname="fixture"\nurl="file://%s/"\nverify_ssl=true\n' "$index" > "$repo/Pipfile"
     printf '%s\n' '[packages]' 'ru-fixture-alpha={version="<2", extras=["feature"]}' \
         '[dev-packages]' 'ru-fixture-aux="*"' >> "$repo/Pipfile"
-    py=$(command -v python3)
+    mkdir "$root/seed" && cp "$repo/Pipfile" "$root/seed/Pipfile" || return 1
+    python3 -I -m venv --without-pip "$root/seed/.venv" || return 1
+    (cd "$root/seed" && PIPENV_VENV_IN_PROJECT=1 pipenv lock --dev) > "$root/lock.log" 2>&1 || { cat "$root/lock.log" >&2; return 1; }
+    cp "$root/seed/Pipfile.lock" "$repo/Pipfile.lock" || return 1
+}
+
+tx_pipenv_offer_updates() {
+    local root="$1" index="$1/simple" file
+    for file in "$root"/wheelhouse/*alpha-1.1.0* "$root"/wheelhouse/*alpha-2.0.0*; do
+        printf '<a href="../../wheelhouse/%s">%s</a>\n' "${file##*/}" "${file##*/}" >> "$index/ru-fixture-alpha/index.html"
+    done
+}
+
+test_dep_discovery_native_pipenv() {
+    if ! command -v pipenv >/dev/null || ! python3 -I -c 'import tomllib, pip' 2>/dev/null; then
+        skip_test "Pipenv and Python 3.11+ with pip are required for the native resolver fixture"
+        return 0
+    fi
+    local root repo before rc=0 result
+    local VIRTUAL_ENV PIPENV_ACTIVE PIPENV_PYPI_MIRROR PIP_INDEX_URL PIP_EXTRA_INDEX_URL PIP_NO_INDEX PIP_FIND_LINKS
+    local PIP_CONFIG_FILE PIPENV_IGNORE_VIRTUALENVS PIPENV_NOSPIN PIPENV_VENV_IN_PROJECT WORKON_HOME PIPENV_CACHE_DIR
+    root=$(mktemp -d "${TMPDIR:-/tmp}/ru-pipenv-test.XXXXXX") || return 1
+    repo="$root/project"
     unset VIRTUAL_ENV PIPENV_ACTIVE PIPENV_PYPI_MIRROR PIP_INDEX_URL PIP_EXTRA_INDEX_URL PIP_NO_INDEX PIP_FIND_LINKS
     export PIP_CONFIG_FILE=/dev/null PIPENV_IGNORE_VIRTUALENVS=1 PIPENV_NOSPIN=1
     export PIPENV_VENV_IN_PROJECT=0 WORKON_HOME="$root/envs" PIPENV_CACHE_DIR="$root/cache"
-    mkdir "$root/seed" && cp "$repo/Pipfile" "$root/seed/Pipfile" || return 1
-    "$py" -m venv --without-pip "$root/seed/.venv" || return 1
-    (cd "$root/seed" && PIPENV_VENV_IN_PROJECT=1 pipenv lock --dev) > "$root/lock.log" 2>&1 || { cat "$root/lock.log" >&2; return 1; }
-    cp "$root/seed/Pipfile.lock" "$repo/Pipfile.lock" || return 1
+    tx_pipenv_seed_lock "$root" "$repo" || return 1
+    git -C "$repo" init -q || return 1
     git -C "$repo" add Pipfile Pipfile.lock || return 1
     git -C "$repo" -c user.name=fixture -c user.email=fixture@example.invalid commit -qm baseline || return 1
     before=$(git -C "$repo" write-tree) || return 1
     CI=true RU_CHECK_UPDATES=false "$TX_PROJECT_DIR/ru" dep-update "--repo=$repo" --dry-run --json > "$root/current.json" || return 1
     tx_json_assert "$(cat "$root/current.json")" '.data.skipped==1 and .data.failed==0' 'Fresh native resolution confirms the recorded project is current'
-    for file in "$root"/wheelhouse/*alpha-1.1.0* "$root"/wheelhouse/*alpha-2.0.0*; do
-        printf '<a href="../../wheelhouse/%s">%s</a>\n' "${file##*/}" "${file##*/}" >> "$index/ru-fixture-alpha/index.html"
-    done
+    tx_pipenv_offer_updates "$root" || return 1
     CI=true RU_CHECK_UPDATES=false "$TX_PROJECT_DIR/ru" dep-update "--repo=$repo" --dry-run --manager=pipenv --json > "$root/outdated.json" || return 1
     result=$(jq -c '.data.results[0].outdated' "$root/outdated.json") || return 1
     tx_json_assert "$result" '.total_outdated==1 and .results[0].outdated==[{name:"ru-fixture-alpha",current:"1.0.0",latest:"1.1.0",category:"default",major_update:false}]' 'Native Pipenv selects the newest compatible direct release from the project source'
-    mkdir "$root/providers" || return 1
-    for name in ntm claude; do
-        printf '#!/usr/bin/env bash\ntouch "%s"\nexit 93\n' "$root/provider-called" > "$root/providers/$name"
-        chmod +x "$root/providers/$name" || return 1
-    done
-    PATH="$root/providers:$PATH" CI=true RU_CHECK_UPDATES=false "$TX_PROJECT_DIR/ru" dep-update "--repo=$repo" --no-push --test-cmd=false --json > "$root/apply.json" || rc=$?
-    assert_not_equals 0 "$rc" 'Applying a preview-only Pipenv resolution fails before promotion'
-    assert_file_not_exists "$root/provider-called" 'Pipenv discovery and refusal launch no agent'
-    tx_json_assert "$(cat "$root/apply.json")" '.data.results[0] | .error_code=="unsupported_update" and .deps_updated==0' 'No verified Pipenv updates are claimed'
-    rc=0
     assert_equals "$before" "$(git -C "$repo" write-tree)" 'Preview leaves the index intact'
     assert_equals "" "$(git -C "$repo" status --porcelain --untracked-files=all)" 'No project lock, environment or manifest is changed'
     printf 'other-package==1.0\n' > "$repo/requirements.txt"
@@ -1364,11 +1363,146 @@ test_dep_discovery_native_pipenv() {
     tx_json_assert "$(cat "$root/mixed.json")" '.data.results[0].scan.results[0].error_code=="unsupported_scan"' 'Competing Python inputs require an explicit workflow'
     mv "$repo/requirements.txt" "$root/competing-requirements.txt" || return 1
     rc=0
-    printf '\n[requires]\npython_version="%s"\n' "$("$py" -c 'import sys; print("%d.%d" % sys.version_info[:2])')" >> "$repo/Pipfile"
+    printf '\n[requires]\npython_version="%s"\n' "$(python3 -I -c 'import sys; print("%d.%d" % sys.version_info[:2])')" >> "$repo/Pipfile"
     CI=true RU_CHECK_UPDATES=false "$TX_PROJECT_DIR/ru" dep-update "--repo=$repo" --dry-run --json > "$root/stale.json" || rc=$?
     assert_not_equals 0 "$rc" 'Stale lock fails the CLI'
     tx_json_assert "$(cat "$root/stale.json")" '.data.failed==1 and .data.results[0].scan.results[0].error_code=="command_failed"' 'A stale Pipfile.lock cannot certify the project as current'
 }
+
+tx_native_pipenv_case() {
+    local seed="$1" mode="$2" root repo before after result expected_error rc=0
+    local TX_ROOT TX_MODE="$mode" PATH="$TX_ORIGINAL_PATH" failures_before=$TF_ASSERTIONS_FAILED
+    local command="python runtime_check.py"
+    local -a publication=()
+    root=$(tx_create_fixture "$mode" '["ru-fixture-alpha"]') || return 1
+    TX_ROOT="$root"; repo="$root/project"; PATH="$root/bin:$TX_ORIGINAL_PATH"
+    export TX_ROOT TX_MODE PATH
+    cp "$seed/project/Pipfile" "$seed/project/Pipfile.lock" "$repo/" || return 1
+    git -C "$repo" rm -q package.json package-lock.json || return 1
+    cat > "$repo/runtime_check.py" <<'PY'
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+
+import ru_fixture_alpha
+import ru_fixture_aux
+import ru_fixture_leaf
+
+root = Path(os.environ["TX_ROOT"])
+versions = [p.__version__ for p in (ru_fixture_alpha, ru_fixture_aux, ru_fixture_leaf)]
+assert versions == ["1.1.0", "0.5.0", "1.0.0"]
+assert Path(sys.prefix).resolve() == Path(os.environ["VIRTUAL_ENV"]).resolve()
+assert Path(sys.prefix).resolve() != (root / "project" / ".venv").resolve()
+head = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
+tree = subprocess.check_output(["git", "rev-parse", "HEAD^{tree}"], text=True).strip()
+(root / "runtime.json").write_text(json.dumps({"head": head, "environment": sys.prefix, "versions": versions}))
+if os.environ["TX_MODE"] == "pipenv-test-failure":
+    raise SystemExit(17)
+(root / "tested").write_text(f"{head} {tree}\n")
+PY
+    git -C "$repo" add Pipfile Pipfile.lock runtime_check.py || return 1
+    git -C "$repo" commit -qm 'Seed locked Pipenv application' || return 1
+    before=$(git -C "$repo" rev-parse HEAD) || return 1
+    git -C "$root/receiver.git" fetch -q "$repo" refs/heads/main:refs/heads/main || return 1
+    git -C "$repo" fetch -q origin || return 1
+    printf '%s\n' '{"results":[{"outdated":[{"name":"ru-fixture-alpha"}]}]}' > "$root/plan.json"
+    case "$mode" in
+        pipenv-collateral)
+            jq '.develop["ru-fixture-aux"].markers="python_version >= \"3\""' \
+                "$seed/seed/Pipfile.lock" > "$root/proposed.lock" || return 1 ;;
+        pipenv-forged-hash)
+            # Keeping the authentic hash would still allow native installation.
+            jq '.default["ru-fixture-alpha"].hashes += [("sha256:" + ("0"*64))]' \
+                "$seed/seed/Pipfile.lock" > "$root/proposed.lock" || return 1 ;;
+        *) cp "$seed/seed/Pipfile.lock" "$root/proposed.lock" || return 1 ;;
+    esac
+    cat > "$root/agent.sh" <<'AGENT'
+#!/usr/bin/env bash
+set -eu
+repo=$(cat "$TX_ROOT/ntm.repo")
+cp "$TX_ROOT/proposed.lock" "$repo/Pipfile.lock"
+git -C "$repo" add Pipfile.lock
+git -C "$repo" commit -qm 'Refresh the selected Pipenv lock entry'
+AGENT
+    [[ "$mode" != pipenv-no-push ]] || publication+=(--no-push)
+    [[ "$mode" != pipenv-push ]] || command="pipenv run python runtime_check.py"
+    CI=true RU_CHECK_UPDATES=false "$TX_PROJECT_DIR/ru" dep-update "--repo=$repo" --manager=pipenv \
+        --agent=codex --timeout=120 "${publication[@]}" "--test-cmd=$command" --json \
+        > "$root/cli.json" 2> "$root/cli.stderr" || rc=$?
+    result=$(jq -ce '.data.results[0]' "$root/cli.json") || return 1
+    after=$(git -C "$repo" rev-parse HEAD) || return 1
+    assert_equals 1 "$(cat "$root/agent.count")" "$mode dispatched exactly one selected dependency"
+    case "$mode" in
+        pipenv-push|pipenv-no-push)
+            assert_equals 0 "$rc" "$mode succeeds through the native CLI"
+            tx_json_assert "$result" '.deps_updated==1 and (.dependencies|length)==1 and
+                (.dependencies[0] | .name=="ru-fixture-alpha" and .status=="updated" and
+                .installed_before_update.actual_version=="1.0.0" and .installed.actual_version=="1.1.0" and
+                .installed_after_tests.actual_version=="1.1.0" and .tests.ran and .tests.ok)' \
+                "$mode binds baseline, candidate and post-test installed versions to one update"
+            assert_success "$mode promoted the authentic native lock bytes" cmp "$seed/seed/Pipfile.lock" "$repo/Pipfile.lock"
+            assert_equals Pipfile.lock "$(git -C "$repo" diff --name-only "$before" "$after")" "$mode changed only the lockfile"
+            assert_equals "$before" "$(git -C "$repo" rev-parse HEAD^)" "$mode retained exactly one candidate commit"
+            assert_equals "$after" "$(jq -r .head "$root/runtime.json")" "$mode promoted the commit exercised by the real Python imports"
+            assert_equals "$(jq -r '.dependencies[0].installed.environment' <<< "$result")" \
+                "$(jq -r .environment "$root/runtime.json")" "$mode ran tests in the host-verified Python environment"
+            ;;
+        *)
+            assert_not_equals 0 "$rc" "$mode returns failure"
+            tx_json_assert "$result" '.status=="failed" and .deps_updated==0 and (.dependencies|length)==1 and .dependencies[0].rollback.status=="isolated"' \
+                "$mode records a failed request without claiming an update"
+            assert_equals "$before" "$after" "$mode preserves the original branch"
+            if [[ "$mode" == pipenv-test-failure ]]; then
+                assert_file_exists "$root/runtime.json" 'The failing test actually imported the requested runtime and development packages'
+                tx_json_assert "$result" '.dependencies[0].tests | .ran and (.ok==false)' 'The receipt records the real test failure'
+            else
+                case "$mode" in
+                    pipenv-collateral) expected_error=unexpected_dependency_change ;;
+                    pipenv-forged-hash) expected_error=native_resolution_mismatch ;;
+                esac
+                assert_equals "$expected_error" "$(jq -r '.dependencies[0].error_code' <<< "$result")" \
+                    "$mode identifies the specific lock mismatch"
+                assert_file_not_exists "$root/runtime.json" "$mode rejects the lock before the test command"
+            fi
+            ;;
+    esac
+    if [[ "$mode" == pipenv-push ]]; then
+        assert_file_exists "$root/received-updates" 'The receiver accepted the tested commit and tree'
+        assert_equals "$after" "$(git -C "$root/receiver.git" rev-parse refs/heads/main)" 'The receiver points at the exact tested commit'
+    else
+        assert_file_not_exists "$root/received-updates" "$mode made no publication attempt"
+        assert_equals "$before" "$(git -C "$root/receiver.git" rev-parse refs/heads/main)" "$mode kept the receiving branch unchanged"
+    fi
+    assert_equals "" "$(git -C "$repo" status --porcelain --untracked-files=all)" "$mode leaves the original worktree clean"
+    [[ "$TF_ASSERTIONS_FAILED" -eq "$failures_before" ]]
+}
+
+test_dep_transaction_native_pipenv() {
+    if ! command -v pipenv >/dev/null || ! python3 -I -c 'import tomllib, pip' 2>/dev/null; then
+        skip_test "Pipenv and Python 3.11+ with pip are required for native transactions"
+        return 0
+    fi
+    local root mode failures=0
+    local VIRTUAL_ENV PIPENV_ACTIVE PIPENV_PYPI_MIRROR PIP_INDEX_URL PIP_EXTRA_INDEX_URL PIP_NO_INDEX PIP_FIND_LINKS
+    local PIP_CONFIG_FILE PIPENV_IGNORE_VIRTUALENVS PIPENV_NOSPIN PIPENV_VENV_IN_PROJECT WORKON_HOME PIPENV_CACHE_DIR
+    root=$(mktemp -d "${TMPDIR:-/tmp}/ru-pipenv-transactions.XXXXXX") || return 1
+    unset VIRTUAL_ENV PIPENV_ACTIVE PIPENV_PYPI_MIRROR PIP_INDEX_URL PIP_EXTRA_INDEX_URL PIP_NO_INDEX PIP_FIND_LINKS
+    export PIP_CONFIG_FILE=/dev/null PIPENV_IGNORE_VIRTUALENVS=1 PIPENV_NOSPIN=1
+    export PIPENV_VENV_IN_PROJECT=0 WORKON_HOME="$root/envs" PIPENV_CACHE_DIR="$root/cache"
+    tx_pipenv_seed_lock "$root" "$root/project" || return 1
+    tx_pipenv_offer_updates "$root" || return 1
+    (cd "$root/seed" && PIPENV_VENV_IN_PROJECT=1 pipenv lock --dev --clear) > "$root/lock.log" 2>&1 || { cat "$root/lock.log" >&2; return 1; }
+    tx_json_assert "$(cat "$root/seed/Pipfile.lock")" '.default["ru-fixture-alpha"].version=="==1.1.0" and
+        .default["ru-fixture-leaf"].version=="==1.0.0" and .develop["ru-fixture-aux"].version=="==0.5.0"' \
+        'The native resolver supplied the compatible target, its extra and the locked development dependency'
+    for mode in pipenv-no-push pipenv-push pipenv-test-failure pipenv-collateral pipenv-forged-hash; do
+        tx_native_pipenv_case "$root" "$mode" || ((failures+=1))
+    done
+    [[ "$failures" -eq 0 ]]
+}
+
 
 tx_native_pip_case() {
     local mode="$1" root repo before result rc=0 command dependency environment after
@@ -1626,6 +1760,7 @@ if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
         run_test test_dep_transaction_native_yarn
         run_test test_dep_transaction_native_pip
         run_test test_dep_discovery_native_pipenv
+        run_test test_dep_transaction_native_pipenv
         run_test test_dep_transaction_python_scope_deadline
     fi
     print_results

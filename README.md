@@ -3241,7 +3241,14 @@ RU resolves a private copy and leaves the project lock and virtual environment
 intact. Results identify direct packages from the default or development
 category. Stale locks and failed resolutions fail the scan. Custom categories,
 non-registry dependencies, competing Python manifests and projects that load a dotenv file require a
-project-specific scan. Applying a Pipenv update is currently manual.
+project-specific scan. A write run supports a single literal registry source with hash-locked wheels.
+RU independently resolves the selected package with Pipenv, then checks that
+only its lock entry changed and the Pipfile is byte-for-byte identical. It
+installs the original and candidate locks in separate private environments
+with pip hash checking, including active runtime and development dependencies.
+Your tests run in the candidate environment. RU checks the installed graph
+again after the tests before promoting the commit. An update that also needs a
+transitive lock change or a source build requires manual application.
 
 For a standalone Python `requirements.txt`, RU reads each `name==version` pin and
 queries the indexes configured for `python3 -m pip`. It compares PEP 440

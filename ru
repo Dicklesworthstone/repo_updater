@@ -1085,7 +1085,7 @@ detect_test_command() {
     if [[ -z "$repo_path" || ! -d "$repo_path" ]]; then
         return 1
     fi
-    case "$requested_manager" in ''|npm|pnpm|yarn|cargo|go|composer|pip) ;; *) return 1 ;; esac
+    case "$requested_manager" in ''|npm|pnpm|yarn|cargo|go|composer|pip|pipenv) ;; *) return 1 ;; esac
 
     # 1. Check package.json scripts.test (npm/node projects)
     if [[ ( -z "$requested_manager" || "$requested_manager" == npm || "$requested_manager" == pnpm || "$requested_manager" == yarn ) && -f "$repo_path/package.json" ]]; then
@@ -1129,7 +1129,7 @@ detect_test_command() {
     fi
 
     # Python dependency tests run in the environment ru owns for this attempt.
-    if [[ "$requested_manager" == pip ]]; then
+    if [[ "$requested_manager" == pip || "$requested_manager" == pipenv ]]; then
         if [[ -f "$repo_path/pytest.ini" || -f "$repo_path/conftest.py" ]] ||
            { [[ -d "$repo_path/tests" ]] && find "$repo_path/tests" -maxdepth 2 -name 'test_*.py' -type f | head -1 | grep -q .; }; then
             echo "python -m pytest"
@@ -2284,6 +2284,14 @@ dep_update_snapshot() {
     name=$(printf '%s\n' "$request" | jq -r '.name') || return 3
     repo=$(cd "$repo" && pwd -P) || { _dep_update_evidence_error "$manager" "$name" invalid_repo "Dependency repository is unavailable"; return 3; }
     case "$manager" in
+        pipenv)
+            if ! state=$(dep_update_pipenv_run "$repo" "${3:-snapshot}" "${dep_update_pipenv_context:-}" "$request"); then
+                _dep_update_evidence_error pipenv "$name" unsupported_update "Could not verify the single direct Pipenv resolution against the bound project"
+                return 3
+            fi
+            printf '%s\n' "$state"
+            return 0
+            ;;
         pnpm) dep_update_pnpm_snapshot "$repo" "$request"; return $? ;;
         yarn) dep_update_yarn_snapshot "$repo" "$request"; return $? ;;
         npm)
@@ -2572,6 +2580,8 @@ dep_update_verify() {
             $before.lock_metadata != $after.lock_metadata or $before.target_source != $after.target_source or
             ($before.direct_versions | del(.[$before.dependency_key])) != ($after.direct_versions | del(.[$after.dependency_key]))
         then result("failed";"unexpected_dependency_change";"Another direct dependency, manifest setting or identity changed")
+        elif $dep.manager == "pipenv" and ($before.native_target == null or $before.native_target != $after.resolution.entry)
+        then result("failed";"native_resolution_mismatch";"The selected entry differs from the independently resolved native Pipenv lock")
         elif normalized($after.actual_version) != normalized($dep.latest)
         then result("failed";"requested_version_not_reached";"The dependency record does not contain the requested version")
         elif normalized($before.actual_version) == normalized($after.actual_version)
@@ -2671,6 +2681,15 @@ dep_update_verify_installed() {
                 _dep_update_evidence_error "$manager" "$name" installed_validation_failed "pnpm rejected the installed target version in its workspace importer"
                 return 3
             fi
+            ;;
+        pipenv)
+            local installed
+            if ! installed=$(run_with_input "$snapshot" dep_update_pipenv_run "$repo" installed "$dep_update_pipenv_context" "$dependency_python_env" "$name"); then
+                _dep_update_evidence_error pipenv "$name" installed_validation_failed "Installed distributions or archive hashes differ from the bound Pipenv lock"
+                return 3
+            fi
+            printf '%s\n' "$installed"
+            return 0
             ;;
         pip)
             local python installed
@@ -3111,20 +3130,11 @@ print(json.dumps({"manager": "pip", "status": "ok", "outdated": rows}))
     esac
 }
 
-# Resolve the original Pipfile in a private project. Pipenv's installed-tree
-# report can miss every dependency on a clean checkout.
-_dep_scan_pipenv() {
-    local repo="$1" result rc=0
-    if ! command -v pipenv >/dev/null || ! command -v python3 >/dev/null; then
-        _dep_scan_error pipenv missing_tool "Pipenv discovery requires pipenv and python3"
-        return 3
-    fi
-    if ! _dep_update_evidence_file "$repo" Pipfile || ! _dep_update_evidence_file "$repo" Pipfile.lock; then
-        _dep_scan_error pipenv unsupported_scan "Pipenv discovery requires a regular tracked Pipfile and Pipfile.lock"
-        return 3
-    fi
-    result=$(python3 -I -c '
+dep_update_pipenv_code() {
+    cat <<'PY'
+import hashlib
 import json
+import shutil
 import os
 from pathlib import Path
 import re
@@ -3191,6 +3201,170 @@ def versions(lock, direct):
         selected[name] = version
     return selected
 
+def digest(value):
+    return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+def unique_keys(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            reject("Duplicate JSON key in lock: " + key)
+        result[key] = value
+    return result
+
+def read_lock(data):
+    return json.loads(data, object_pairs_hook=unique_keys)
+
+def isolated_env():
+    # The Pipfile is the sole package source. Ambient find-links and extra
+    # indexes must not supply artifacts in either resolution or installation.
+    env = {k: v for k, v in os.environ.items()
+           if not k.startswith(("PIP_", "PIPENV_", "PYTHON")) and k != "VIRTUAL_ENV"}
+    env.update(PIP_CONFIG_FILE=os.devnull, PIP_DISABLE_PIP_VERSION_CHECK="1", PYTHONNOUSERSITE="1")
+    return env
+
+def source(settings):
+    sources = settings["source"]
+    if len(sources) != 1 or set(sources[0]) != {"name", "url", "verify_ssl"}:
+        reject("Locked updates require one explicit Pipfile package index")
+    registry = sources[0]
+    url = urlsplit(registry["url"])
+    if (not isinstance(registry["verify_ssl"], bool) or not registry["name"] or
+            any(c.isspace() or c == "$" for c in registry["url"]) or url.username or url.password or url.fragment or url.query):
+        reject("Expected a literal registry URL without substitution or embedded credentials")
+    for group in ("packages", "dev-packages"):
+        for key, spec in settings.get(group, {}).items():
+            if isinstance(spec, dict) and spec.get("index", registry["name"]) != registry["name"]:
+                reject("Unknown registry for " + key)
+    return registry
+
+def context(settings, manifest):
+    from importlib.metadata import version
+    registry = source(settings)
+    pip_version = version("pip")
+    if Version(pip_version) < Version("23"):
+        reject("Locked Pipenv updates require pip 23+ for installation and inspection reports")
+    interpreter = {"python": sys.executable, "version": sys.version, "prefix": str(Path(sys.prefix).resolve()),
+                   "pip": pip_version, "pipenv": str(Path(shutil.which("pipenv")).resolve()), "platform": sys.platform}
+    return dict(interpreter, manager="pipenv", manifest_sha256=hashlib.sha256(manifest).hexdigest(),
+                source_configuration_sha256=digest([registry, interpreter]))
+
+def checked_graph(settings, lock, direct):
+    registry = source(settings)
+    if set(lock) != {"_meta", "default", "develop"} or lock["_meta"]["sources"] != [registry]:
+        reject("Pipfile.lock source or categories do not match the Pipfile")
+    versions(lock, direct)
+    graph = {}
+    for category in ("default", "develop"):
+        for name, entry in lock[category].items():
+            if (not re.fullmatch(r"[a-z0-9]+(?:-[a-z0-9]+)*", name) or
+                    set(entry) - {"version", "hashes", "markers", "index", "extras"} or
+                    entry.get("index", registry["name"]) != registry["name"] or
+                    not entry["version"].startswith("==") or not isinstance(entry["hashes"], list) or
+                    not entry["hashes"] or not all(re.fullmatch("sha256:[0-9a-f]{64}", h) for h in entry["hashes"])):
+                reject("Expected an exact hash-locked registry requirement for " + name)
+            version = Version(entry["version"][2:])
+            extras = entry.get("extras", [])
+            if not isinstance(extras, list) or not all(re.fullmatch("[a-zA-Z0-9][a-zA-Z0-9._-]*", x) for x in extras):
+                reject("Invalid locked extras for " + name)
+            if "markers" in entry and not Marker(entry["markers"]).evaluate({"extra": ""}):
+                continue
+            resolved = {"version": str(version), "hashes": sorted(set(entry["hashes"])), "extras": sorted(set(extras))}
+            if name in graph and graph[name] != resolved:
+                reject("Conflicting active lock entries for " + name)
+            graph[name] = resolved
+    for group, category in (("packages", "default"), ("dev-packages", "develop")):
+        for key, declared in settings.get(group, {}).items():
+            name = canonicalize_name(key)
+            if name not in direct or direct[name][0] != category:
+                continue
+            entry = lock[category][name]
+            if name not in graph or ("markers" in entry and not Marker(entry["markers"]).evaluate({"extra": ""})):
+                reject("Missing active lock record for " + name)
+            if isinstance(declared, dict):
+                extras = declared.get("extras", [])
+                if not isinstance(extras, list) or not all(re.fullmatch("[a-zA-Z0-9][a-zA-Z0-9._-]*", x) for x in extras):
+                    reject("Invalid requested extras for " + name)
+                graph[name]["extras"] = sorted(set(graph[name]["extras"]).union(extras))
+    return graph
+
+def resolve(manifest, locked, write):
+    with tempfile.TemporaryDirectory(prefix="ru-pipenv-") as directory:
+        project = Path(directory)
+        (project / "Pipfile").write_bytes(manifest)
+        lock = project / "Pipfile.lock"
+        lock.write_bytes(locked)
+        env = isolated_env() if write else os.environ.copy()
+        env.update(PIPENV_PIPFILE=str(project / "Pipfile"), PIPENV_VENV_IN_PROJECT="1",
+                   PIPENV_IGNORE_VIRTUALENVS="1", PIPENV_DONT_LOAD_ENV="1", PIPENV_NOSPIN="1",
+                   PIPENV_DONT_USE_PYENV="1", PIPENV_DONT_USE_ASDF="1", PIPENV_PYTHON=sys.executable,
+                   WORKON_HOME=str(project / "environments"))
+        for key in ("VIRTUAL_ENV", "PIPENV_ACTIVE", "PIPENV_CUSTOM_VENV_NAME"):
+            env.pop(key, None)
+        subprocess.run(["pipenv", "verify"], cwd=project, env=env, check=True, stdout=sys.stderr)
+        lock.unlink()
+        venv.EnvBuilder(with_pip=False, symlinks=True).create(project / ".venv")
+        subprocess.run(["pipenv", "lock", "--dev"], cwd=project, env=env, check=True, stdout=sys.stderr)
+        if (project / "Pipfile").read_bytes() != manifest:
+            reject("Pipenv changed the copied manifest during resolution")
+        return read_lock(lock.read_bytes())
+
+def install_or_inspect(mode, settings, graph, directory, name, binding):
+    if directory.is_symlink():
+        reject("Expected an owned Python environment")
+    env = isolated_env()
+    pip = [sys.executable, "-I", "-m", "pip", "--python", str(directory), "--no-input"]
+    report_path = directory / "ru-install-report.json"
+    if mode == "install":
+        if os.path.lexists(directory):
+            reject("The Pipenv install directory must be newly owned")
+        venv.EnvBuilder(with_pip=False, symlinks=False).create(directory)
+        requirements = directory / "ru-requirements.txt"
+        lines = []
+        for package, spec in sorted(graph.items()):
+            extras = "[" + ",".join(spec["extras"]) + "]" if spec["extras"] else ""
+            hashes = " ".join("--hash=" + value for value in spec["hashes"])
+            lines.append(package + extras + "==" + spec["version"] + " " + hashes)
+        requirements.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        registry = source(settings)
+        args = ["--index-url", registry["url"]]
+        if not registry["verify_ssl"] and urlsplit(registry["url"]).hostname:
+            args += ["--trusted-host", urlsplit(registry["url"]).hostname]
+        subprocess.run(pip + ["install", "--no-cache-dir", "--require-hashes", "--only-binary=:all:",
+            "--report", str(report_path), "-r", str(requirements), *args], env=env, check=True)
+        return
+    if not (directory / "pyvenv.cfg").is_file():
+        reject("The private Python environment is unavailable")
+    subprocess.run(pip + ["check"], env=env, check=True, stdout=sys.stderr)
+    report = json.loads(report_path.read_bytes())
+    installed = json.loads(subprocess.check_output(pip + ["inspect", "--local"], env=env))
+    if report["version"] != "1" or installed["version"] != "1":
+        reject("Unsupported pip install or inspection report")
+    actual = {}
+    for item in installed["installed"]:
+        key = canonicalize_name(item["metadata"]["name"])
+        location = Path(item["metadata_location"]).resolve()
+        if key in actual or not location.is_relative_to(directory.resolve()):
+            reject("Distribution outside the private installed graph: " + key)
+        actual[key] = str(Version(item["metadata"]["version"]))
+    resolved = {}
+    for item in report["install"]:
+        key = canonicalize_name(item["metadata"]["name"])
+        version = str(Version(item["metadata"]["version"]))
+        archive_hash = item["download_info"]["archive_info"]["hashes"]["sha256"]
+        if (key in resolved or item["is_direct"] or version != graph[key]["version"] or
+                "sha256:" + archive_hash not in graph[key]["hashes"]):
+            reject("Installation report disagrees with the locked archive for " + key)
+        resolved[key] = {"version": version, "sha256": archive_hash}
+    if set(resolved) != set(graph) or actual != {k: v["version"] for k, v in graph.items()}:
+        reject("Installed distributions differ from the full active locked graph")
+    print(json.dumps({"status": "success", "manager": "pipenv", "name": name,
+        "actual_version": actual[name], "installed": True, "environment": str(directory),
+        "python_executable": str(directory / "bin" / "python"), "resolved_packages": resolved,
+        "version_evidence": "hash-locked-pip-install-report-and-installed-metadata",
+        "source_configuration_sha256": binding["source_configuration_sha256"]}))
+
+
 try:
     root = Path(sys.argv[1]).resolve()
     for filename in ("requirements.txt", "requirements.in", "setup.py", "setup.cfg", "poetry.lock", "uv.lock", "pylock.toml"):
@@ -3203,53 +3377,106 @@ try:
         data = tomllib.loads(metadata.read_text(encoding="utf-8"))
         if set(data) - {"tool"} or set(data.get("tool", {})) - {"pytest", "ruff", "black", "mypy", "isort", "coverage"}:
             reject("Competing project metadata requires a project-specific scan")
-    if (root / ".env").exists() or os.environ.get("PIPENV_DOTENV_LOCATION"):
+    if os.path.lexists(root / ".env") or os.environ.get("PIPENV_DOTENV_LOCATION"):
         reject("Export the project settings explicitly for a scan without a dotenv file")
-    if (root / ".venv").exists() and (root / ".venv").resolve() != Path(sys.prefix).resolve():
+    if os.path.lexists(root / ".venv") and (root / ".venv").resolve() != Path(sys.prefix).resolve():
         reject("Activate the project interpreter before scanning its Pipfile")
     manifest = (root / "Pipfile").read_bytes()
     locked = (root / "Pipfile.lock").read_bytes()
-    direct = direct_packages(tomllib.loads(manifest.decode("utf-8")))
-    before = versions(json.loads(locked), direct)
-    with tempfile.TemporaryDirectory(prefix="ru-pipenv-") as directory:
-        project = Path(directory)
-        (project / "Pipfile").write_bytes(manifest)
-        lock = project / "Pipfile.lock"
-        lock.write_bytes(locked)
-        env = dict(os.environ, PIPENV_PIPFILE=str(project / "Pipfile"), PIPENV_VENV_IN_PROJECT="1",
-                   PIPENV_IGNORE_VIRTUALENVS="1", PIPENV_DONT_LOAD_ENV="1", PIPENV_NOSPIN="1",
-                   PIPENV_DONT_USE_PYENV="1", PIPENV_DONT_USE_ASDF="1",
-                   WORKON_HOME=str(project / "environments"))
-        for key in ("VIRTUAL_ENV", "PIPENV_ACTIVE", "PIPENV_CUSTOM_VENV_NAME"):
-            env.pop(key, None)
-        def pipenv(*args):
-            subprocess.run(["pipenv", *args], cwd=project, env=env, check=True, stdout=sys.stderr)
-        pipenv("verify")
-        lock.rename(project / "baseline.lock")
-        # Lock resolution uses the native resolver. It only needs a private
-        # interpreter, not installed project packages or a seeded copy of pip.
-        venv.EnvBuilder(with_pip=False, symlinks=True).create(project / ".venv")
-        pipenv("lock", "--dev")
-        after = versions(json.loads(lock.read_bytes()), direct)
-        if (project / "Pipfile").read_bytes() != manifest:
-            reject("Pipenv changed the copied manifest during discovery")
+    mode = sys.argv[2]
+    settings = tomllib.loads(manifest.decode("utf-8"))
+    direct = direct_packages(settings)
+    lock = read_lock(locked)
+    before = versions(lock, direct)
+    if mode == "scan":
+        after = versions(resolve(manifest, locked, False), direct)
+        rows = []
+        for name, old in before.items():
+            new = after[name]
+            if new < old:
+                reject("Fresh resolution would downgrade " + name)
+            if new > old:
+                rows.append({"name": name, "current": str(old), "latest": str(new), "category": direct[name][0],
+                             "major_update": (old.epoch, old.release[0]) != (new.epoch, new.release[0])})
+        print(json.dumps({"manager": "pipenv", "status": "ok", "outdated": rows}))
+    else:
+        binding = context(settings, manifest)
+        graph = checked_graph(settings, lock, direct)
+        if mode == "context":
+            with open(sys.argv[3], "x", encoding="utf-8") as destination:
+                os.chmod(destination.name, 0o600)
+                json.dump(dict(binding, repo=str(root)), destination)
+        else:
+            bound = json.loads(Path(sys.argv[3]).read_bytes())
+            bound.pop("repo")
+            if binding != bound:
+                reject("Pipenv source, interpreter or Pipfile changed since admission")
+            if mode in ("baseline", "snapshot"):
+                request = json.loads(sys.argv[4])
+                name = request["name"]
+                category, allowed = direct[name]
+                if category != request["category"] or sum(name in lock[c] for c in ("default", "develop")) != 1:
+                    reject("The requested package must have one active direct lock entry")
+                selected = lock[category][name]
+                stable = {**lock, category: {k: v for k, v in lock[category].items() if k != name}}
+                state = {"status": "success", "manager": "pipenv", "name": name, "dependency_key": name,
+                    "manifest_path": "Pipfile", "lockfile_path": "Pipfile.lock", "files": ["Pipfile.lock"],
+                    "file_hashes": {"Pipfile": binding["manifest_sha256"], "Pipfile.lock": hashlib.sha256(locked).hexdigest()},
+                    "actual_version": str(before[name]), "target_requirements": {category: str(allowed)},
+                    "stable_manifest": binding["manifest_sha256"], "direct_versions": {k: str(v) for k,v in before.items()},
+                    "target_source": binding["source_configuration_sha256"], "lock_metadata": digest(stable),
+                    "resolution": {"entry": selected, "lock_sha256": digest(lock)}}
+                if mode == "baseline":
+                    native = resolve(manifest, locked, True)
+                    checked_graph(settings, native, direct)
+                    state["native_target"] = native[category][name]
+                    if str(Version(state["native_target"]["version"][2:])) != request["latest"]:
+                        reject("Fresh native Pipenv resolution differs from the selected update")
+                print(json.dumps(state))
+            elif mode in ("install", "installed"):
+                name = sys.argv[5] if mode == "installed" else None
+                if mode == "installed" and json.load(sys.stdin)["resolution"]["lock_sha256"] != digest(lock):
+                    reject("Pipfile.lock changed after verification")
+                install_or_inspect(mode, settings, graph, Path(sys.argv[4]).absolute(), name, binding)
+            elif mode != "scope":
+                reject("Unknown Pipenv transaction operation")
     if (root / "Pipfile").read_bytes() != manifest or (root / "Pipfile.lock").read_bytes() != locked:
-        reject("Pipenv inputs changed during discovery")
-    rows = []
-    for name, old in before.items():
-        new = after[name]
-        if new < old:
-            reject("Fresh resolution would downgrade " + name)
-        if new > old:
-            rows.append({"name": name, "current": str(old), "latest": str(new), "category": direct[name][0],
-                         "major_update": (old.epoch, old.release[0]) != (new.epoch, new.release[0])})
-    print(json.dumps({"manager": "pipenv", "status": "ok", "outdated": rows}))
+        reject("Pipenv inputs changed during inspection")
+
 except subprocess.CalledProcessError:
     sys.exit(5)
 except (ValueError, KeyError, OSError, TypeError, AttributeError) as error:
-    print("Pipenv discovery: " + str(error), file=sys.stderr)
+    print("Pipenv validation: " + str(error), file=sys.stderr)
     sys.exit(4)
-' "$repo") || rc=$?
+PY
+}
+
+dep_update_pipenv_run() {
+    local repo="$1" mode="$2" python
+    shift 2
+    repo=$(cd "$repo" && pwd -P) || return 4
+    _dep_update_evidence_file "$repo" Pipfile && _dep_update_evidence_file "$repo" Pipfile.lock || return 4
+    if [[ -n "${dep_update_pipenv_context:-}" && "$mode" != context && "$mode" != scan ]]; then
+        python=$(jq -er '.python' "$dep_update_pipenv_context") || return 4
+    else
+        python=$(command -v python3) || return 2
+    fi
+    (cd "$repo" && "$python" -I -c "$(dep_update_pipenv_code)" "$repo" "$mode" "$@")
+}
+
+# Resolve the original Pipfile in a private project. Pipenv's installed-tree
+# report can miss every dependency on a clean checkout.
+_dep_scan_pipenv() {
+    local repo="$1" result rc=0
+    if ! command -v pipenv >/dev/null || ! command -v python3 >/dev/null; then
+        _dep_scan_error pipenv missing_tool "Pipenv discovery requires pipenv and python3"
+        return 3
+    fi
+    if ! _dep_update_evidence_file "$repo" Pipfile || ! _dep_update_evidence_file "$repo" Pipfile.lock; then
+        _dep_scan_error pipenv unsupported_scan "Pipenv discovery requires a regular tracked Pipfile and Pipfile.lock"
+        return 3
+    fi
+    result=$(dep_update_pipenv_run "$repo" scan) || rc=$?
     case "$rc" in
         0) printf '%s\n' "$result" ;;
         2) _dep_scan_error pipenv missing_tool "Pipenv discovery requires Python 3.11+ with pip" ;;
@@ -4690,6 +4917,7 @@ run_ai_session_workflow() {
     local transport=failed transport_exit=2 status=failed result_exit=2 error='spawn failed' cleanup_status=not_started cleanup_exit=0
     local dependency_request="${session_dependency_request:-null}" dependency_before=null dependency_json=null dependency_exit=0
     local dep_update_python_context="${dep_update_python_context:-}" dependency_python_env=""
+    local dep_update_pipenv_context="${dep_update_pipenv_context:-}" pipenv_baseline_install=null
     local selected_head ownership_common ownership_common_id ownership_json ownership_worker_pid="${BASHPID:-$$}"
     printf 'preflight\n' > "$artifact_dir/phase"
     if [[ "$dependency_request" != null ]] && ! git_routing_environment_safe; then
@@ -4734,9 +4962,15 @@ run_ai_session_workflow() {
                 dep_update_pip_context "$repo_path" "$dep_update_python_context" || return 1
             fi
             dependency_python_env="$artifact_dir/python-environment"
+        elif run_with_input "$dependency_request" jq -e '(.validation_managers // [.manager]) | index("pipenv") != null' >/dev/null; then
+            if [[ -z "$dep_update_pipenv_context" ]]; then
+                dep_update_pipenv_context="$artifact_dir/pipenv-context.json"
+                dep_update_pipenv_run "$repo_path" context "$dep_update_pipenv_context" || return 1
+            fi
+            dependency_python_env="$artifact_dir/python-environment"
         fi
         dep_update_repo_matches "$repo_path" "$before_head" "$before_ref" || return 2
-        dependency_before=$(dep_update_snapshot "$repo_path" "$dependency_request") || dependency_exit=$?
+        dependency_before=$(dep_update_snapshot "$repo_path" "$dependency_request" baseline) || dependency_exit=$?
         printf '%s\n' "$dependency_before" > "$artifact_dir/dependency-before.json" || return 2
         if [[ "$dependency_exit" -ne 0 ]]; then
             printf '%s\n' "$dependency_before" > "$artifact_dir/dependency.json" || return 2
@@ -4753,6 +4987,16 @@ run_ai_session_workflow() {
             run_with_input "$dependency_before" jq -c --argjson request "$dependency_request" \
                 '. + {status:"unverified",error_code:"stale_dependency_plan",before_version:.actual_version,requested_version:$request.latest,error:"The authoritative dependency baseline changed since discovery"}' > "$artifact_dir/dependency.json" || return 2
             return 1
+        fi
+        if [[ -n "$dep_update_pipenv_context" ]] && run_with_input "$dependency_request" jq -e '.manager == "pipenv"' >/dev/null; then
+            local baseline_env="$artifact_dir/python-baseline" pipenv_name
+            pipenv_name=$(run_with_input "$dependency_request" jq -er '.name') || return 2
+            if ! dep_update_pipenv_run "$repo_path" install "$dep_update_pipenv_context" "$baseline_env" > "$artifact_dir/pipenv-baseline-install.log" 2>&1 ||
+               ! pipenv_baseline_install=$(run_with_input "$dependency_before" dep_update_pipenv_run "$repo_path" installed "$dep_update_pipenv_context" "$baseline_env" "$pipenv_name"); then
+                _dep_update_evidence_error pipenv "$pipenv_name" baseline_install_failed "Could not materialize and verify the original hash-locked environment" > "$artifact_dir/dependency.json"
+                return 1
+            fi
+            printf '%s\n' "$pipenv_baseline_install" > "$artifact_dir/dependency-installed-before-update.json" || return 2
         fi
         dep_update_repo_matches "$repo_path" "$before_head" "$before_ref" || return 2
     fi
@@ -4869,8 +5113,9 @@ run_ai_session_workflow() {
                         dependency_json=$(printf '%s\n' "$dependency_json" "$installed_result" | jq -cn 'input as $dependency | input as $installed |
                             $dependency + {status:"unverified",error_code:"installed_version_unverified",error:"Installed package does not prove the requested version",installed:$installed}') || return 2
                     else
-                        dependency_json=$(printf '%s\n' "$dependency_json" "$installed_result" | jq -cn 'input as $dependency | input as $installed | $dependency + {installed:$installed} |
-                                if $installed.manager == "pip" then . + {version_evidence:$installed.version_evidence,
+                        dependency_json=$(printf '%s\n' "$dependency_json" "$installed_result" "$pipenv_baseline_install" | jq -cn 'input as $dependency | input as $installed | input as $baseline |
+                                $dependency + {installed:$installed} + (if $baseline != null then {installed_before_update:$baseline} else {} end) |
+                                if $installed.manager == "pip" or $installed.manager == "pipenv" then . + {version_evidence:$installed.version_evidence,
                                     resolution_after:$installed.resolved_packages,validation_environment:$installed.environment} else . end') || return 2
                     fi
                 fi
@@ -4882,6 +5127,14 @@ run_ai_session_workflow() {
                 local PATH="$dependency_python_env/bin:$PATH" VIRTUAL_ENV="$dependency_python_env"
                 local PYTHONNOUSERSITE=1 PYTHONHOME="" PYTHONPATH=""
                 export PATH VIRTUAL_ENV PYTHONNOUSERSITE PYTHONHOME PYTHONPATH
+                if [[ -n "$dep_update_pipenv_context" ]]; then
+                    # Pipenv normally ignores VIRTUAL_ENV when invoked inside
+                    # another pipenv shell or with IGNORE_VIRTUALENVS enabled.
+                    local PIPENV_ACTIVE PIPENV_CUSTOM_VENV_NAME PIPENV_PYTHON="$dependency_python_env/bin/python"
+                    local PIPENV_PIPFILE="$repo_path/Pipfile" PIPENV_IGNORE_VIRTUALENVS=0 PIPENV_VENV_IN_PROJECT=0 PIPENV_DONT_LOAD_ENV=1
+                    unset PIPENV_ACTIVE PIPENV_CUSTOM_VENV_NAME
+                    export PIPENV_PYTHON PIPENV_PIPFILE PIPENV_IGNORE_VIRTUALENVS PIPENV_VENV_IN_PROJECT PIPENV_DONT_LOAD_ENV
+                fi
             fi
             printf 'tests\n' > "$artifact_dir/phase"
             tests_json=$(verify_ai_session_tests "$repo_path" "$session_test_command" "$timeout_seconds" "$artifact_dir" "$work_json") || tests_exit=$?
@@ -5908,6 +6161,9 @@ dep_update_repo_matches() {
             (cd "$path" && "$python" -I -c "$(dep_update_pip_code)" scope "$path" "$dep_update_python_context") || return 1
         fi
     fi
+    if [[ -n "${dep_update_pipenv_context:-}" ]]; then
+        dep_update_pipenv_run "$path" scope "$dep_update_pipenv_context" || return 1
+    fi
     if [[ "$expected_npm_lock" == yarn.lock ]]; then
         [[ "$inspection_deadline" =~ ^[0-9]+$ && -d "$inspection_dir" ]] || return 1
         run_inherited_ai_deadline "$inspection_deadline" "$inspection_dir/yarn-layout.json" "$inspection_dir/yarn-layout.stderr" \
@@ -5958,6 +6214,12 @@ dep_update_install_command() {
             cargo) command='cargo fetch --locked' ;;
             go) command='go mod download' ;;
             composer) command='composer install --no-interaction --no-scripts --no-plugins --no-progress' ;;
+            pipenv)
+                [[ -n "${dep_update_pipenv_context:-}" && -n "${dependency_python_env:-}" && -n "${2:-}" ]] || return 1
+                python=$(jq -er '.python' "$dep_update_pipenv_context") || return 1
+                printf -v command '%q -I -c %q %q install %q %q' "$python" "$(dep_update_pipenv_code)" \
+                    "$2" "$dep_update_pipenv_context" "$dependency_python_env"
+                ;;
             pip)
                 [[ -n "${dep_update_python_context:-}" && -n "${dependency_python_env:-}" && -n "${2:-}" ]] || return 1
                 python=$(jq -er '.python' "$dep_update_python_context") || return 1
@@ -6199,7 +6461,7 @@ run_dep_update_transactions() {
     local started=$SECONDS deadline count requests evidence head ref initial_head common lock lock_cleanup target=null npm_lock=""
     local status=success result_exit=0 publication=not_requested error="" error_code=repository_preflight_failed records='[]' updated_count=0
     local request ordinal=0 attempt candidate_repo prompt single_plan session session_exit remaining candidate record dep_status operation_exit
-    local dep_update_python_context="" dep_update_yarn_context=""
+    local dep_update_python_context="" dep_update_pipenv_context="" dep_update_yarn_context=""
     if [[ ! "$timeout_seconds" =~ ^[1-9][0-9]*$ || ${#timeout_seconds} -gt 5 || "$timeout_seconds" -gt 86400 ||
           ! "$max_attempts" =~ ^[1-9][0-9]*$ || ${#max_attempts} -gt 3 || "$max_attempts" -gt 100 ||
           ! "$test_command" =~ [^[:space:]] || ( "$no_push" != true && "$no_push" != false ) ]]; then
@@ -6333,6 +6595,17 @@ run_dep_update_transactions() {
             if [[ "$operation_exit" -eq 124 ]]; then status=timeout; error_code=deadline_expired; fi
         fi
     fi
+    if [[ -z "$error" ]] && run_with_input "$requests" jq -e 'any(.[]; .manager == "pipenv")' >/dev/null; then
+        dep_update_pipenv_context="$evidence/pipenv-context.json"
+        operation_exit=0
+        run_inherited_ai_deadline "$deadline" "$evidence/pipenv-context.stdout" "$evidence/pipenv-context.stderr" \
+            dep_update_pipenv_run "$repo" context "$dep_update_pipenv_context" || operation_exit=$?
+        if [[ "$operation_exit" -ne 0 ]]; then
+            error='Pipenv validation requires a tracked single-source lock, hashed registry distributions and the selected project interpreter'
+            error_code=unsupported_update
+            if [[ "$operation_exit" -eq 124 ]]; then status=timeout; error_code=deadline_expired; fi
+        fi
+    fi
     if [[ -z "$error" && "$no_push" == false ]] && ! target=$(get_commit_publication_target "$repo"); then
         error='Requested publication has no valid destination'
     fi
@@ -6376,6 +6649,9 @@ run_dep_update_transactions() {
             single_plan=$(jq -cn --argjson request "$request" \
                 '{status:"ok",failed_managers:0,total_outdated:1,results:[{manager:$request.manager,status:"ok",outdated:[$request]}]}') || return 2
             prompt=$(generate_depupdate_prompt_combined "$candidate_repo" "$single_plan" "$test_command" "--max-attempts=$max_attempts") || return 2
+            if run_with_input "$request" jq -e '.manager == "pipenv"' >/dev/null; then
+                prompt+=$'\nFor Pipenv, preserve the Pipfile byte-for-byte and every other lock entry. Apply only the selected entry from the native Pipenv resolution. Leave collateral lock changes for a separate update.'
+            fi
             printf '%s\n\n%s\n' "$prompt" \
                 'This session owns exactly the single dependency listed above. Change only its manifest/lockfile requirements and necessary transitive lock entries. Do not change test commands, source files, other direct dependencies, Git configuration, branches, or publish anything. ru installs the locked packages, independently tests the candidate and retains one verified commit. Leave unsupported migrations for manual review.' > "$attempt/prompt.txt" || return 2
             remaining=$((deadline - SECONDS))
@@ -6880,14 +7156,6 @@ cmd_dep_update() {
             continue
         fi
 
-        if run_with_input "$outdated_json" jq -e 'any(.results[]; .manager == "pipenv" and (.outdated | length) > 0)' >/dev/null; then
-            ((failed++))
-            log_error "Pipenv updates require manual application; the resolved preview is available with --dry-run"
-            results+=("$(run_with_input "$outdated_json" jq -c --arg repo "$repo_path" \
-                '{repo:$repo,status:"failed",error_code:"unsupported_update",deps_updated:0,
-                  error:"Automatic Pipenv lock promotion is unavailable",outdated:.}')")
-            continue
-        fi
         # Detect or use custom test command
         local test_cmd="" test_detection_rc=0
         if [[ "$custom_test_cmd_set" == true ]]; then
