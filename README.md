@@ -2777,7 +2777,10 @@ outcome completes a repository; failed, skipped, or missing outcomes remain pend
 The summary shows the latest outcome while the journal retains earlier attempts.
 An unfinished run requires an explicit `--resume` or `--restart` before a new
 execution can begin. Restart archives the previous journal and checkpoint, then
-starts a fresh run with no inherited completion markers.
+starts a fresh run with no inherited completion markers. Before restarting, ru
+reads every configured list and inspects the selected local checkouts. If a list
+is unreadable, a specification is invalid, or Git cannot inspect a selected
+checkout, the existing checkpoint and journal stay available for recovery.
 
 Interrupts stop new phases and keep the instance lock until in-flight workers
 finish. Checkpoints are saved for ordinary failures as well as interruptions.

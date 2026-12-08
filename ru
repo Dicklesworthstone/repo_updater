@@ -588,11 +588,13 @@ ensure_dir() {
 
 # Check if repo has uncommitted changes (staged, unstaged, or untracked)
 # Usage: has_uncommitted_changes /path/to/repo
-# Returns: 0 if dirty (has changes), 1 if clean
+# Returns: 0 if dirty, 1 if clean or no path supplied, 2 on inspection failure
 has_uncommitted_changes() {
-    local repo_path="${1:-}"
-    [[ -z "$repo_path" ]] && return 1
-    repo_is_dirty "$repo_path"
+    local repo_path="${1:-}" changes
+    [[ -n "$repo_path" ]] || return 1
+    changes=$(GIT_OPTIONAL_LOCKS=0 git -c core.fsmonitor=false -C "$repo_path" status \
+        --porcelain=v1 --untracked-files=normal --ignore-submodules=none) || return 2
+    [[ -n "$changes" ]]
 }
 
 # Convert repo spec (owner/repo[@branch]) to local filesystem path
@@ -621,27 +623,12 @@ repo_spec_to_path() {
 # Usage: load_all_repos array_name
 # Populates the named array with repo specs
 load_all_repos() {
-    # shellcheck disable=SC2178  # repos_ref is a nameref to caller's array
-    local -n repos_ref=$1
-    repos_ref=()
-
-    local config_dir="${RU_CONFIG_DIR:-${XDG_CONFIG_HOME:-$HOME/.config}/ru}"
-    local repos_d="${config_dir}/repos.d"
-
-    # Load from each file in repos.d
-    if [[ -d "$repos_d" ]]; then
-        local file
-        for file in "$repos_d"/*.txt; do
-            [[ -f "$file" ]] || continue
-            local line
-            while IFS= read -r line || [[ -n "$line" ]]; do
-                # Skip comments and empty lines
-                [[ "$line" =~ ^[[:space:]]*# ]] && continue
-                [[ -z "${line// }" ]] && continue
-                repos_ref+=("$line")
-            done < "$file"
-        done
+    local RU_CONFIG_DIR="${RU_CONFIG_DIR:-${XDG_CONFIG_HOME:-$HOME/.config}/ru}"
+    if [[ ! -e "$RU_CONFIG_DIR/repos.d" && ! -L "$RU_CONFIG_DIR/repos.d" ]]; then
+        _set_out_array "$1"
+        return $?
     fi
+    load_configured_repo_specs "$1"
 }
 
 # Strip ANSI escape codes from input (useful for parsing pane output)
@@ -36289,7 +36276,11 @@ cmd_agent_sweep() {
             return 5
         fi
         log_verbose "Loading configured repositories..."
-        load_all_repos repos
+        if ! load_all_repos repos; then
+            log_error "Cannot read all configured repository lists in $RU_CONFIG_DIR/repos.d"
+            release_lock
+            return 3
+        fi
         log_debug "Loaded ${#repos[@]} configured repositories"
     fi
 
@@ -36304,17 +36295,27 @@ cmd_agent_sweep() {
     local -a dirty_repos=()
     local repo_spec repo_path
     for repo_spec in "${repos[@]}"; do
-        repo_path=$(repo_spec_to_path "$repo_spec")
         if [[ "$resume" == true ]]; then
             is_sweep_repo_completed "$repo_spec" || dirty_repos+=("$repo_spec")
-        elif [[ -d "$repo_path" ]] && has_uncommitted_changes "$repo_path"; then
-            # A glob matches the repo name, owner/repo, spec or local path;
-            # plain text matches anywhere in the spec.
-            if repo_matches_filter "$repos_filter" "$repo_spec" "$(get_repo_name "$repo_spec")" \
+            continue
+        fi
+        if ! repo_path=$(repo_spec_to_path "$repo_spec"); then
+            log_error "Invalid configured repository specification: $repo_spec"
+            release_lock
+            return 4
+        fi
+        if [[ -n "$repos_filter" ]] && ! repo_matches_filter "$repos_filter" "$repo_spec" "$(get_repo_name "$repo_spec")" \
                 "${repo_path##*/}" "$(repo_spec_to_github_id "$repo_spec")" "$repo_path"; then
-                dirty_repos+=("$repo_spec")
-                log_debug "Found dirty repo: $(get_repo_name "$repo_spec")"
-            fi
+            continue
+        fi
+        [[ -e "$repo_path" || -L "$repo_path" ]] || continue
+        if has_uncommitted_changes "$repo_path"; then
+            dirty_repos+=("$repo_spec")
+            log_debug "Found dirty repo: $(get_repo_name "$repo_spec")"
+        elif [[ $? -ne 1 ]]; then
+            log_error "Could not inspect configured checkout $repo_spec at $repo_path"
+            release_lock
+            return 3
         fi
     done
     log_verbose "Found ${#dirty_repos[@]} repositories with uncommitted changes"

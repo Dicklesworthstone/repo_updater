@@ -72,6 +72,56 @@ test_agent_sweep_dry_run_lists_repo() {
     log_test_pass "$test_name"
 }
 
+test_agent_sweep_requires_complete_discovery() {
+    local test_name="agent-sweep: discovery preserves pending work when configuration or checkout inspection fails"
+    log_test_start "$test_name"
+    e2e_setup
+    e2e_init_ru
+    stub_agent_tools
+    local repo_dir state_dir list_dir output rc mode
+    repo_dir=$(create_dirty_repo testrepo)
+    state_dir="$XDG_STATE_HOME/ru/agent-sweep"
+    list_dir="$RU_CONFIG_DIR/repos.d"
+    # CRLF, padding, and untracked-display preferences are all common in imported fleets.
+    printf '  example/testrepo  \r\n' > "$list_dir/public.txt"
+    git -C "$repo_dir" config status.showUntrackedFiles no
+    rc=0
+    output=$("$E2E_RU_SCRIPT" agent-sweep --dry-run --json 2>"$E2E_TEMP_DIR/preview.stderr") || rc=$?
+    assert_equals 0 "$rc" "padded CRLF list can be previewed"
+    assert_equals '["example/testrepo"]' "$(printf '%s' "$output" | jq -c .data.repos)" "preview lists the normalized dirty checkout exactly once"
+
+    mkdir -p "$state_dir"
+    printf 'pending checkpoint\n' > "$state_dir/state.json"
+    printf 'existing journal\n' > "$state_dir/results.ndjson"
+    for mode in broken_list invalid_spec unreadable_checkout; do
+        case "$mode" in
+            broken_list) ln -s "$E2E_TEMP_DIR/missing-list" "$list_dir/other.txt" ;;
+            invalid_spec)
+                mv "$list_dir/other.txt" "$E2E_TEMP_DIR/held-list-link"
+                printf 'example/other as ../outside\n' > "$list_dir/other.txt" ;;
+            unreadable_checkout)
+                printf 'example/other\n' > "$list_dir/other.txt"
+                mkdir "$RU_PROJECTS_DIR/other" ;;
+        esac
+        rc=0
+        "$E2E_RU_SCRIPT" agent-sweep --restart >"$E2E_TEMP_DIR/output" 2>"$E2E_TEMP_DIR/diagnostic" || rc=$?
+        if [[ "$mode" == invalid_spec ]]; then
+            assert_equals 4 "$rc" "invalid spec refuses restart"
+        else
+            assert_equals 3 "$rc" "$mode refuses restart"
+        fi
+        assert_equals 'pending checkpoint' "$(cat "$state_dir/state.json")" "$mode leaves original checkpoint in place"
+        assert_equals 'existing journal' "$(cat "$state_dir/results.ndjson")" "$mode leaves original journal in place"
+        assert_true "[[ ! -s \"$E2E_TEMP_DIR/agent_calls.log\" ]]" "$mode stops before accessing agent tools"
+    done
+    rc=0
+    output=$("$E2E_RU_SCRIPT" agent-sweep --dry-run --repos=testrepo --json 2>"$E2E_TEMP_DIR/filtered.stderr") || rc=$?
+    assert_equals 0 "$rc" "selected preview is independent of unrelated checkout condition"
+    assert_equals '["example/testrepo"]' "$(printf '%s' "$output" | jq -c .data.repos)" "filter precedes checkout inspection"
+    e2e_cleanup
+    log_test_pass "$test_name"
+}
+
 test_agent_sweep_delivers_large_context_once_per_phase() {
     local test_name="agent-sweep: large project context arrives in one complete instruction"
     log_test_start "$test_name"
@@ -1492,6 +1542,7 @@ test_agent_workflows_require_configured_checkout() {
 setup_cleanup_trap
 run_test test_agent_workflows_require_configured_checkout
 run_test test_agent_sweep_dry_run_lists_repo
+run_test test_agent_sweep_requires_complete_discovery
 run_test test_agent_sweep_delivers_large_context_once_per_phase
 run_test test_agent_sweep_rejects_unconfirmed_robot_operations
 run_test test_agent_sweep_native_rate_limit_recovery
