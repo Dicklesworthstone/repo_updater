@@ -971,7 +971,10 @@ updated selection.
 
 Configured sync and status also check the directories on disk. Two names for
 one checkout, or two group directories linked to the same clone destination,
-produce a collision before workers start. Separate linked Git worktrees have
+produce a collision before workers start. A new clone cannot also serve as a group
+directory for another configured checkout. The first request wins, including
+when a group uses a symlink alias. Existing nested Git checkouts can still be
+updated in place. Separate linked Git worktrees have
 their own working directories. Parallel sync updates worktrees that share refs
 and stash entries in configuration order. Other repositories can update concurrently.
 

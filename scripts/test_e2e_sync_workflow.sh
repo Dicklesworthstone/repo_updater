@@ -2107,6 +2107,47 @@ SH
     e2e_cleanup
 }
 
+test_sync_nested_clone_destinations() {
+    local first second order winner_path also_path result state
+    local outer='roots/package in fleet' inner='roots/plugin in alias/package/modules'
+    for order in outer inner; do
+        sync_test_setup
+        create_test_remote roots package 1
+        create_test_remote roots plugin 1
+        create_test_remote roots sibling 1
+        mkdir "$RU_PROJECTS_DIR/fleet"
+        ln -s fleet "$RU_PROJECTS_DIR/alias"
+        if [[ "$order" == outer ]]; then
+            first=$outer second=$inner winner_path="$RU_PROJECTS_DIR/fleet/package" also_path="$RU_PROJECTS_DIR/fleet/package/modules/plugin"
+        else
+            first=$inner second=$outer winner_path="$RU_PROJECTS_DIR/fleet/package/modules/plugin" also_path="$RU_PROJECTS_DIR/fleet/package"
+        fi
+        configure_ru_repos "$first" "$second" 'roots/sibling in fleet'
+        sync_test_finalize_mock
+        run_ru_sync -j2 --dry-run --json
+        assert_equals 2 "$RU_EXIT_CODE" "Preview identifies conflicting nested clone destinations ($order first)"
+        result=$(jq -r '.data.repos[] | select(.status == "collision") | [.configured_spec,.selected_spec] | join("|")' <<< "$RU_STDOUT")
+        assert_equals "$second|$first" "$result" "Preview identifies which checkout owns the nested location"
+        assert_true "test ! -e '$RU_PROJECTS_DIR/fleet/package'" "Preview does not create a checkout or group"
+        run_ru_sync -j2 --json
+        assert_equals 2 "$RU_EXIT_CODE" "Workers report the same nested destination conflict as preview"
+        assert_true "test -d '$winner_path/.git'" "First request clones to the configured location"
+        assert_true "test ! -e '$also_path/.git'" "A losing request cannot enclose or nest a checkout"
+        assert_true "test -d '$RU_PROJECTS_DIR/fleet/sibling/.git'" "Unrelated sibling within the group still clones"
+        state=$("$RU_SCRIPT" status --no-fetch --json) || :
+        assert_equals "$second" "$(jq -r '.data.repos[] | select(.status == "collision") | .configured_spec' <<< "$state")" "Status still identifies the conflict after the first clone"
+        if [[ "$order" == outer ]]; then
+            # An already installed nested checkout (e.g. a submodule) can
+            # still be inspected. No clone needs to reserve a group here.
+            git clone -q "${REMOTE_REGISTRY[roots/plugin]}" "$also_path" || return 1
+            git -C "$also_path" remote set-url origin https://github.com/roots/plugin || return 1
+            state=$("$RU_SCRIPT" status --no-fetch --json) || return 1
+            assert_equals 3 "$(jq -r '[.data.repos[] | select(.status == "current")] | length' <<< "$state")" "Existing nested checkouts remain independently inspectable"
+        fi
+        e2e_cleanup
+    done
+}
+
 test_sync_previews_preserve_pending_run() {
     sync_test_setup
     create_test_remote preview completed 1
@@ -2547,6 +2588,7 @@ run_test test_sync_rejects_redirected_worktree_roots
 run_test test_sync_preserves_checkout_after_status_inspection_failure
 run_test test_sync_accepts_linked_worktree_roots
 run_test test_parallel_sync_serializes_linked_worktrees
+run_test test_sync_nested_clone_destinations
 run_test test_sync_previews_preserve_pending_run
 run_test test_serial_sync_requires_worker_receipts
 run_test test_failed_sync_resumes_only_pending_repos

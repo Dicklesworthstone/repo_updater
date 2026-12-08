@@ -13823,8 +13823,8 @@ resolve_repo_spec() {
 
 # Use the device and inode of the deepest existing directory. This compares
 # linked directories even before a worker has cloned into their missing tail.
-sync_destination_key() {
-    local head="$1" tail="" identity
+sync_destination_keys() {
+    local head="$1" tail="" identity base
     while [[ ! -d "$head" ]]; do
         [[ "$head" != . && "$head" != / ]] || return 1
         tail="/${head##*/}$tail"
@@ -13835,7 +13835,9 @@ sync_destination_key() {
         esac
     done
     identity=$(_prune_identity_keys "$head") || return 1
-    printf '%s%s\n' "$identity" "$tail"
+    base=$(CDPATH= cd -P -- "$head" && printf '%s.' "$PWD") || return 1
+    base=${base%.}
+    _set_out_var "$2" "$identity$tail" && _set_out_var "$3" "${base%/}$tail"
 }
 
 # Deduplicate repos by resolved local path
@@ -13860,6 +13862,7 @@ dedupe_repos() {
         _dr_outputs[$_dr_output]=1
     done
     local -A _dr_seen_paths=() _dr_path_ids=() _dr_path_refs=() _dr_seen_ids=() _dr_physical_paths=()
+    local -A _dr_roots=() _dr_group_users=() _dr_missing_group_users=()
     local -a _dr_selected=() _dr_conflicts=() _dr_winners=() _dr_invalid=()
 
     while IFS= read -r spec; do
@@ -13871,12 +13874,28 @@ dedupe_repos() {
             continue
         fi
 
-        local id_key="${repo_id}|${local_name}|${branch}" physical_key=""
+        local id_key="${repo_id}|${local_name}|${branch}" physical_key="" root_path="" parent="" nesting_winner=""
         if [[ "$physical" == true ]]; then
-            if ! physical_key=$(sync_destination_key "$path"); then
+            if ! sync_destination_keys "$path" physical_key root_path; then
                 log_error "Could not verify the destination of $spec: $path"
                 return 1
             fi
+            # An absent checkout cannot also be a directory needed for a
+            # different clone. Reserve both uses before the workers start.
+            # Existing nested Git repositories can still sync in place.
+            if [[ -e "$path/.git" ]]; then
+                nesting_winner=${_dr_missing_group_users[$root_path]:-}
+            else
+                nesting_winner=${_dr_group_users[$root_path]:-}
+            fi
+            parent=${root_path%/*}
+            while [[ -z "$nesting_winner" && -n "$parent" ]]; do
+                local _dr_ancestor_checkout=${_dr_roots[$parent]:-}
+                if [[ -n "$_dr_ancestor_checkout" && ( ! -e "$_dr_ancestor_checkout/.git" || ! -e "$path/.git" ) ]]; then
+                    nesting_winner=$_dr_ancestor_checkout
+                fi
+                parent=${parent%/*}
+            done
         fi
         if [[ -n "${_dr_seen_paths[$path]:-}" ]]; then
             if [[ "${_dr_path_ids[$path]}" != "$repo_id" || "${_dr_path_refs[$path]}" != "$branch" ]]; then
@@ -13896,12 +13915,25 @@ dedupe_repos() {
             _dr_winners+=("${_dr_seen_paths[$first_path]}")
         elif [[ -n "${_dr_seen_ids[$id_key]:-}" ]]; then
             log_warn "Skipping duplicate: $spec (already configured as: ${_dr_seen_ids[$id_key]})"
+        elif [[ -n "$nesting_winner" ]]; then
+            log_warn "Collision detected: $path and $nesting_winner overlap a checkout and a group directory"
+            _dr_conflicts+=("$spec")
+            _dr_winners+=("${_dr_seen_paths[$nesting_winner]}")
         else
             _dr_seen_paths[$path]="$spec"
             _dr_path_ids[$path]="$repo_id"
             _dr_path_refs[$path]="$branch"
             _dr_seen_ids[$id_key]="$spec"
-            if [[ -n "$physical_key" ]]; then _dr_physical_paths[$physical_key]="$path"; fi
+            if [[ -n "$physical_key" ]]; then
+                _dr_physical_paths[$physical_key]="$path"
+                _dr_roots[$root_path]="$path"
+                parent=${root_path%/*}
+                while [[ -n "$parent" ]]; do
+                    : "${_dr_group_users[$parent]:=$path}"
+                    if [[ ! -e "$path/.git" ]]; then : "${_dr_missing_group_users[$parent]:=$path}"; fi
+                    parent=${parent%/*}
+                done
+            fi
             _dr_selected+=("$spec")
         fi
     done
