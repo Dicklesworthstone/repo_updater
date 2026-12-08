@@ -2684,7 +2684,7 @@ dep_update_verify_installed() {
             ;;
         pipenv)
             local installed
-            if ! installed=$(run_with_input "$snapshot" dep_update_pipenv_run "$repo" installed "$dep_update_pipenv_context" "$dependency_python_env" "$name"); then
+            if ! installed=$(run_with_input "$snapshot" dep_update_pipenv_run "$repo" installed "$dep_update_pipenv_context" "$dependency_python_env" "$name" "${4:-}"); then
                 _dep_update_evidence_error pipenv "$name" installed_validation_failed "Installed distributions or archive hashes differ from the bound Pipenv lock"
                 return 3
             fi
@@ -3131,10 +3131,10 @@ print(json.dumps({"manager": "pip", "status": "ok", "outdated": rows}))
 }
 
 dep_update_pipenv_code() {
-    cat <<'PY'
-import hashlib
+    printf '%s\n' 'import hashlib
 import json
 import shutil
+import stat
 import os
 from pathlib import Path
 import re
@@ -3309,10 +3309,36 @@ def resolve(manifest, locked, write):
             reject("Pipenv changed the copied manifest during resolution")
         return read_lock(lock.read_bytes())
 
-def install_or_inspect(mode, settings, graph, directory, name, binding):
+def environment_digest(directory):
+    # Include new import paths, launchers, pyvenv.cfg and package contents.
+    # mtimes and directory iteration order are not part of the installation.
+    result = hashlib.sha256()
+    def fail(error):
+        raise error
+    for parent, children, files in os.walk(directory, onerror=fail):
+        children.sort()
+        for filename in sorted(children + files):
+            path = Path(parent) / filename
+            mode = path.lstat().st_mode
+            if stat.S_ISREG(mode):
+                with path.open("rb") as content:
+                    value = hashlib.file_digest(content, "sha256").hexdigest()
+            elif stat.S_ISLNK(mode):
+                if not path.resolve().is_relative_to(directory.resolve()):
+                    reject("Private Python environment links outside its root: " + str(path))
+                value = os.readlink(path)
+            elif stat.S_ISDIR(mode):
+                value = None
+            else:
+                reject("Unsupported file in private Python environment: " + str(path))
+            result.update(json.dumps([str(path.relative_to(directory)), mode, value]).encode() + b"\n")
+    return result.hexdigest()
+
+def install_or_inspect(mode, settings, graph, directory, name, binding, expected_digest):
     if directory.is_symlink():
         reject("Expected an owned Python environment")
     env = isolated_env()
+    env["PYTHONDONTWRITEBYTECODE"] = "1"
     pip = [sys.executable, "-I", "-m", "pip", "--python", str(directory), "--no-input"]
     report_path = directory / "ru-install-report.json"
     if mode == "install":
@@ -3335,6 +3361,11 @@ def install_or_inspect(mode, settings, graph, directory, name, binding):
         return
     if not (directory / "pyvenv.cfg").is_file():
         reject("The private Python environment is unavailable")
+    # Check the filesystem using the bound host interpreter before invoking
+    # native tools against an environment the project tests have used.
+    fingerprint = environment_digest(directory)
+    if expected_digest and expected_digest != fingerprint:
+        reject("Private installed files changed during project tests")
     subprocess.run(pip + ["check"], env=env, check=True, stdout=sys.stderr)
     report = json.loads(report_path.read_bytes())
     installed = json.loads(subprocess.check_output(pip + ["inspect", "--local"], env=env))
@@ -3361,6 +3392,7 @@ def install_or_inspect(mode, settings, graph, directory, name, binding):
     print(json.dumps({"status": "success", "manager": "pipenv", "name": name,
         "actual_version": actual[name], "installed": True, "environment": str(directory),
         "python_executable": str(directory / "bin" / "python"), "resolved_packages": resolved,
+        "environment_sha256": fingerprint,
         "version_evidence": "hash-locked-pip-install-report-and-installed-metadata",
         "source_configuration_sha256": binding["source_configuration_sha256"]}))
 
@@ -3437,7 +3469,8 @@ try:
                 name = sys.argv[5] if mode == "installed" else None
                 if mode == "installed" and json.load(sys.stdin)["resolution"]["lock_sha256"] != digest(lock):
                     reject("Pipfile.lock changed after verification")
-                install_or_inspect(mode, settings, graph, Path(sys.argv[4]).absolute(), name, binding)
+                install_or_inspect(mode, settings, graph, Path(sys.argv[4]).absolute(), name, binding,
+                                   sys.argv[6] if len(sys.argv) > 6 else "")
             elif mode != "scope":
                 reject("Unknown Pipenv transaction operation")
     if (root / "Pipfile").read_bytes() != manifest or (root / "Pipfile.lock").read_bytes() != locked:
@@ -3447,8 +3480,7 @@ except subprocess.CalledProcessError:
     sys.exit(5)
 except (ValueError, KeyError, OSError, TypeError, AttributeError) as error:
     print("Pipenv validation: " + str(error), file=sys.stderr)
-    sys.exit(4)
-PY
+    sys.exit(4)'
 }
 
 dep_update_pipenv_run() {
@@ -5090,7 +5122,7 @@ run_ai_session_workflow() {
     local transport=failed transport_exit=2 status=failed result_exit=2 error='spawn failed' cleanup_status=not_started cleanup_exit=0
     local dependency_request="${session_dependency_request:-null}" dependency_before=null dependency_json=null dependency_exit=0
     local dep_update_python_context="${dep_update_python_context:-}" dependency_python_env=""
-    local dep_update_pipenv_context="${dep_update_pipenv_context:-}" pipenv_baseline_install=null
+    local dep_update_pipenv_context="${dep_update_pipenv_context:-}" pipenv_baseline_install=null pipenv_installed_digest=""
     local selected_head ownership_common ownership_common_id ownership_json ownership_worker_pid="${BASHPID:-$$}"
     printf 'preflight\n' > "$artifact_dir/phase"
     if [[ "$dependency_request" != null ]] && ! git_routing_environment_safe; then
@@ -5303,6 +5335,9 @@ run_ai_session_workflow() {
                 if [[ -n "$dep_update_pipenv_context" ]]; then
                     # Pipenv normally ignores VIRTUAL_ENV when invoked inside
                     # another pipenv shell or with IGNORE_VIRTUALENVS enabled.
+                    pipenv_installed_digest=$(run_with_input "$installed_result" jq -er '.environment_sha256 | select(test("^[0-9a-f]{64}$"))') || return 2
+                    local PYTHONDONTWRITEBYTECODE=1
+                    export PYTHONDONTWRITEBYTECODE
                     local PIPENV_ACTIVE PIPENV_CUSTOM_VENV_NAME PIPENV_PYTHON="$dependency_python_env/bin/python"
                     local PIPENV_PIPFILE="$repo_path/Pipfile" PIPENV_IGNORE_VIRTUALENVS=0 PIPENV_VENV_IN_PROJECT=0 PIPENV_DONT_LOAD_ENV=1
                     unset PIPENV_ACTIVE PIPENV_CUSTOM_VENV_NAME
@@ -5315,7 +5350,7 @@ run_ai_session_workflow() {
         fi
         if [[ "$dependency_request" != null && "$dependency_exit" -eq 0 && "$tests_exit" -eq 0 ]]; then
             installed_exit=0
-            installed_result=$(dep_update_verify_installed "$repo_path" "$dependency_request" "$(cat "$artifact_dir/dependency-after.json")") || installed_exit=$?
+            installed_result=$(dep_update_verify_installed "$repo_path" "$dependency_request" "$(cat "$artifact_dir/dependency-after.json")" "$pipenv_installed_digest") || installed_exit=$?
             if [[ "$installed_exit" -ne 0 ]] || ! run_with_input "$installed_result" jq -e '.status == "success"' >/dev/null ||
                ! dep_update_repo_matches "$repo_path" "$(run_with_input "$work_json" jq -r '.after_head')" "$before_ref"; then
                 dependency_exit=1
@@ -33713,7 +33748,7 @@ get_upstream_default_branch() {
                 "ref: refs/heads/"*) source=${value#ref: } ;;
                 *) tip=$value ;;
             esac
-        done <<< "$advertisement"
+        done < <(printf '%s\n' "$advertisement")
         branch=${source#refs/heads/}
         [[ -n "$source" && "$branch" != HEAD && "$branch" != -* && "$tip" =~ ^([0-9a-f]{40}|[0-9a-f]{64})$ ]] &&
             git check-ref-format "$source" || return 1

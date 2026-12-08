@@ -3255,8 +3255,9 @@ RU independently resolves the selected package with Pipenv, then checks that
 only its lock entry changed and the Pipfile is byte-for-byte identical. It
 installs the original and candidate locks in separate private environments
 with pip hash checking, including active runtime and development dependencies.
-Your tests run in the candidate environment. RU checks the installed graph
-again after the tests before promoting the commit. An update that also needs a
+Your tests run in the candidate environment with automatic Python bytecode writes
+disabled. Before promotion, RU checks the installed versions and verifies that
+the contents, permissions and links in that environment still match what it installed. An update that also needs a
 transitive lock change or a source build requires manual application.
 
 For a standalone Python `requirements.txt`, RU reads each `name==version` pin and

@@ -1418,6 +1418,9 @@ tree = subprocess.check_output(["git", "rev-parse", "HEAD^{tree}"], text=True).s
 (root / "runtime.json").write_text(json.dumps({"head": head, "environment": sys.prefix, "versions": versions}))
 if os.environ["TX_MODE"] == "pipenv-test-failure":
     raise SystemExit(17)
+if os.environ["TX_MODE"] == "pipenv-installed-drift":
+    module = Path(ru_fixture_alpha.__file__)
+    module.write_text(module.read_text() + "# Modified by test instrumentation\n")
 (root / "tested").write_text(f"{head} {tree}\n")
 PY
     git -C "$repo" add Pipfile Pipfile.lock runtime_check.py || return 1
@@ -1436,6 +1439,11 @@ PY
                 "$seed/seed/Pipfile.lock" > "$root/proposed.lock" || return 1 ;;
         *) cp "$seed/seed/Pipfile.lock" "$root/proposed.lock" || return 1 ;;
     esac
+    if [[ "$mode" == pipenv-corrupt-wheel ]]; then
+        local wheel="$seed/wheelhouse/ru_fixture_alpha-1.1.0-py3-none-any.whl"
+        cp "$wheel" "$root/authentic.whl" || return 1
+        printf '%s\n' "$wheel" > "$root/wheel.path"
+    fi
     cat > "$root/agent.sh" <<'AGENT'
 #!/usr/bin/env bash
 set -eu
@@ -1443,12 +1451,24 @@ repo=$(cat "$TX_ROOT/ntm.repo")
 cp "$TX_ROOT/proposed.lock" "$repo/Pipfile.lock"
 git -C "$repo" add Pipfile.lock
 git -C "$repo" commit -qm 'Refresh the selected Pipenv lock entry'
+if [[ "$TX_MODE" == pipenv-corrupt-wheel ]]; then
+    printf 'corrupted wheel contents' >> "$(cat "$TX_ROOT/wheel.path")"
+fi
 AGENT
     [[ "$mode" != pipenv-no-push ]] || publication+=(--no-push)
     [[ "$mode" != pipenv-push ]] || command="pipenv run python runtime_check.py"
     CI=true RU_CHECK_UPDATES=false "$TX_PROJECT_DIR/ru" dep-update "--repo=$repo" --manager=pipenv \
         --agent=codex --timeout=120 "${publication[@]}" "--test-cmd=$command" --json \
         > "$root/cli.json" 2> "$root/cli.stderr" || rc=$?
+    if [[ "$mode" == pipenv-corrupt-wheel ]]; then
+        assert_fails 'The available wheel actually changed after lock resolution' cmp -s "$root/authentic.whl" "$wheel"
+        cp "$root/authentic.whl" "$wheel" || return 1
+        local attempt session
+        attempt=$(jq -er '.data.results[0].dependencies[0].evidence_dir' "$root/cli.json") || return 1
+        session=$(jq -er '.evidence_dir' "$attempt/session.stdout") || return 1
+        assert_file_contains "$session/dependency-install/test.stderr" "THESE PACKAGES DO NOT MATCH THE HASHES" \
+            'Native pip refused the bytes served by the fixture index'
+    fi
     result=$(jq -ce '.data.results[0]' "$root/cli.json") || return 1
     after=$(git -C "$repo" rev-parse HEAD) || return 1
     assert_equals 1 "$(cat "$root/agent.count")" "$mode dispatched exactly one selected dependency"
@@ -1458,7 +1478,8 @@ AGENT
             tx_json_assert "$result" '.deps_updated==1 and (.dependencies|length)==1 and
                 (.dependencies[0] | .name=="ru-fixture-alpha" and .status=="updated" and
                 .installed_before_update.actual_version=="1.0.0" and .installed.actual_version=="1.1.0" and
-                .installed_after_tests.actual_version=="1.1.0" and .tests.ran and .tests.ok)' \
+                .installed_after_tests.actual_version=="1.1.0" and (.installed.environment_sha256 | test("^[0-9a-f]{64}$")) and
+                .installed.environment_sha256==.installed_after_tests.environment_sha256 and .tests.ran and .tests.ok)' \
                 "$mode binds baseline, candidate and post-test installed versions to one update"
             assert_success "$mode promoted the authentic native lock bytes" cmp "$seed/seed/Pipfile.lock" "$repo/Pipfile.lock"
             assert_equals Pipfile.lock "$(git -C "$repo" diff --name-only "$before" "$after")" "$mode changed only the lockfile"
@@ -1475,8 +1496,13 @@ AGENT
             if [[ "$mode" == pipenv-test-failure ]]; then
                 assert_file_exists "$root/runtime.json" 'The failing test actually imported the requested runtime and development packages'
                 tx_json_assert "$result" '.dependencies[0].tests | .ran and (.ok==false)' 'The receipt records the real test failure'
+            elif [[ "$mode" == pipenv-installed-drift ]]; then
+                tx_json_assert "$result" '.dependencies[0] | .tests.ran and .tests.ok and .error_code=="post_test_dependency_changed"' \
+                    'Passing tests cannot certify changed installed Python files at the same version'
+                assert_file_exists "$root/runtime.json" 'The project tests completed in the live installed environment'
             else
                 case "$mode" in
+                    pipenv-corrupt-wheel) expected_error=dependency_install_failed ;;
                     pipenv-collateral) expected_error=unexpected_dependency_change ;;
                     pipenv-forged-hash) expected_error=native_resolution_mismatch ;;
                 esac
@@ -1515,7 +1541,7 @@ test_dep_transaction_native_pipenv() {
     tx_json_assert "$(cat "$root/seed/Pipfile.lock")" '.default["ru-fixture-alpha"].version=="==1.1.0" and
         .default["ru-fixture-leaf"].version=="==1.0.0" and .develop["ru-fixture-aux"].version=="==0.5.0"' \
         'The native resolver supplied the compatible target, its extra and the locked development dependency'
-    for mode in pipenv-no-push pipenv-push pipenv-test-failure pipenv-collateral pipenv-forged-hash; do
+    for mode in pipenv-no-push pipenv-push pipenv-test-failure pipenv-collateral pipenv-forged-hash pipenv-corrupt-wheel pipenv-installed-drift; do
         tx_native_pipenv_case "$root" "$mode" || ((failures+=1))
     done
     [[ "$failures" -eq 0 ]]
