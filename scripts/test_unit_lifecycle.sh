@@ -421,6 +421,12 @@ release_gh_mock() {
     case "${1:-} ${2:-}" in
         "repo view") printf 'https://%s\n' "${RELEASE_GH_REPO:-github.com/owner/repo}" ;;
         "api --hostname")
+            if [[ "$3" == github.com && "$4" == graphql ]]; then
+                [[ ! -f "$RELEASE_GH_DIR/lookup-fails" ]] || return 1
+                [[ " $* " == *' owner=owner '* && " $* " == *' name=repo '* && " $* " == *' tag=v1.2.0 '* ]] || return 98
+                jq -cn '{data:{repository:{release:null}}}'
+                return
+            fi
             [[ "$3" == github.com && "$4" == "repos/owner/repo/git/ref/tags/v1.2.0" ]] || return 1
             if [[ -f "$RELEASE_GH_DIR/tag-object" ]]; then cat "$RELEASE_GH_DIR/tag-object"
             else git -C "$RELEASE_REMOTE" rev-parse --verify refs/tags/v1.2.0; fi
@@ -428,7 +434,10 @@ release_gh_mock() {
         "release view")
             [[ " $* " == *' --repo github.com/owner/repo '* ]] || return 98
             [[ -f "$RELEASE_GH_DIR/release-$3" ]] || { printf 'release not found\n' >&2; return 1; }
-            jq -cn --arg tag "$3" '{tagName: $tag, url: ("https://github.com/owner/repo/releases/tag/" + $tag)}'
+            local draft=false
+            [[ ! -s "$RELEASE_GH_DIR/release-$3" ]] || draft=true
+            jq -cn --arg tag "$3" --argjson draft "$draft" \
+                '{tagName:$tag, isDraft:$draft, url:("https://github.com/owner/repo/releases/tag/" + $tag)}'
             ;;
         "release create")
             [[ " $* " == *' --repo github.com/owner/repo '* ]] || return 98
@@ -442,7 +451,11 @@ release_gh_mock() {
                 printf 'tag %s does not exist on the remote\n' "$3" >&2
                 return 1
             }
-            : > "$RELEASE_GH_DIR/release-$3"
+            if [[ -e "$RELEASE_GH_DIR/create-as-draft" ]]; then
+                printf 'Pending review' > "$RELEASE_GH_DIR/release-$3"
+            else
+                : > "$RELEASE_GH_DIR/release-$3"
+            fi
             printf 'https://github.com/owner/repo/releases/tag/%s\n' "$3"
             ;;
         "run list") cat "$RELEASE_GH_DIR/runs.json" ;;
@@ -786,6 +799,45 @@ test_release_resumes_after_github_release_failure() {
     assert_equals 1 "$rc" "A completed release is not released again"
     teardown_release_test
     log_test_pass "execute_release_plan: a retry after a failed GitHub release resumes instead of refusing the tag"
+}
+
+test_release_requires_published_asset_free_release() {
+    log_test_start "asset-free releases require a published release at the recorded tag"
+    local scenario plan rc commit tag_object state creates
+    for scenario in existing-draft created-draft lookup-fails; do
+        setup_release_test gh-release
+        plan=$(release_plan_json '[]')
+        creates=0
+        case "$scenario" in
+            existing-draft) printf 'Pending review' > "$RELEASE_GH_DIR/release-v1.2.0" ;;
+            created-draft) : > "$RELEASE_GH_DIR/create-as-draft"; creates=1 ;;
+            lookup-fails) : > "$RELEASE_GH_DIR/lookup-fails" ;;
+        esac
+        rc=0
+        execute_release_plan "$plan" "$RELEASE_REPO" || rc=$?
+        assert_equals 1 "$rc" "$scenario cannot confirm a public GitHub release"
+        state=$(release_state_file "$RELEASE_REPO" v1.2.0)
+        assert_success "$scenario leaves Git publication complete and the GitHub release retryable" jq -e \
+            '.complete == false and .steps.publish == "done" and .steps.github_release == "failed"' "$state"
+        assert_equals "$creates" "$(grep -c '^release create ' "$RELEASE_GH_DIR/calls")" "$scenario attempts creation only after confirmed absence"
+        if [[ "$scenario" != lookup-fails ]]; then
+            assert_equals 'Pending review' "$(cat "$RELEASE_GH_DIR/release-v1.2.0")" "$scenario preserves the draft"
+        fi
+        commit=$(git -C "$RELEASE_REPO" rev-parse HEAD)
+        tag_object=$(git -C "$RELEASE_REMOTE" rev-parse refs/tags/v1.2.0)
+        # A collaborator publishes the draft or an existing release becomes visible.
+        : > "$RELEASE_GH_DIR/release-v1.2.0"
+        rc=0
+        execute_release_plan "$plan" "$RELEASE_REPO" || rc=$?
+        assert_equals 0 "$rc" "$scenario resumes after GitHub confirms the published release"
+        assert_equals "$creates" "$(grep -c '^release create ' "$RELEASE_GH_DIR/calls")" "$scenario sends no duplicate creation"
+        assert_equals "$commit" "$(git -C "$RELEASE_REPO" rev-parse HEAD)" "$scenario adds no release commit on retry"
+        assert_equals "$tag_object" "$(git -C "$RELEASE_REMOTE" rev-parse refs/tags/v1.2.0)" "$scenario preserves the published tag object"
+        assert_success "$scenario records the verified public URL" jq -e \
+            '.complete == true and .steps.github_release == "https://github.com/owner/repo/releases/tag/v1.2.0"' "$state"
+        teardown_release_test
+    done
+    log_test_pass "asset-free releases require a published release at the recorded tag"
 }
 
 test_sweep_release_continues_only_its_exact_plan_and_receivers() {
@@ -2271,6 +2323,7 @@ run_test test_release_plan_tag_only_strategy
 run_test test_release_applies_version_files_changelog_and_publishes
 run_test test_release_failed_check_publishes_nothing_and_retry_continues
 run_test test_release_resumes_after_github_release_failure
+run_test test_release_requires_published_asset_free_release
 run_test test_release_resumes_only_missing_verified_assets
 run_test test_release_preserves_unowned_draft_and_adopts_a_published_release
 run_test test_release_recovers_owned_draft_after_lost_create_response

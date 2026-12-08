@@ -9870,6 +9870,19 @@ release_recover_asset_draft() {
         select(.id == $id and .tag_name == $tag and .draft == true and .name == $marker)'
 }
 
+# REST's release-by-tag lookup can omit drafts. Confirm absence before
+# creating any release for this tag, including after an unsuccessful lookup.
+release_confirm_github_tag_available() {
+    local repo="$1" tag="$2" slug lookup
+    slug="${repo#*/}"
+    lookup=$(gh api --hostname "${repo%%/*}" graphql -f owner="${slug%/*}" -f name="${slug##*/}" -f tag="$tag" \
+        -f 'query=query($owner:String!,$name:String!,$tag:String!){repository(owner:$owner,name:$name){release(tagName:$tag){isDraft}}}') || return 1
+    run_with_input "$lookup" jq -e '(.errors == null) and (.data.repository |
+        type == "object" and has("release") and .release == null)' >/dev/null || {
+        log_error "Cannot confirm that $tag is available for a new GitHub release"; return 1
+    }
+}
+
 # Create an asset-bearing release as a draft. Pin its numeric ID before
 # uploads. Existing published releases may acquire missing assets. Only a
 # draft ru created for this release may be published.
@@ -9902,15 +9915,7 @@ release_publish_assets() (
                 log_error "Refusing to modify an existing draft for $tag"; return 1
             }
         elif [[ "$release" == *"gh: Not Found (HTTP 404)"* ]]; then
-            # GitHub's REST lookup by tag omits drafts. GraphQL can resolve a
-            # draft by its pending tag, so rule one out before creating our own.
-            local slug="${repo#*/}" lookup
-            lookup=$(gh api --hostname "$host" graphql -f owner="${slug%/*}" -f name="${slug##*/}" -f tag="$tag" \
-                -f 'query=query($owner:String!,$name:String!,$tag:String!){repository(owner:$owner,name:$name){release(tagName:$tag){isDraft}}}') || return 1
-            run_with_input "$lookup" jq -e '(.errors == null) and (.data.repository |
-                type == "object" and has("release") and .release == null)' >/dev/null || {
-                log_error "Cannot confirm that $tag is available for a new draft"; return 1
-            }
+            release_confirm_github_tag_available "$repo" "$tag" || return 1
             release_check_sweep_checkout "$repo_path" "$head" "$identity" || return 1
             nonce=$(od -An -N16 -tx1 /dev/urandom | tr -d '[:space:]') || return 1
             [[ "$nonce" =~ ^[0-9a-f]{32}$ ]] || return 1
@@ -9992,10 +9997,8 @@ release_publish_github() {
     fi
     local -a gh_args=(release create "$tag" --verify-tag --repo "$github_repo" --title "$title")
     release_verify_github_tag "$github_repo" "$tag" "$tag_object" || return 1
-    if view=$(cd "$repo_path" && gh release view "$tag" --repo "$github_repo" --json tagName,url 2>/dev/null) &&
-       run_with_input "$view" jq -e --arg tag "$tag" '.tagName == $tag' >/dev/null 2>&1; then
-        log_info "GitHub release $tag already exists"
-    else
+    if ! view=$(cd "$repo_path" && gh release view "$tag" --repo "$github_repo" --json tagName,isDraft,url 2>/dev/null); then
+        release_confirm_github_tag_available "$github_repo" "$tag" || return 1
         if [[ -n "$body" ]]; then
             gh_args+=(--notes "$body")
         else
@@ -10006,14 +10009,18 @@ release_publish_github() {
             log_error "Failed to create GitHub release: $output"
             return 1
         fi
-        if ! view=$(cd "$repo_path" && gh release view "$tag" --repo "$github_repo" --json tagName,url 2>&1) ||
-           ! run_with_input "$view" jq -e --arg tag "$tag" '.tagName == $tag' >/dev/null 2>&1; then
-            log_error "GitHub does not report a release for $tag after creating it"
+        if ! view=$(cd "$repo_path" && gh release view "$tag" --repo "$github_repo" --json tagName,isDraft,url); then
+            log_error "Cannot verify the GitHub release for $tag after creating it"
             return 1
         fi
     fi
+    if ! output=$(run_with_input "$view" jq -er --arg tag "$tag" \
+        'select(.tagName == $tag and .isDraft == false) | .url | select(type == "string" and length > 0)'); then
+        log_error "GitHub has not confirmed a published release for $tag; any existing draft is preserved"
+        return 1
+    fi
     release_verify_github_tag "$github_repo" "$tag" "$tag_object" || return 1
-    run_with_input "$view" jq -er '.url | select(type == "string" and length > 0)'
+    printf '%s\n' "$output"
 }
 
 # A fork or another GitHub remote may have the same version tag, even on
