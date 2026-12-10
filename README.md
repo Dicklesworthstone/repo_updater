@@ -2668,9 +2668,14 @@ Before executing any commit or release plan, ru validates the AI-generated JSON 
 
 Commit plans use a private Git index containing only the named paths. Unrelated
 staged changes and worktree bytes survive successful commits; conflicting staging
-on a planned path is refused. Validation binds the complete candidate tree and
-HEAD, and is repeated before each commit and publication. Normal project hooks
-still run; a pre-commit hook that changes the candidate stops the commit.
+on a planned path is refused. Before the first commit, validation simulates the
+entire ordered sequence and checks each intermediate tree. A later empty group,
+staging conflict, oversized file, disallowed binary, or blocked secret rejects
+the plan before any commit is created. Repeated paths are valid when each group
+produces a distinct tree, including an explicitly staged version followed by its
+working version. Execution binds every group to its validated tree and rechecks
+HEAD and the complete candidate before commits and publication. Normal project
+hooks still run; a pre-commit hook that changes the candidate stops the commit.
 
 Before committing, `commit-sweep` verifies the origin and any configured branch
 or tag for each selected checkout. It accepts linked worktrees and refuses

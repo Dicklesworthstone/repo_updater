@@ -83,7 +83,7 @@ create_test_repo() {
 create_python_only_path() {
     local parent_dir="$1" tool tool_path
     mkdir -p "$parent_dir/python-only-bin"
-    for tool in python3 git stat file grep mktemp mkdir head paste cat awk sed bash tr dirname date env; do
+    for tool in python3 git stat file grep mktemp mkdir head paste cat awk sed bash tr dirname date env cp; do
         tool_path=$(type -P "$tool") || return 1
         ln -s "$tool_path" "$parent_dir/python-only-bin/$tool" || return 1
     done
@@ -573,6 +573,175 @@ test_commit_refusal_preserves_planned_partial_staging() {
     assert_equals "$index_before" "$(git hash-object "$index_path")" "Refusal preserves exact index bytes"
     assert_equals "$head_before" "$(git -C "$repo_path" rev-parse HEAD)" "Refusal creates no commit"
     assert_contains "$(cat "$repo_path/README.md")" 'unstaged follow-up' "Refusal preserves unstaged work"
+}
+
+test_commit_sequence_rejects_late_noop_before_mutation() {
+    local repo_path plan mode before index_before staged_blob worktree_blob
+    for mode in unchanged duplicate; do
+        repo_path=$(create_test_repo)
+        printf 'first planned change\n' > "$repo_path/planned.txt"
+        printf 'peer staged bytes\n' > "$repo_path/peer.txt"
+        git -C "$repo_path" add peer.txt
+        staged_blob=$(git -C "$repo_path" rev-parse :peer.txt)
+        printf 'peer unstaged bytes\n' >> "$repo_path/peer.txt"
+        worktree_blob=$(git hash-object "$repo_path/peer.txt")
+        before=$(git -C "$repo_path" rev-parse HEAD)
+        index_before=$(git hash-object "$repo_path/.git/index")
+        plan=$(jq -cn --arg second "$([[ "$mode" == unchanged ]] && printf README.md || printf ./planned.txt)" \
+            '{commits:[{message:"First change",files:["planned.txt"]},{message:"Empty second group",files:[$second]}],push:false}')
+
+        assert_fails "$mode second group is rejected during validation" validate_commit_plan "$plan" "$repo_path"
+        assert_contains "$VALIDATION_ERROR" 'Commit 2' "The invalid group is identified before execution"
+        assert_fails "$mode second group cannot cause a partial commit plan" execute_commit_plan "$plan" "$repo_path"
+        assert_equals "$before" "$(git -C "$repo_path" rev-parse HEAD)" "All groups are checked before the first commit"
+        assert_equals "$index_before" "$(git hash-object "$repo_path/.git/index")" "Predictable failure preserves exact index bytes"
+        assert_equals "$staged_blob" "$(git -C "$repo_path" rev-parse :peer.txt)" "Peer staged content remains intact"
+        assert_equals "$worktree_blob" "$(git hash-object "$repo_path/peer.txt")" "Peer unstaged content remains intact"
+        assert_equals 'first planned change' "$(cat "$repo_path/planned.txt")" "The uncommitted first group stays available"
+    done
+}
+
+test_commit_sequence_rejects_late_partial_staging_before_mutation() {
+    local repo_path plan before index_before worktree_blob
+    repo_path=$(create_test_repo)
+    printf 'first planned change\n' > "$repo_path/planned.txt"
+    printf 'selected staged version\n' > "$repo_path/README.md"
+    git -C "$repo_path" add README.md
+    printf 'unstaged follow-up\n' >> "$repo_path/README.md"
+    before=$(git -C "$repo_path" rev-parse HEAD)
+    index_before=$(git hash-object "$repo_path/.git/index")
+    worktree_blob=$(git hash-object "$repo_path/README.md")
+    plan='{"commits":[{"message":"First change","files":["planned.txt"]},{"message":"Needs a staging decision","files":["README.md"]}],"push":false}'
+
+    assert_fails "Later partial staging is refused by validation" validate_commit_plan "$plan" "$repo_path"
+    assert_contains "$VALIDATION_ERROR" 'partial staging' "The preflight reports the actual staging conflict"
+    assert_fails "Later staging conflict cannot leave an earlier commit" execute_commit_plan "$plan" "$repo_path"
+    assert_equals "$before" "$(git -C "$repo_path" rev-parse HEAD)" "Late staging refusal creates no commit"
+    assert_equals "$index_before" "$(git hash-object "$repo_path/.git/index")" "Late staging refusal preserves exact index"
+    assert_equals "$worktree_blob" "$(git hash-object "$repo_path/README.md")" "Both planned versions survive refusal"
+}
+
+test_commit_sequence_preserves_ordered_index_and_worktree_versions() {
+    local repo_path plan remote_path base staged_blob final_blob peer_blob name
+    repo_path=$(create_test_repo)
+    git -C "$repo_path" branch -m main
+    remote_path="${repo_path%/*}/sequence-receiver.git"
+    git init --bare -q "$remote_path"
+    git -C "$repo_path" remote add origin "$remote_path"
+    git -C "$repo_path" push -qu origin main
+    base=$(git -C "$repo_path" rev-parse HEAD)
+    printf 'intentionally staged version\n' > "$repo_path/README.md"
+    git -C "$repo_path" add README.md
+    staged_blob=$(git -C "$repo_path" rev-parse :README.md)
+    printf 'later worktree version\n' > "$repo_path/README.md"
+    final_blob=$(git hash-object "$repo_path/README.md")
+    name=$' final\tgroup\nfile.txt '
+    printf 'last staged group\n' > "$repo_path/$name"
+    git -C "$repo_path" add -- "$name"
+    printf 'peer staging\n' > "$repo_path/peer.txt"
+    git -C "$repo_path" add peer.txt
+    peer_blob=$(git -C "$repo_path" rev-parse :peer.txt)
+    plan=$(jq -cn --arg name "$name" '{commits:[
+        {message:"Preserve the staged version",source:"index",files:["README.md"]},
+        {message:"Then commit worktree changes",files:["README.md"]},
+        {message:"Add the remaining staged group",source:"index",files:["README.md",$name]}],push:true}')
+
+    assert_success "Repeated paths with real transitions validate" validate_commit_plan "$plan" "$repo_path"
+    assert_success "Ordered staged and worktree groups execute and publish" execute_commit_plan "$plan" "$repo_path"
+    assert_equals 3 "$(git -C "$remote_path" rev-list --count "$base..main")" "All three planned groups reach the real receiver"
+    assert_equals "$staged_blob" "$(git -C "$remote_path" rev-parse main~2:README.md)" "First group retains the approved staged version"
+    assert_equals "$final_blob" "$(git -C "$remote_path" rev-parse main~:README.md)" "Second group retains the approved worktree version"
+    assert_equals "$final_blob" "$(git -C "$remote_path" rev-parse main:README.md)" "Later index group uses the reconciled index version"
+    assert_equals 'last staged group' "$(git -C "$remote_path" show "main:$name")" "Final group preserves its complete unusual filename"
+    assert_equals "$peer_blob" "$(git -C "$repo_path" rev-parse :peer.txt)" "Unrelated staging survives the full sequence"
+    assert_fails "Unselected staged content is never published" git -C "$remote_path" cat-file -e main:peer.txt
+}
+
+test_commit_sequence_checks_intermediate_candidate_policies() {
+    local repo_path plan mode before index_before expected_error
+    for mode in size binary secret; do
+        repo_path=$(create_test_repo)
+        case "$mode" in
+            size) printf '%065d' 0 > "$repo_path/payload.txt"; expected_error='too large' ;;
+            binary) printf '\000\001\002\003' > "$repo_path/payload.txt"; expected_error=Binary ;;
+            secret) printf 'password = "synthetic-test-value"\n' > "$repo_path/payload.txt"; expected_error='Secret scan' ;;
+        esac
+        git -C "$repo_path" add payload.txt
+        printf 'safe final bytes\n' > "$repo_path/payload.txt"
+        printf 'earlier independent group\n' > "$repo_path/first.txt"
+        before=$(git -C "$repo_path" rev-parse HEAD)
+        index_before=$(git hash-object "$repo_path/.git/index")
+        plan='{"commits":[{"message":"First valid group","files":["first.txt"]},{"message":"Intermediate staged group","source":"index","files":["payload.txt"]},{"message":"Safe final group","files":["payload.txt"]}],"push":false}'
+        (
+            reset_subshell_counters
+            export AGENT_SWEEP_SECRET_SCAN=block AGENT_SWEEP_MAX_FILE_MB=0 AGENT_SWEEP_MAX_FILE_SIZE=64 AGENT_SWEEP_ALLOW_BINARY_PATTERNS=''
+            assert_fails "$mode policy applies to intermediate committed bytes" execute_commit_plan "$plan" "$repo_path"
+            assert_contains "$VALIDATION_ERROR" "$expected_error" "The intermediate $mode candidate triggers its actual policy"
+            assert_equals "$before" "$(git -C "$repo_path" rev-parse HEAD)" "A later $mode policy failure prevents even the first commit"
+            assert_equals "$index_before" "$(git hash-object "$repo_path/.git/index")" "Intermediate $mode refusal preserves original staging"
+            assert_equals 'safe final bytes' "$(cat "$repo_path/payload.txt")" "Intermediate $mode refusal preserves the later worktree version"
+            exit "$(get_exit_code)"
+        )
+        assert_equals 0 "$?" "Intermediate $mode policy is checked without repository mutation"
+    done
+}
+
+test_commit_sequence_python_preflight_preserves_group_boundaries() {
+    local repo_path no_jq_path plan before index_before
+    repo_path=$(create_test_repo)
+    printf 'first change\n' > "$repo_path/planned.txt"
+    no_jq_path=$(create_python_only_path "${repo_path%/*}")
+    before=$(git -C "$repo_path" rev-parse HEAD)
+    index_before=$(git hash-object "$repo_path/.git/index")
+    plan='{"commits":[{"message":"First group","files":["planned.txt"]},{"message":"Duplicate second group","files":["planned.txt"]}],"push":false}'
+    (
+        reset_subshell_counters
+        export PATH="$no_jq_path" AGENT_SWEEP_SECRET_SCAN=none
+        hash -r
+        assert_fails "Python-only fixture excludes jq" command -v jq
+        assert_fails "Python preflight checks individual groups" validate_commit_plan "$plan" "$repo_path"
+        assert_contains "$VALIDATION_ERROR" 'Commit 2' "Python reports the empty second group"
+        plan='{"commits":[{"message":"Valid group","files":["planned.txt"]}],"push":false}'
+        assert_success "Python still accepts a meaningful group" validate_commit_plan "$plan" "$repo_path"
+        assert_equals "$before" "$(git -C "$repo_path" rev-parse HEAD)" "Python sequence inspection never commits"
+        assert_equals "$index_before" "$(git hash-object "$repo_path/.git/index")" "Python sequence inspection preserves exact index"
+        exit "$(get_exit_code)"
+    )
+    assert_equals 0 "$?" "Fallback parser applies the same ordered transition contract"
+}
+
+test_commit_sequence_binds_each_approved_group_tree() {
+    local repo_path plan before intermediate_blob final_blob
+    repo_path=$(create_test_repo)
+    printf 'approved staged version\n' > "$repo_path/README.md"
+    git -C "$repo_path" add README.md
+    intermediate_blob=$(git -C "$repo_path" rev-parse :README.md)
+    printf 'unchanged final worktree version\n' > "$repo_path/README.md"
+    final_blob=$(git hash-object "$repo_path/README.md")
+    before=$(git -C "$repo_path" rev-parse HEAD)
+    plan='{"commits":[{"message":"Approved staged group","source":"index","files":["README.md"]},{"message":"Approved final group","files":["README.md"]}],"push":false}'
+    (
+        reset_subshell_counters
+        export AGENT_SWEEP_SECRET_SCAN=none
+        local mutation_repo="$repo_path" replacement_blob=""
+        # Inject a peer staging change at the existing validation/execution
+        # boundary. Both Git and the executor remain real; final tree is equal.
+        log_info() {
+            if [[ "$1" == 'Applying commit 1...' && -z "$replacement_blob" ]]; then
+                printf 'peer staged replacement\n' > "$mutation_repo/README.md"
+                git -C "$mutation_repo" add README.md || return 1
+                replacement_blob=$(git -C "$mutation_repo" rev-parse :README.md) || return 1
+                printf 'unchanged final worktree version\n' > "$mutation_repo/README.md"
+            fi
+        }
+        assert_fails "Equal final tree cannot hide an unapproved intermediate tree" execute_commit_plan "$plan" "$repo_path"
+        assert_not_equals "$intermediate_blob" "$replacement_blob" "The staged mutation really changed the intermediate blob"
+        assert_equals "$before" "$(git -C "$repo_path" rev-parse HEAD)" "Intermediate identity drift is refused before any commit"
+        assert_equals "$replacement_blob" "$(git -C "$repo_path" rev-parse :README.md)" "The peer staging change is preserved"
+        assert_equals "$final_blob" "$(git hash-object "$repo_path/README.md")" "The unchanged final worktree remains intact"
+        exit "$(get_exit_code)"
+    )
+    assert_equals 0 "$?" "Execution binds every approved group and preserves concurrent edits"
 }
 
 test_commit_accepts_fully_staged_planned_paths_with_worktree_group() {
@@ -2120,6 +2289,12 @@ run_test test_commit_execution_file_modification
 run_test test_commit_execution_validates_first
 run_test test_commit_preserves_unrelated_partial_staging
 run_test test_commit_refusal_preserves_planned_partial_staging
+run_test test_commit_sequence_rejects_late_noop_before_mutation
+run_test test_commit_sequence_rejects_late_partial_staging_before_mutation
+run_test test_commit_sequence_preserves_ordered_index_and_worktree_versions
+run_test test_commit_sequence_checks_intermediate_candidate_policies
+run_test test_commit_sequence_python_preflight_preserves_group_boundaries
+run_test test_commit_sequence_binds_each_approved_group_tree
 run_test test_commit_accepts_fully_staged_planned_paths_with_worktree_group
 run_test test_commit_preserves_unusual_names_and_deletions
 run_test test_commit_publishes_multi_group_deletions

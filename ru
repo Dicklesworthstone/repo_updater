@@ -8439,17 +8439,33 @@ stage_commit_candidate_path() {
     esac
 }
 
-# Build a complete candidate in a private Git index. No peer staging is read
-# into the candidate, and literal NUL-delimited paths preserve unusual names.
+# Build the ordered candidate in private indices. The simulated staged index
+# follows the same per-path reconciliation as execution, so a later index group
+# sees earlier committed versions rather than stale original staging. Optional
+# checks reject impossible transitions and apply policy to each historical tree.
 prepare_commit_plan_index() {
     local plan_json="$1" repo_path="$2" index_file="$3" base_head="${4:-HEAD}"
-    local file source manifest="${index_file}.paths"
+    local check_groups="${5:-false}" check_policies="${6:-false}"
+    local file source manifest="${index_file}.paths" source_index="${index_file}.source"
+    local original_index previous_tree group_tree group=1
+    local -a group_paths=()
     # Rebuild against the original plan base. An earlier group may have
     # already committed a deletion, so the current HEAD cannot identify it.
     GIT_INDEX_FILE="$index_file" git -C "$repo_path" read-tree "$base_head" || return 1
+    original_index=$(git -C "$repo_path" rev-parse --git-path index) || return 1
+    [[ "$original_index" == /* ]] || original_index="$repo_path/$original_index"
+    if [[ ! -f "$original_index" ]] || ! cp "$original_index" "$source_index"; then
+        VALIDATION_ERROR="Cannot inspect the original staged index"
+        return 1
+    fi
+    previous_tree=$(git -C "$repo_path" rev-parse --verify "$base_head^{tree}") || return 1
+    : > "$index_file.trees" || return 1
     if command -v jq >/dev/null 2>&1; then
         printf '%s' "$plan_json" | jq -j '.commits[].files[] | ., "\u0000"' > "$manifest" || return 1
-        printf '%s' "$plan_json" | jq -j '.commits[] | (.source // "worktree") as $source | .files[] | $source, "\u0000", ., "\u0000"' > "$index_file.entries" || return 1
+        printf '%s' "$plan_json" | jq -j '.commits | to_entries[] | . as $group |
+            (.value.source // "worktree") as $source |
+            (.value.files[] | $source, "\u0000", ., "\u0000"),
+            "commit\u0000", ($group.key + 1 | tostring), "\u0000"' > "$index_file.entries" || return 1
     elif command -v python3 >/dev/null 2>&1; then
         RU_COMMIT_PLAN_JSON="$plan_json" python3 - < <(printf '%s\n' 'import json, os, sys
 plan = json.loads(os.environ["RU_COMMIT_PLAN_JSON"])
@@ -8460,19 +8476,49 @@ for commit in plan["commits"]:
         sys.stdout.buffer.write(path.encode("utf-8") + b"\0")') > "$manifest" || return 1
         RU_COMMIT_PLAN_JSON="$plan_json" python3 - < <(printf '%s\n' 'import json, os, sys
 plan = json.loads(os.environ["RU_COMMIT_PLAN_JSON"])
-for commit in plan["commits"]:
+for number, commit in enumerate(plan["commits"], 1):
     source = commit.get("source", "worktree")
     if source not in ("worktree", "index"):
         raise ValueError("Invalid candidate source")
     for path in commit["files"]:
-        sys.stdout.buffer.write(source.encode("ascii") + b"\0" + path.encode("utf-8") + b"\0")') > "$index_file.entries" || return 1
+        sys.stdout.buffer.write(source.encode("ascii") + b"\0" + path.encode("utf-8") + b"\0")
+    sys.stdout.buffer.write(b"commit\0" + str(number).encode("ascii") + b"\0")') > "$index_file.entries" || return 1
     else
         return 1
     fi
     while IFS= read -r -d '' source && IFS= read -r -d '' file; do
+        if [[ "$source" == commit ]]; then
+            [[ "$file" == "$group" && ${#group_paths[@]} -gt 0 ]] || return 1
+            group_tree=$(GIT_INDEX_FILE="$index_file" git -C "$repo_path" write-tree) || return 1
+            if [[ "$check_groups" == true && "$group_tree" == "$previous_tree" ]]; then
+                VALIDATION_ERROR="Commit $group has no changes after the preceding planned groups"
+                return 1
+            fi
+            printf '%s\0' "${group_paths[@]}" > "$index_file.group-paths" || return 1
+            if [[ "$check_policies" == true ]]; then
+                validate_commit_group_policies "$repo_path" "$index_file" "$index_file.group-paths" \
+                    "$index_file.group-$group" "$group" || return 1
+            fi
+            printf '%s\n' "$group_tree" >> "$index_file.trees" || return 1
+            GIT_INDEX_FILE="$source_index" git --literal-pathspecs -C "$repo_path" \
+                reset -q "$group_tree" -- "${group_paths[@]}" || return 1
+            previous_tree="$group_tree"
+            group=$((group + 1))
+            group_paths=()
+            continue
+        fi
+        [[ "$source" == worktree || "$source" == index ]] || return 1
         file="${file#./}"
-        stage_commit_candidate_path "$repo_path" "$index_file" "$source" "$file" "$base_head" || return 1
+        if [[ "$check_groups" == true && "$source" == worktree ]] &&
+           ! GIT_INDEX_FILE="$source_index" git --literal-pathspecs -C "$repo_path" diff --cached --quiet "$previous_tree" -- "$file" &&
+           ! GIT_INDEX_FILE="$source_index" git --literal-pathspecs -C "$repo_path" diff --quiet -- "$file"; then
+            VALIDATION_ERROR="Commit $group conflicts with existing partial staging on a planned path: $file"
+            return 1
+        fi
+        GIT_INDEX_FILE="$source_index" stage_commit_candidate_path "$repo_path" "$index_file" "$source" "$file" "$base_head" || return 1
+        group_paths+=("$file")
     done < "$index_file.entries"
+    [[ "$group" -gt 1 && ${#group_paths[@]} -eq 0 ]]
 }
 
 # Check scanner protocol and process outcome without accepting coerced booleans.
@@ -8510,12 +8556,64 @@ except (ValueError, KeyError, TypeError):
     fi
 }
 
+# Check the exact blobs in one planned commit, including intermediate staged
+# versions that a later group may replace. Run before any real commit so a
+# late policy failure cannot strand an otherwise predictable partial plan.
+validate_commit_group_policies() {
+    local repo_path="$1" index_file="$2" paths_file="$3" snapshot_dir="$4" group="$5"
+    if ! materialize_secret_candidate "$repo_path" "$index_file" "$snapshot_dir"; then
+        VALIDATION_ERROR="Cannot inspect candidate file contents for commit $group"
+        return 1
+    fi
+    local planned_path size_mb
+    while IFS= read -r -d '' planned_path; do
+        [[ -f "$snapshot_dir/$planned_path" ]] || continue
+        if is_file_too_large "$snapshot_dir/$planned_path"; then
+            size_mb=$(get_file_size_mb "$snapshot_dir/$planned_path")
+            VALIDATION_ERROR="Commit $group: File too large: $planned_path (${size_mb}MB exceeds configured file size limit)"
+            return 1
+        fi
+        if is_binary_file "$snapshot_dir/$planned_path"; then
+            if ! is_binary_allowed "$planned_path"; then
+                VALIDATION_ERROR="Commit $group: Binary file not allowed: $planned_path"
+                return 1
+            fi
+            VALIDATION_WARNINGS+=("Commit $group: Binary file included: $planned_path (explicitly allowed)")
+        fi
+    done < "$paths_file"
+    local secret_mode="${AGENT_SWEEP_SECRET_SCAN:-warn}"
+    case "$secret_mode" in none|warn|block) ;; *) VALIDATION_ERROR="Invalid secret scan mode: $secret_mode"; return 1 ;; esac
+    if [[ "$secret_mode" != none ]]; then
+        local secret_result secret_exit=0 findings="Secrets detected in changes" joined raw_findings
+        secret_result=$(run_secret_scan "$repo_path" candidate "$index_file") || secret_exit=$?
+        if ! validate_secret_scan_result "$secret_result" "$secret_exit"; then
+            secret_exit=3
+        fi
+        if [[ "$secret_exit" -ne 0 ]]; then
+            if command -v jq >/dev/null 2>&1; then
+                joined=$(printf '%s\n' "$secret_result" | jq -r '.findings[]?' 2>/dev/null | paste -sd ';' -)
+                [[ -z "$joined" ]] || findings="$joined"
+            else
+                raw_findings=$(json_get_field "$secret_result" findings) || raw_findings=""
+                [[ -z "$raw_findings" ]] || findings="$raw_findings"
+            fi
+            if [[ "$secret_mode" == block ]]; then
+                VALIDATION_ERROR="Commit $group: Secret scan did not pass: $findings"
+                return 1
+            fi
+            VALIDATION_WARNINGS+=("Commit $group: Secret scan warning: $findings")
+        fi
+    fi
+    return 0
+}
+
 validate_commit_plan() {
     local plan_json="$1"
     local repo_path="$2"
 
     VALIDATION_ERROR=""
     VALIDATION_WARNINGS=()
+    COMMIT_PLAN_VALIDATED_GROUP_TREES=()
 
     if [[ -z "$plan_json" ]]; then
         VALIDATION_ERROR="Commit plan is empty"
@@ -8722,69 +8820,20 @@ except (ValueError, KeyError, TypeError, UnicodeError) as error:
     validation_dir=$(mktemp -d "${TMPDIR:-/tmp}/ru-plan-validation.XXXXXX") || return 1
     validation_index="$validation_dir/index"
     COMMIT_PLAN_BASE_HEAD=$(git -C "$repo_path" rev-parse --verify HEAD) || return 1
-    if ! prepare_commit_plan_index "$plan_json" "$repo_path" "$validation_index" "$COMMIT_PLAN_BASE_HEAD"; then
-        VALIDATION_ERROR="Cannot materialize every planned file or deletion"
+    if ! prepare_commit_plan_index "$plan_json" "$repo_path" "$validation_index" "$COMMIT_PLAN_BASE_HEAD" true true; then
+        [[ -n "$VALIDATION_ERROR" ]] || VALIDATION_ERROR="Cannot materialize every planned file or deletion"
         return 1
     fi
     COMMIT_PLAN_VALIDATED_TREE=$(GIT_INDEX_FILE="$validation_index" git -C "$repo_path" write-tree) || return 1
-    # Policies inspect exactly the blobs Git would commit, including clean
-    # filters and symlink contents, rather than a different worktree view.
-    if ! materialize_secret_candidate "$repo_path" "$validation_index" "$validation_dir/files"; then
-        VALIDATION_ERROR="Cannot inspect candidate file contents"
-        return 1
-    fi
-    local planned_path size_mb
-    while IFS= read -r -d '' planned_path; do
-        planned_path="${planned_path#./}"
-        [[ -f "$validation_dir/files/$planned_path" ]] || continue
-        if is_file_too_large "$validation_dir/files/$planned_path"; then
-            size_mb=$(get_file_size_mb "$validation_dir/files/$planned_path")
-            VALIDATION_ERROR="File too large: $planned_path (${size_mb}MB exceeds configured file size limit)"
-            return 1
-        fi
-        if is_binary_file "$validation_dir/files/$planned_path"; then
-            if ! is_binary_allowed "$planned_path"; then
-                VALIDATION_ERROR="Binary file not allowed: $planned_path"
-                return 1
-            fi
-            VALIDATION_WARNINGS+=("Binary file included: $planned_path (explicitly allowed)")
-        fi
-    done < "$validation_index.paths"
-    local secret_mode="${AGENT_SWEEP_SECRET_SCAN:-warn}"
-    case "$secret_mode" in none|warn|block) ;; *) VALIDATION_ERROR="Invalid secret scan mode: $secret_mode"; return 1 ;; esac
-    if [[ "$secret_mode" != "none" ]]; then
-        local secret_result secret_exit
-        secret_result=$(run_secret_scan "$repo_path" candidate "$validation_index")
-        secret_exit=$?
-        if ! validate_secret_scan_result "$secret_result" "$secret_exit"; then
-            secret_exit=3
-        fi
-        if [[ $secret_exit -ne 0 ]]; then
-            local findings="Secrets detected in changes"
-            if command -v jq &>/dev/null; then
-                local joined
-                joined=$(echo "$secret_result" | jq -r '.findings[]?' 2>/dev/null | paste -sd ';' -)
-                [[ -n "$joined" ]] && findings="$joined"
-            else
-                local raw_findings
-                raw_findings=$(json_get_field "$secret_result" "findings" || echo "")
-                [[ -n "$raw_findings" ]] && findings="$raw_findings"
-            fi
-
-            if [[ "$secret_mode" == "block" ]]; then
-                VALIDATION_ERROR="Secret scan did not pass: $findings"
-                return 1
-            fi
-            VALIDATION_WARNINGS+=("Secret scan warning: $findings")
-        fi
-    fi
-
-    if ! prepare_commit_plan_index "$plan_json" "$repo_path" "$validation_dir/recheck" "$COMMIT_PLAN_BASE_HEAD" ||
+    if ! prepare_commit_plan_index "$plan_json" "$repo_path" "$validation_dir/recheck" "$COMMIT_PLAN_BASE_HEAD" true ||
        [[ "$(git -C "$repo_path" rev-parse HEAD)" != "$COMMIT_PLAN_BASE_HEAD" ]] ||
-       [[ "$(GIT_INDEX_FILE="$validation_dir/recheck" git -C "$repo_path" write-tree)" != "$COMMIT_PLAN_VALIDATED_TREE" ]]; then
+       [[ "$(GIT_INDEX_FILE="$validation_dir/recheck" git -C "$repo_path" write-tree)" != "$COMMIT_PLAN_VALIDATED_TREE" ]] ||
+       [[ "$(< "$validation_index.trees")" != "$(< "$validation_dir/recheck.trees")" ]]; then
         VALIDATION_ERROR="Candidate content changed during validation"
         return 1
     fi
+    mapfile -t COMMIT_PLAN_VALIDATED_GROUP_TREES < "$validation_index.trees" || return 1
+    [[ ${#COMMIT_PLAN_VALIDATED_GROUP_TREES[@]} -eq "$commit_count" ]] || return 1
 
     local warn
     # Use ${arr[@]+"${arr[@]}"} pattern for Bash 4.0-4.3 empty array safety
@@ -8803,7 +8852,7 @@ except (ValueError, KeyError, TypeError, UnicodeError) as error:
 #------------------------------------------------------------------------------
 
 # Stage files and create a commit.
-# Args: repo_path, commit_index, message, expected_head, approved_tree, full_plan, base_head, source, checkout selection, files...
+# Args: repo_path, commit_index, message, expected_head, approved_tree, full_plan, base_head, source, checkout selection, approved group tree, files...
 # Returns: 0=success, 1=failure
 commit_plan_stage_and_commit() {
     local repo_path="$1"
@@ -8811,7 +8860,8 @@ commit_plan_stage_and_commit() {
     local message="$3"
     local expected_head="$4" approved_tree="$5" full_plan="$6"
     local base_head="$7" commit_source="$8" checkout_selection="$9"
-    shift 9
+    local approved_group_tree="${10}"
+    shift 10
     local -a candidate_paths=("$@")
 
     if [[ -z "$repo_path" || ! -d "$repo_path" ]]; then
@@ -8888,6 +8938,10 @@ commit_plan_stage_and_commit() {
     fi
 
     expected_tree=$(GIT_INDEX_FILE="$candidate_index" git -C "$repo_path" write-tree) || return 1
+    if [[ "$expected_tree" != "$approved_group_tree" ]]; then
+        log_error "Commit $commit_index candidate changed since sequence validation"
+        return 1
+    fi
     local secret_mode="${AGENT_SWEEP_SECRET_SCAN:-warn}" secret_result secret_exit=0
     case "$secret_mode" in none|warn|block) ;; *) log_error "Invalid secret scan mode: $secret_mode"; return 1 ;; esac
     if [[ "$secret_mode" != none ]]; then
@@ -9209,6 +9263,7 @@ execute_commit_plan() {
     fi
 
     local approved_tree="$COMMIT_PLAN_VALIDATED_TREE" expected_head="$COMMIT_PLAN_BASE_HEAD"
+    local -a approved_group_trees=("${COMMIT_PLAN_VALIDATED_GROUP_TREES[@]}")
 
     local push_flag
     push_flag=$(json_get_field "$plan_json" "push" || echo "")
@@ -9243,7 +9298,7 @@ execute_commit_plan() {
         fi
 
         log_info "Applying commit $commit_index..."
-        if ! commit_plan_stage_and_commit "$repo_path" "$commit_index" "$message" "$expected_head" "$approved_tree" "$plan_json" "$COMMIT_PLAN_BASE_HEAD" "$commit_source" "$checkout_selection" "${commit_files[@]}"; then
+        if ! commit_plan_stage_and_commit "$repo_path" "$commit_index" "$message" "$expected_head" "$approved_tree" "$plan_json" "$COMMIT_PLAN_BASE_HEAD" "$commit_source" "$checkout_selection" "${approved_group_trees[commit_index-1]}" "${commit_files[@]}"; then
             return 1
         fi
         next_head=$(git -C "$repo_path" rev-parse --verify HEAD) || return 1
