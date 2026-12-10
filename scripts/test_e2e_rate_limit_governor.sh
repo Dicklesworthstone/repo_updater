@@ -57,6 +57,9 @@ source_ru_function "is_positive_int"
 source_ru_function "retry_with_backoff"
 source_ru_function "get_target_parallelism"
 source_ru_function "update_github_rate_limit"
+source_ru_function "model_rate_limit_log_stat"
+source_ru_function "model_rate_limit_log_bytes"
+source_ru_function "count_model_rate_limit_events"
 source_ru_function "check_model_rate_limit"
 source_ru_function "adjust_parallelism"
 source_ru_function "governor_record_error"
@@ -130,8 +133,8 @@ test_model_rate_limit_recovery() {
     check_model_rate_limit
     assert_equals "true" "${GOVERNOR_STATE[model_in_backoff]}" "backoff enabled"
 
-    # Simulate time passing and clear log contents
-    : > "$log_dir/session.log"
+    # Simulate time passing while the original error remains in the log.
+    # Re-reading the same record must not extend the deadline indefinitely.
     GOVERNOR_STATE[model_backoff_until]="$(( $(date +%s) - 1 ))"
     check_model_rate_limit
 

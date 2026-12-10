@@ -25946,10 +25946,72 @@ update_github_rate_limit() {
     fi
 }
 
-# Check for model rate limits in session logs
-# Scans recent logs for 429/rate limit patterns
+# Read a coherent log identity, byte size, and modification time on GNU/BSD hosts.
+model_rate_limit_log_stat() {
+    local snapshot
+    snapshot=$(stat -L -c '%d:%i %s %Y' -- "$1" 2>/dev/null) ||
+        snapshot=$(stat -L -f '%d:%i %z %m' -- "$1" 2>/dev/null) || return 1
+    [[ "$snapshot" =~ ^[0-9]+:[0-9]+\ [0-9]+\ [0-9]+$ ]] || return 1
+    printf '%s\n' "$snapshot"
+}
+
+# Read a bounded byte range without assuming GNU dd skip/count extensions.
+model_rate_limit_log_bytes() {
+    local log_file="$1" offset="$2" length="$3"
+    [[ "$length" -gt 0 ]] || return 0
+    tail -c "+$((offset + 1))" "$log_file" 2>/dev/null | head -c "$length" 2>/dev/null
+    local -a read_status=("${PIPESTATUS[@]}")
+    # head may close its pipe while tail still has later appended bytes to write.
+    [[ "${read_status[1]}" -eq 0 && ( "${read_status[0]}" -eq 0 || "${read_status[0]}" -eq 141 ) ]]
+}
+
+# Count provider error events, never assistant/user text or tool-result contents.
+# Raw diagnostics retain the formats emitted by older non-JSON CLI sessions.
+count_model_rate_limit_events() {
+    jq -Rsc '
+        def limited_status: . == 429 or . == 529 or . == "429" or . == "529";
+        def limited_code:
+            . == "rate_limit" or . == "rate_limit_error" or
+            . == "overloaded" or . == "overloaded_error";
+        def provider_error:
+            if type == "object" then
+                ((.type // .code // "") | limited_code) or
+                ([.status, .status_code, .error_status] | any(limited_status))
+            else limited_code end;
+        def legacy_error:
+            if type != "string" then false else
+                gsub("\u001b\\[[0-?]*[ -/]*[@-~]"; "") |
+                test("^\\s*(?:(?:API[ ]+)?Error:[ ]*(?:429|529)(?:[ :]|$)|(?:RateLimitError|OverloadedError):|API[ ]+rate[ ]limit[ ]exceeded\\b|Service[ ]overloaded(?:[, :]|$))"; "i")
+            end;
+        def provider_event:
+            if type != "object" then false
+            elif .type == "error" then (.error | provider_error)
+            elif .type == "stream_event" then
+                (.event | if type == "object" then
+                    .type == "error" and (.error | provider_error)
+                else false end)
+            elif .type == "assistant" then (.error | limited_code)
+            elif .type == "system" and .subtype == "api_retry" then
+                (.error_status | limited_status) or (.error | limited_code)
+            elif .type == "rate_limit_event" then
+                (.rate_limit_info | if type == "object" then .status == "rejected" else false end)
+            elif .type == "result" then
+                (.api_error_status | limited_status) or
+                ((.is_error == true or ((.subtype // "") | startswith("error_"))) and
+                    ((.error | provider_error) or (.result | legacy_error) or
+                     any(.errors[]?; legacy_error)))
+            else false end;
+        [split("\n")[] | select(length > 0) | . as $line |
+            (try (fromjson | provider_event) catch ($line | legacy_error)) |
+            select(.)] | length
+    ' 2>/dev/null
+}
+
+# Check fresh, complete records once, using per-file byte cursors. Appending the
+# same error again is a new event; touching a file or rereading it is not.
 # Sets: GOVERNOR_STATE[model_in_backoff], GOVERNOR_STATE[model_backoff_until]
 check_model_rate_limit() {
+    local LC_ALL=C
     local state_dir="${RU_STATE_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/ru}"
     local -a log_dirs=()
     local today
@@ -25966,7 +26028,8 @@ check_model_rate_limit() {
         log_dirs+=("$state_dir/logs/$yesterday")
     fi
 
-    # Look for 429 responses in recent log files (last 5 minutes)
+    # The first observation ignores files older than five minutes. Later polls
+    # consume only new records, so active logs cannot keep an old error alive.
     local recent_429s=0
     local now
     now=$(date +%s)
@@ -25983,12 +26046,12 @@ check_model_rate_limit() {
     fi
 
     local -a log_files=()
-    local log_dir
+    local log_dir log_file
     for log_dir in "${log_dirs[@]}"; do
         if [[ -d "$log_dir" ]]; then
-            while IFS= read -r log_file; do
+            while IFS= read -r -d '' log_file; do
                 [[ -n "$log_file" ]] && log_files+=("$log_file")
-            done < <(find "$log_dir" -name "*.log" -type f 2>/dev/null)
+            done < <(find "$log_dir" -name "*.log" -type f -print0 2>/dev/null)
         fi
     done
 
@@ -25997,9 +26060,9 @@ check_model_rate_limit() {
     if [[ -n "$run_id" ]]; then
         local worktrees_dir="$state_dir/worktrees/$run_id"
         if [[ -d "$worktrees_dir" ]]; then
-            while IFS= read -r log_file; do
+            while IFS= read -r -d '' log_file; do
                 [[ -n "$log_file" ]] && log_files+=("$log_file")
-            done < <(find "$worktrees_dir" -path "*/.ru/session.log" -type f 2>/dev/null)
+            done < <(find "$worktrees_dir" -path "*/.ru/session.log" -type f -print0 2>/dev/null)
         fi
     fi
 
@@ -26007,23 +26070,88 @@ check_model_rate_limit() {
         return 0
     fi
 
-    # Find log files modified in last 5 minutes and grep for rate limit patterns
-    local log_file
+    local snapshot identity size mtime cursor_key offset seen_size anchor discard_partial
+    local chunk complete events count next_offset next_anchor anchor_length actual_anchor
+    local after_snapshot after_identity after_size
     for log_file in "${log_files[@]}"; do
-        if [[ -f "$log_file" ]]; then
-            local mtime
-            if declare -f get_file_mtime_epoch &>/dev/null; then
-                mtime=$(get_file_mtime_epoch "$log_file")
-            else
-                mtime=$(stat -c %Y "$log_file" 2>/dev/null || stat -f %m "$log_file" 2>/dev/null || echo 0)
-            fi
-            [[ "$mtime" =~ ^[0-9]+$ ]] || mtime=0
-            if [[ "$mtime" -gt "$five_min_ago" ]]; then
-                if grep -qiE 'rate[ .]limit|429|overloaded' "$log_file" 2>/dev/null; then
-                    ((recent_429s++))
-                fi
+        snapshot=$(model_rate_limit_log_stat "$log_file") || continue
+        identity=${snapshot%% *}
+        snapshot=${snapshot#* }
+        size=${snapshot%% *}
+        mtime=${snapshot##* }
+        cursor_key="model_log:$log_file"
+        offset=${GOVERNOR_STATE["$cursor_key:offset"]:-0}
+        seen_size=${GOVERNOR_STATE["$cursor_key:size"]:-0}
+        anchor=${GOVERNOR_STATE["$cursor_key:anchor"]:-}
+        discard_partial=${GOVERNOR_STATE["$cursor_key:partial"]:-false}
+
+        # Inode changes detect rotation. Size and a bounded prefix anchor also
+        # detect copytruncate, including truncation followed by rapid regrowth.
+        if [[ "${GOVERNOR_STATE["$cursor_key:identity"]:-}" != "$identity" ||
+              "$size" -lt "$seen_size" || "$size" -lt "$offset" ]]; then
+            offset=0 anchor="" discard_partial=false
+        elif [[ -n "$anchor" ]]; then
+            anchor_length=${#anchor}
+            actual_anchor=$(model_rate_limit_log_bytes "$log_file" "$((offset - anchor_length))" "$anchor_length" && printf '.') || continue
+            actual_anchor=${actual_anchor%.}
+            if [[ "$actual_anchor" != "$anchor" ]]; then
+                offset=0 anchor="" discard_partial=false
             fi
         fi
+
+        count=0 complete="" next_offset=$offset
+        if [[ "$mtime" -le "$five_min_ago" ]]; then
+            # Baseline stale bytes now; a later append must not revive them.
+            next_offset=$size
+            discard_partial=false
+            if [[ "$size" -gt 0 ]]; then
+                chunk=$(model_rate_limit_log_bytes "$log_file" "$((size - 1))" 1 && printf '.') || continue
+                chunk=${chunk%.}
+                [[ ${#chunk} -eq 1 ]] || continue
+                [[ "$chunk" == $'\n' ]] || discard_partial=true
+            fi
+        elif [[ "$size" -gt "$offset" ]]; then
+            chunk=$(model_rate_limit_log_bytes "$log_file" "$offset" "$((size - offset))" && printf '.') || continue
+            chunk=${chunk%.}
+            [[ ${#chunk} -eq $((size - offset)) ]] || continue
+            # Writers can be in the middle of a JSON record. Leave that suffix
+            # unread until its terminating newline arrives on a later poll.
+            if [[ "$chunk" == *$'\n'* ]]; then
+                complete="${chunk%$'\n'*}"$'\n'
+                next_offset=$((offset + ${#complete}))
+                events=$complete
+                if [[ "$discard_partial" == true ]]; then
+                    events=${events#*$'\n'}
+                    discard_partial=false
+                fi
+                count=$(printf '%s' "$events" | count_model_rate_limit_events) || continue
+                [[ "$count" =~ ^[0-9]+$ ]] || continue
+            fi
+        fi
+
+        anchor_length=$next_offset
+        [[ "$anchor_length" -le 256 ]] || anchor_length=256
+        next_anchor=$(model_rate_limit_log_bytes "$log_file" "$((next_offset - anchor_length))" "$anchor_length" && printf '.') || continue
+        next_anchor=${next_anchor%.}
+        [[ ${#next_anchor} -eq "$anchor_length" ]] || continue
+        if [[ "$mtime" -gt "$five_min_ago" ]]; then
+            actual_anchor="$anchor$complete"
+            actual_anchor=${actual_anchor: -anchor_length}
+            [[ "$next_anchor" == "$actual_anchor" ]] || continue
+        fi
+
+        # Do not consume a snapshot that was rotated or truncated while read.
+        after_snapshot=$(model_rate_limit_log_stat "$log_file") || continue
+        after_identity=${after_snapshot%% *}
+        after_snapshot=${after_snapshot#* }
+        after_size=${after_snapshot%% *}
+        [[ "$after_identity" == "$identity" && "$after_size" -ge "$size" ]] || continue
+        GOVERNOR_STATE["$cursor_key:identity"]=$identity
+        GOVERNOR_STATE["$cursor_key:offset"]=$next_offset
+        GOVERNOR_STATE["$cursor_key:size"]=$size
+        GOVERNOR_STATE["$cursor_key:anchor"]=$next_anchor
+        GOVERNOR_STATE["$cursor_key:partial"]=$discard_partial
+        recent_429s=$((recent_429s + count))
     done
 
     if [[ "$recent_429s" -gt 0 ]]; then
@@ -26032,6 +26160,7 @@ check_model_rate_limit() {
         GOVERNOR_STATE[model_backoff_until]="$backoff_until"
         log_warn "Model rate limit detected ($recent_429s hits), backing off until $(date -d "@$backoff_until" +%H:%M:%S 2>/dev/null || date -r "$backoff_until" +%H:%M:%S 2>/dev/null || echo 'soon')"
     fi
+    return 0
 }
 
 # Record an error for circuit breaker tracking

@@ -475,6 +475,9 @@ MOCK_GH
 # Tests: check_model_rate_limit (bd-0l0g)
 #==============================================================================
 
+source_ru_function "model_rate_limit_log_stat"
+source_ru_function "model_rate_limit_log_bytes"
+source_ru_function "count_model_rate_limit_events"
 source_ru_function "check_model_rate_limit"
 
 test_check_model_rate_limit_detects_429_in_logs() {
@@ -623,6 +626,199 @@ test_check_model_rate_limit_no_log_dir() {
     log_test_pass "$test_name"
 }
 
+test_model_rate_limit_provider_event_formats() {
+    local test_name="model rate events: provider metadata detects real throttling"
+    log_test_start "$test_name"
+
+    local event count
+    local -a events=(
+        '{"type":"error","error":{"type":"rate_limit_error","message":"request rejected"}}'
+        '{"type":"error","error":{"type":"overloaded_error","message":"capacity exceeded"}}'
+        '{"type":"stream_event","event":{"type":"error","error":{"type":"overloaded_error"}}}'
+        '{"type":"assistant","error":"rate_limit","message":{"content":[{"type":"text","text":"request rejected"}]}}'
+        '{"type":"assistant","error":"overloaded"}'
+        '{"type":"system","subtype":"api_retry","error_status":429,"attempt":1}'
+        '{"type":"system","subtype":"api_retry","error_status":529,"error":"overloaded"}'
+        '{"type":"rate_limit_event","rate_limit_info":{"status":"rejected"}}'
+        '{"type":"result","subtype":"success","is_error":false,"api_error_status":429}'
+        '{"type":"result","subtype":"error_during_execution","errors":["API Error: 529 overloaded"]}'
+        '{"type":"result","subtype":"success","is_error":true,"result":"API Error: 429 Too Many Requests"}'
+    )
+    for event in "${events[@]}"; do
+        count=$(printf '%s\n' "$event" | count_model_rate_limit_events)
+        assert_equals "1" "$count" "provider event detected: $event"
+    done
+
+    log_test_pass "$test_name"
+}
+
+test_model_rate_limit_ignores_transcript_text() {
+    local test_name="model rate events: transcript text cannot masquerade as provider errors"
+    log_test_start "$test_name"
+
+    local event count
+    local -a events=(
+        '{"type":"assistant","message":{"content":[{"type":"text","text":"Review HTTP 429 and overloaded operator handling."}]}}'
+        '{"type":"assistant","message":{"content":[{"type":"text","text":"API Error: 429 Too Many Requests"}]}}'
+        '{"type":"assistant","error":"server_error","message":{"content":[{"type":"text","text":"429 retry test"}]}}'
+        '{"type":"user","message":{"content":[{"type":"text","text":"Error: 429 Too Many Requests"}]}}'
+        '{"type":"user","message":{"content":[{"type":"tool_result","is_error":true,"content":"API rate limit exceeded"}]}}'
+        '{"type":"result","subtype":"success","is_error":false,"result":"API Error: 429 Too Many Requests"}'
+        '{"type":"result","subtype":"error_during_execution","errors":["Test failed: expected HTTP 429"]}'
+        '{"type":"rate_limit_event","rate_limit_info":{"status":"allowed_warning"}}'
+        '{"type":"system","subtype":"init","error_status":429}'
+        '{"type":"error","error":{"type":"invalid_request_error","message":"The input contained 429"}}'
+        '"API rate limit exceeded"'
+        'Normal review of rate limit tests and 429 responses'
+    )
+    for event in "${events[@]}"; do
+        count=$(printf '%s\n' "$event" | count_model_rate_limit_events)
+        assert_equals "0" "$count" "transcript ignored: $event"
+    done
+
+    log_test_pass "$test_name"
+}
+
+test_check_model_rate_limit_clean_worktree_allows_scheduling() {
+    local test_name="check_model_rate_limit: clean worktree mentioning 429 allows scheduling"
+    log_test_start "$test_name"
+    reset_governor_state
+    local test_env
+    test_env=$(create_test_env)
+    local RU_STATE_DIR="$test_env/state/ru" REVIEW_RUN_ID=governor-test
+    local log_dir="$RU_STATE_DIR/worktrees/$REVIEW_RUN_ID/owner répo/.ru"
+    mkdir -p "$log_dir"
+    printf '%300s\n' 'Reviewing résumé tests' > "$log_dir/session.log"
+    printf '%s\n' '{"type":"assistant","message":{"content":[{"type":"text","text":"I will review the HTTP 429 retry handler and overloaded operator implementation."}]}}' >> "$log_dir/session.log"
+
+    check_model_rate_limit
+    assert_equals "false" "${GOVERNOR_STATE[model_in_backoff]}" "ordinary model output does not block review"
+    assert_exit_code 0 "next repository is admitted" can_start_new_session 0
+
+    printf '%s\n' '{"type":"assistant","error":"rate_limit","message":{"content":[]}}' >> "$log_dir/session.log"
+    check_model_rate_limit
+    assert_equals "true" "${GOVERNOR_STATE[model_in_backoff]}" "fresh provider error starts backoff"
+    assert_exit_code 1 "fresh rate limit blocks admission" can_start_new_session 0
+    log_test_pass "$test_name"
+}
+
+test_check_model_rate_limit_consumes_each_event_once() {
+    local test_name="check_model_rate_limit: rereads and benign appends never renew old errors"
+    log_test_start "$test_name"
+    reset_governor_state
+    local test_env
+    test_env=$(create_test_env)
+    local RU_STATE_DIR="$test_env/state/ru"
+    local log_dir deadline
+    log_dir="$RU_STATE_DIR/logs/$(date +%Y-%m-%d)"
+    mkdir -p "$log_dir"
+    printf '%s\n' '{"type":"error","error":{"type":"rate_limit_error"}}' > "$log_dir/session.log"
+    check_model_rate_limit
+    assert_equals "true" "${GOVERNOR_STATE[model_in_backoff]}" "initial event blocks"
+
+    deadline=$(($(date +%s) + 20))
+    GOVERNOR_STATE[model_backoff_until]=$deadline
+    touch "$log_dir/session.log"
+    check_model_rate_limit
+    assert_equals "$deadline" "${GOVERNOR_STATE[model_backoff_until]}" "touching log preserves original deadline"
+
+    printf '%s\n' '{"type":"assistant","message":{"content":[{"type":"text","text":"429 handling is now fixed"}]}}' >> "$log_dir/session.log"
+    check_model_rate_limit
+    assert_equals "$deadline" "${GOVERNOR_STATE[model_backoff_until]}" "benign append preserves original deadline"
+
+    GOVERNOR_STATE[model_backoff_until]=$(($(date +%s) - 1))
+    check_model_rate_limit
+    assert_equals "false" "${GOVERNOR_STATE[model_in_backoff]}" "same event expires even in a recent log"
+    assert_exit_code 0 "scheduling resumes after backoff" can_start_new_session 0
+
+    printf '%s\n' '{"type":"error","error":{"type":"rate_limit_error"}}' >> "$log_dir/session.log"
+    check_model_rate_limit
+    assert_equals "true" "${GOVERNOR_STATE[model_in_backoff]}" "identical newly appended event starts fresh backoff"
+    log_test_pass "$test_name"
+}
+
+test_check_model_rate_limit_waits_for_complete_record() {
+    local test_name="check_model_rate_limit: partial provider records are consumed when complete"
+    log_test_start "$test_name"
+    reset_governor_state
+    local test_env
+    test_env=$(create_test_env)
+    local RU_STATE_DIR="$test_env/state/ru"
+    local log_dir
+    log_dir="$RU_STATE_DIR/logs/$(date +%Y-%m-%d)"
+    mkdir -p "$log_dir"
+    printf '%s' '{"type":"error","error":{"type":"rate_' > "$log_dir/session.log"
+    check_model_rate_limit
+    assert_equals "false" "${GOVERNOR_STATE[model_in_backoff]}" "unfinished record does not block"
+    printf '%s' 'limit_error"}}' >> "$log_dir/session.log"
+    check_model_rate_limit
+    assert_equals "false" "${GOVERNOR_STATE[model_in_backoff]}" "record waits for newline boundary"
+    printf '\n' >> "$log_dir/session.log"
+    check_model_rate_limit
+    assert_equals "true" "${GOVERNOR_STATE[model_in_backoff]}" "completed record blocks"
+    log_test_pass "$test_name"
+}
+
+test_check_model_rate_limit_handles_rotation_and_truncation() {
+    local test_name="check_model_rate_limit: rotation and copytruncate reset per-file cursors"
+    log_test_start "$test_name"
+    reset_governor_state
+    local test_env
+    test_env=$(create_test_env)
+    local RU_STATE_DIR="$test_env/state/ru"
+    local log_dir
+    log_dir="$RU_STATE_DIR/logs/$(date +%Y-%m-%d)"
+    local provider_error='{"type":"error","error":{"type":"rate_limit_error"}}'
+    mkdir -p "$log_dir"
+    printf '%s\n' "$provider_error" > "$log_dir/session.log"
+    check_model_rate_limit
+    GOVERNOR_STATE[model_backoff_until]=$(($(date +%s) - 1))
+    mv "$log_dir/session.log" "$test_env/rotated-session.log"
+    printf '%s\n' "$provider_error" > "$log_dir/session.log"
+    check_model_rate_limit
+    assert_equals "true" "${GOVERNOR_STATE[model_in_backoff]}" "rotated inode has its own event"
+
+    GOVERNOR_STATE[model_backoff_until]=$(($(date +%s) - 1))
+    printf '\n' > "$log_dir/session.log"
+    check_model_rate_limit
+    assert_equals "false" "${GOVERNOR_STATE[model_in_backoff]}" "truncated clean file clears expired backoff"
+    printf '%s\n' "$provider_error" >> "$log_dir/session.log"
+    check_model_rate_limit
+    assert_equals "true" "${GOVERNOR_STATE[model_in_backoff]}" "fresh error after truncation is observed"
+
+    GOVERNOR_STATE[model_backoff_until]=$(($(date +%s) - 1))
+    printf '%s\n' "$provider_error" '{"type":"assistant","message":{"content":[]}}' > "$log_dir/session.log"
+    check_model_rate_limit
+    assert_equals "true" "${GOVERNOR_STATE[model_in_backoff]}" "copytruncate regrown past old cursor is observed"
+    log_test_pass "$test_name"
+}
+
+test_check_model_rate_limit_does_not_revive_stale_errors() {
+    local test_name="check_model_rate_limit: fresh appends do not revive stale errors"
+    log_test_start "$test_name"
+    reset_governor_state
+    local test_env
+    test_env=$(create_test_env)
+    local RU_STATE_DIR="$test_env/state/ru"
+    local log_dir
+    log_dir="$RU_STATE_DIR/logs/$(date +%Y-%m-%d)"
+    mkdir -p "$log_dir"
+    printf '%s\n' 'Error: 429 Too Many Requests' > "$log_dir/session.log"
+    printf '%s' 'Old partial transcript: ' > "$log_dir/partial.log"
+    touch -d '10 minutes ago' "$log_dir/session.log" "$log_dir/partial.log" 2>/dev/null || \
+        touch -t "$(date -v-10M +%Y%m%d%H%M)" "$log_dir/session.log" "$log_dir/partial.log"
+    check_model_rate_limit
+    printf '%s\n' 'Review complete' >> "$log_dir/session.log"
+    printf '%s\n' 'Error: 429 Too Many Requests' >> "$log_dir/partial.log"
+    check_model_rate_limit
+    assert_equals "false" "${GOVERNOR_STATE[model_in_backoff]}" "stale errors and partial transcript tails stay consumed"
+
+    printf '%s\n' 'Error: 429 Too Many Requests' >> "$log_dir/session.log"
+    check_model_rate_limit
+    assert_equals "true" "${GOVERNOR_STATE[model_in_backoff]}" "new legacy error still blocks"
+    log_test_pass "$test_name"
+}
+
 run_test test_get_target_parallelism_default
 run_test test_get_target_parallelism_override
 run_test test_adjust_parallelism_normal
@@ -651,6 +847,13 @@ run_test test_check_model_rate_limit_detects_overloaded
 run_test test_check_model_rate_limit_ignores_old_logs
 run_test test_check_model_rate_limit_clears_expired_backoff
 run_test test_check_model_rate_limit_no_log_dir
+run_test test_model_rate_limit_provider_event_formats
+run_test test_model_rate_limit_ignores_transcript_text
+run_test test_check_model_rate_limit_clean_worktree_allows_scheduling
+run_test test_check_model_rate_limit_consumes_each_event_once
+run_test test_check_model_rate_limit_waits_for_complete_record
+run_test test_check_model_rate_limit_handles_rotation_and_truncation
+run_test test_check_model_rate_limit_does_not_revive_stale_errors
 
 print_results
 exit "$(get_exit_code)"

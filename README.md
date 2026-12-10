@@ -2276,7 +2276,13 @@ Normal Operation → Errors Spike → Circuit OPEN → Cool-down → Half-Open �
                        └──────── More Errors ─────────┘
 ```
 
-The governor runs as a background monitor during review sessions, checking rate limits every 30 seconds and adjusting `REVIEW_PARALLEL` dynamically.
+During review sessions, the governor checks rate limits every 30 seconds and
+adjusts admission of new sessions. Model cooldowns respond to actual provider
+error records; ordinary assistant discussion of HTTP 429 or rate limits does
+not pause the queue. Each complete log record is consumed once, so retaining an
+old error or appending normal output does not prolong its cooldown. A new error,
+including a repeated error appended later, starts a fresh pause. Partial records
+are retained until complete, and log rotation or truncation resets the cursor.
 
 ### Global Backoff Coordination
 
