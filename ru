@@ -3937,8 +3937,9 @@ _dep_scan_maven() {
         _dep_scan_error maven unsupported_scan "Maven discovery requires a regular tracked pom.xml"
         return 3
     fi
-    result=$(python3 -I - "$repo" <<'PY'
-import json
+    # Stream the embedded program concurrently with Python. A heredoc can
+    # deadlock before Python starts on systems with a small pipe capacity.
+    result=$(python3 -I - "$repo" < <(printf '%s\n' 'import json
 import os
 from pathlib import Path
 import re
@@ -3950,7 +3951,7 @@ from urllib.parse import urlsplit
 import xml.etree.ElementTree as ET
 from zipfile import ZipFile
 
-# Ask the same Resolver session that built Maven's model. The Versions plugin's
+# Ask the Resolver session that built the Maven model. Versions plugin
 # human-readable output does not establish successful lookups for current rows.
 participant = r"""
 package ru.maven;
@@ -4131,8 +4132,7 @@ except subprocess.CalledProcessError as error:
 except (OSError, ValueError, ET.ParseError) as error:
     print("Maven discovery: " + str(error), file=sys.stderr)
     sys.exit(4)
-PY
-    ) || rc=$?
+')) || rc=$?
     case "$rc" in
         0) printf '%s\n' "$result" ;;
         5) _dep_scan_error maven command_failed "Maven could not resolve the direct releases and artifacts" ;;
@@ -5414,6 +5414,18 @@ run_interruptible_ai_deadline() {
     trap - INT TERM
     [[ -z "$previous_int" ]] || eval "$previous_int"
     [[ -z "$previous_term" ]] || eval "$previous_term"
+    return "$rc"
+}
+
+# Dependency discovery and transactions must retain cancellation separately
+# from ordinary manager failures so later work cannot resume after a signal.
+run_dep_update_deadline() {
+    local rc=0
+    [[ "${dep_update_interrupted:-false}" != true ]] || return 143
+    run_interruptible_ai_deadline "$@" || rc=$?
+    if [[ "$rc" == 130 || "$rc" == 143 ]]; then
+        dep_update_interrupted=true
+    fi
     return "$rc"
 }
 
@@ -6782,7 +6794,7 @@ dep_update_repo_matches() {
             # Original source inspection invokes pip. Candidate checks only
             # read manifest/interpreter identity; owned workers already have a deadline.
             [[ "$inspection_deadline" =~ ^[0-9]+$ && -d "$inspection_dir" ]] || return 1
-            run_inherited_ai_deadline "$inspection_deadline" "$inspection_dir/python-scope.stdout" "$inspection_dir/python-scope.stderr" \
+            run_dep_update_deadline "$inspection_deadline" "$inspection_dir/python-scope.stdout" "$inspection_dir/python-scope.stderr" \
                 "$python" -I -c "$(dep_update_pip_code)" scope "$path" "$dep_update_python_context" || return "$?"
         else
             (cd "$path" && "$python" -I -c "$(dep_update_pip_code)" scope "$path" "$dep_update_python_context") || return 1
@@ -6796,18 +6808,18 @@ dep_update_repo_matches() {
     fi
     if [[ "$expected_npm_lock" == yarn.lock ]]; then
         [[ "$inspection_deadline" =~ ^[0-9]+$ && -d "$inspection_dir" ]] || return 1
-        run_inherited_ai_deadline "$inspection_deadline" "$inspection_dir/yarn-layout.json" "$inspection_dir/yarn-layout.stderr" \
+        run_dep_update_deadline "$inspection_deadline" "$inspection_dir/yarn-layout.json" "$inspection_dir/yarn-layout.stderr" \
             _dep_update_yarn_inputs "$path" || return "$?"
     elif [[ "$expected_npm_lock" == pnpm-lock.yaml ]]; then
         [[ "$inspection_deadline" =~ ^[0-9]+$ && -d "$inspection_dir" ]] || return 1
-        run_inherited_ai_deadline "$inspection_deadline" "$inspection_dir/pnpm-layout.json" "$inspection_dir/pnpm-layout.stderr" \
+        run_dep_update_deadline "$inspection_deadline" "$inspection_dir/pnpm-layout.json" "$inspection_dir/pnpm-layout.stderr" \
             _dep_update_pnpm_inputs "$path" || return "$?"
     elif [[ -n "$expected_npm_lock" ]]; then
         [[ "$(_dep_update_npm_lock_path "$path")" == "$expected_npm_lock" ]] &&
             _dep_update_evidence_file "$path" "$expected_npm_lock" || return 1
         if jq -e '.workspaces != null' "$path/package.json" >/dev/null; then
             [[ "$inspection_deadline" =~ ^[0-9]+$ && -d "$inspection_dir" ]] || return 1
-            run_inherited_ai_deadline "$inspection_deadline" "$inspection_dir/npm-layout.json" "$inspection_dir/npm-layout.stderr" \
+            run_dep_update_deadline "$inspection_deadline" "$inspection_dir/npm-layout.json" "$inspection_dir/npm-layout.stderr" \
                 _dep_update_npm_lock_inputs "$path" || return "$?"
         fi
     fi
@@ -6898,6 +6910,31 @@ dep_update_promote_candidate() {
     dep_update_repo_matches "$repo" "$before" "$ref" "$npm_lock" "$inspection_deadline" "$inspection_dir" || return 1
     git -c merge.autoStash=false -C "$repo" merge --ff-only --no-edit "$candidate" || return 1
     dep_update_repo_matches "$repo" "$candidate" "$ref" "$npm_lock" "$inspection_deadline" "$inspection_dir"
+}
+
+# Cancellation can interrupt a post-merge hook after Git installs the approved
+# commit. Observe only local Git state after the promotion worker is drained;
+# never resume package inspection, provider work, tests, or publication here.
+dep_update_observe_interrupted_promotion() {
+    local repo="$1" before="$2" ref="$3" candidate="$4"
+    local dep_update_python_context="" dep_update_pipenv_context="" dep_update_yarn_context="" dep_update_bundler_context=""
+    local status=uncertain observed_head="" observed_ref=""
+    local -x GIT_OPTIONAL_LOCKS=0
+    if git_routing_environment_safe; then
+        observed_head=$(git -C "$repo" rev-parse --verify HEAD) || observed_head=""
+        observed_ref=$(git -C "$repo" symbolic-ref --quiet HEAD) || observed_ref=""
+        # With no manager contexts or selected lock argument, this helper checks
+        # only checkout ownership, Git state, index flags and tracked contents.
+        if [[ "$observed_head" == "$candidate" && "$observed_ref" == "$ref" ]] &&
+           [[ "$(git -C "$repo" rev-parse "$candidate^@")" == "$before" ]] &&
+           dep_update_repo_matches "$repo" "$candidate" "$ref"; then
+            status=confirmed
+        fi
+    fi
+    jq -cn --arg status "$status" --arg before "$before" --arg candidate "$candidate" \
+        --arg head "$observed_head" --arg ref "$observed_ref" \
+        '{status:$status,reconciled:true,before_head:$before,approved_head:$candidate,
+          observed_head:(if $head == "" then null else $head end),observed_ref:(if $ref == "" then null else $ref end)}'
 }
 
 # A recovery receipt authorizes only the ordered commits already installed,
@@ -7101,13 +7138,36 @@ retry_dep_update_publication() {
 # operations consume the remaining original repository deadline. Failed attempts
 # remain available for inspection and cannot enter the original branch/history.
 run_dep_update_transactions() {
-    (
+    local worker="" interrupted=false rc=0 previous_int previous_term
+    previous_int=$(trap -p INT)
+    previous_term=$(trap -p TERM)
+    trap 'interrupted=true; if [[ -n "$worker" ]]; then kill -TERM "$worker" 2>/dev/null || true; fi' INT TERM
+    # The worker owns its lock and environment. Keep its PID in the dispatching
+    # shell, rather than behind a synchronous command substitution.
+    dep_update_transactions_work "$@" <&0 &
+    worker=$!
+    [[ "$interrupted" != true ]] || kill -TERM "$worker" 2>/dev/null || true
+    wait "$worker" || rc=$?
+    if [[ "$interrupted" == true ]]; then
+        while kill -0 "$worker" 2>/dev/null; do wait "$worker" 2>/dev/null || true; done
+        rc=5
+    fi
+    trap - INT TERM
+    [[ -z "$previous_int" ]] || eval "$previous_int"
+    [[ -z "$previous_term" ]] || eval "$previous_term"
+    return "$rc"
+}
+
+dep_update_transactions_work() {
+    local dep_update_interrupted=false
+    trap 'dep_update_interrupted=true' INT TERM
     local repo="$1" plan="$2" test_command="$3" timeout_seconds="$4" agent="$5" no_push="$6" max_attempts="$7"
     local inherited_deadline="${8:-}"
     local dep_update_checkout_binding="${9:-}" dep_update_checkout_root=""
     local started=$SECONDS deadline count requests evidence head ref initial_head common lock lock_cleanup target=null npm_lock=""
     local status=success result_exit=0 publication=not_requested error="" error_code=repository_preflight_failed records='[]' updated_count=0
     local request ordinal=0 attempt candidate_repo prompt single_plan session session_exit remaining candidate record dep_status operation_exit
+    local promotion_receipt reconciliation_exit
     local dep_update_python_context="" dep_update_pipenv_context="" dep_update_yarn_context="" dep_update_bundler_context=""
     if [[ ! "$timeout_seconds" =~ ^[1-9][0-9]*$ || ${#timeout_seconds} -gt 5 || "$timeout_seconds" -gt 86400 ||
           ! "$max_attempts" =~ ^[1-9][0-9]*$ || ${#max_attempts} -gt 3 || "$max_attempts" -gt 100 ||
@@ -7187,7 +7247,7 @@ run_dep_update_transactions() {
             error_code=unsupported_update
         elif jq -e '.workspaces != null' "$repo/package.json" >/dev/null; then
             operation_exit=0
-            run_inherited_ai_deadline "$deadline" "$evidence/npm-inputs.json" "$evidence/npm-inputs.stderr" \
+            run_dep_update_deadline "$deadline" "$evidence/npm-inputs.json" "$evidence/npm-inputs.stderr" \
                 _dep_update_npm_lock_inputs "$repo" || operation_exit=$?
             if [[ "$operation_exit" -ne 0 ]]; then
                 error='The original npm workspace inputs must be tracked and reproducible in the isolated clone'
@@ -7198,7 +7258,7 @@ run_dep_update_transactions() {
     fi
     if [[ -z "$error" ]] && run_with_input "$requests" jq -e 'any(.[]; .manager == "pnpm")' >/dev/null; then
         operation_exit=0
-        run_inherited_ai_deadline "$deadline" "$evidence/pnpm-inputs.json" "$evidence/pnpm-inputs.stderr" \
+        run_dep_update_deadline "$deadline" "$evidence/pnpm-inputs.json" "$evidence/pnpm-inputs.stderr" \
             _dep_update_pnpm_inputs "$repo" || operation_exit=$?
         if [[ "$operation_exit" -ne 0 ]]; then
             error='The original pnpm checkout must have tracked manifests, configuration and a shared root lock reproducible in the isolated clone'
@@ -7210,7 +7270,7 @@ run_dep_update_transactions() {
     fi
     if [[ -z "$error" ]] && run_with_input "$requests" jq -e 'any(.[]; .manager == "yarn")' >/dev/null; then
         operation_exit=0
-        run_inherited_ai_deadline "$deadline" "$evidence/yarn-inputs.json" "$evidence/yarn-inputs.stderr" \
+        run_dep_update_deadline "$deadline" "$evidence/yarn-inputs.json" "$evidence/yarn-inputs.stderr" \
             _dep_update_yarn_inputs "$repo" || operation_exit=$?
         if [[ "$operation_exit" -ne 0 ]]; then
             error='The original Yarn checkout must have tracked Classic inputs and reproducible standalone configuration'
@@ -7223,7 +7283,7 @@ run_dep_update_transactions() {
     fi
     if [[ -z "$error" ]] && run_with_input "$requests" jq -e 'any(.[]; .manager == "go")' >/dev/null; then
         operation_exit=0
-        run_inherited_ai_deadline "$deadline" "$evidence/go-workspace.stdout" "$evidence/go-workspace.stderr" \
+        run_dep_update_deadline "$deadline" "$evidence/go-workspace.stdout" "$evidence/go-workspace.stderr" \
             dep_update_go_workspace_safe "$repo" || operation_exit=$?
         if [[ "$operation_exit" -ne 0 ]]; then
             error='Go validation requires an available manager and a single owned module without an active workspace'
@@ -7234,7 +7294,7 @@ run_dep_update_transactions() {
     if [[ -z "$error" ]] && run_with_input "$requests" jq -e 'any(.[]; .manager == "pip")' >/dev/null; then
         dep_update_python_context="$evidence/python-context.json"
         operation_exit=0
-        run_inherited_ai_deadline "$deadline" "$evidence/python-context.stdout" "$evidence/python-context.stderr" \
+        run_dep_update_deadline "$deadline" "$evidence/python-context.stdout" "$evidence/python-context.stderr" \
             dep_update_pip_context "$repo" "$dep_update_python_context" || operation_exit=$?
         if [[ "$operation_exit" -ne 0 ]]; then
             error='Python validation requires standalone tracked pins, the project interpreter and pip sources without installation overrides'
@@ -7245,7 +7305,7 @@ run_dep_update_transactions() {
     if [[ -z "$error" ]] && run_with_input "$requests" jq -e 'any(.[]; .manager == "bundler")' >/dev/null; then
         dep_update_bundler_context="$evidence/bundler-context.json"
         operation_exit=0
-        run_inherited_ai_deadline "$deadline" "$dep_update_bundler_context" "$evidence/bundler-context.stderr" \
+        run_dep_update_deadline "$deadline" "$dep_update_bundler_context" "$evidence/bundler-context.stderr" \
             dep_update_bundler_run "$repo" context || operation_exit=$?
         if [[ "$operation_exit" -ne 0 ]]; then
             error='Bundler updates require tracked, reproducible registry inputs and the selected Ruby runtime'
@@ -7256,7 +7316,7 @@ run_dep_update_transactions() {
     if [[ -z "$error" ]] && run_with_input "$requests" jq -e 'any(.[]; .manager == "pipenv")' >/dev/null; then
         dep_update_pipenv_context="$evidence/pipenv-context.json"
         operation_exit=0
-        run_inherited_ai_deadline "$deadline" "$evidence/pipenv-context.stdout" "$evidence/pipenv-context.stderr" \
+        run_dep_update_deadline "$deadline" "$evidence/pipenv-context.stdout" "$evidence/pipenv-context.stderr" \
             dep_update_pipenv_run "$repo" context "$dep_update_pipenv_context" || operation_exit=$?
         if [[ "$operation_exit" -ne 0 ]]; then
             error='Pipenv validation requires a tracked single-source lock, hashed registry distributions and the selected project interpreter'
@@ -7268,9 +7328,14 @@ run_dep_update_transactions() {
         error='Requested publication has no valid destination'
     fi
     [[ "$no_push" == true ]] || publication=blocked
+    if [[ "$dep_update_interrupted" == true ]]; then
+        status=interrupted; error_code=interrupted
+        error='Dependency update interrupted before an agent could start'
+    fi
     if [[ -n "$error" ]]; then
-        [[ "$status" == timeout ]] || status=failed
+        [[ "$status" == timeout || "$status" == interrupted ]] || status=failed
         result_exit=1
+        [[ "$status" != interrupted ]] || result_exit=5
         records=$(run_with_input "$requests" jq -c --arg error "$error" --arg code "$error_code" \
             'map(. + {status:"unverified",error_code:$code,error:$error,actual_version:null})') || return 2
     else
@@ -7280,6 +7345,12 @@ run_dep_update_transactions() {
             mkdir "$attempt" || return 2
             candidate_repo="$attempt/repository"
             remaining=$((deadline - SECONDS))
+            if [[ "$dep_update_interrupted" == true ]]; then
+                status=interrupted; result_exit=5
+                record=$(run_with_input "$request" jq -c '. + {status:"unverified",error_code:"interrupted",error:"Dependency update interrupted before this request",actual_version:null}') || return 2
+                records=$(run_with_input "$records" jq -c --argjson record "$record" '. + [$record]') || return 2
+                continue
+            fi
             if [[ "$remaining" -le 0 || "$status" == timeout ]]; then
                 status=timeout; result_exit=1
                 record=$(run_with_input "$request" jq -c '. + {status:"unverified",error_code:"deadline_expired",error:"Repository deadline expired before this update",actual_version:null}') || return 2
@@ -7294,7 +7365,7 @@ run_dep_update_transactions() {
                 continue
             fi
             operation_exit=0
-            run_inherited_ai_deadline "$deadline" "$attempt/clone.stdout" "$attempt/clone.stderr" \
+            run_dep_update_deadline "$deadline" "$attempt/clone.stdout" "$attempt/clone.stderr" \
                 dep_update_clone_attempt "$repo" "$head" "$ref" "$candidate_repo" || operation_exit=$?
             if [[ "$operation_exit" -ne 0 ]]; then
                 status=failed; result_exit=1
@@ -7322,41 +7393,69 @@ run_dep_update_transactions() {
                 records=$(run_with_input "$records" jq -c --argjson record "$record" '. + [$record]') || return 2
                 continue
             fi
-            session=$(spawn_ai_session "$candidate_repo" "$attempt/prompt.txt" "--timeout=$remaining" "--agent=$agent" \
-                --prefix=dep-update --no-push "--test-command=$test_command" "--dependency-request=$request") || session_exit=$?
-            printf '%s\n' "$session" > "$attempt/session.stdout" || return 2
+            if [[ "$dep_update_interrupted" == true ]]; then
+                session_exit=5
+                jq -cn --arg repo "$candidate_repo" '{repo:$repo,status:"interrupted",error:"Dependency update interrupted before agent startup",dependency:{status:"unverified",error_code:"interrupted"}}' > "$attempt/session.stdout" || return 2
+            else
+                spawn_ai_session "$candidate_repo" "$attempt/prompt.txt" "--timeout=$remaining" "--agent=$agent" \
+                    --prefix=dep-update --no-push "--test-command=$test_command" "--dependency-request=$request" > "$attempt/session.stdout" || session_exit=$?
+            fi
+            session=$(cat "$attempt/session.stdout") || return 2
+            if [[ "$session_exit" -eq 5 ]]; then dep_update_interrupted=true; status=interrupted; result_exit=5; fi
             if ! validate_ai_session_result "$session" "$session_exit" "$candidate_repo" "$test_command" "$request"; then
-                session=$(jq -cn --arg repo "$candidate_repo" \
-                    '{repo:$repo,status:"failed",error:"Invalid or incomplete dependency session result",dependency:{status:"unverified",error_code:"invalid_session_result"}}') || return 2
-                session_exit=1
+                session=$(jq -cn --arg repo "$candidate_repo" --argjson interrupted "$dep_update_interrupted" \
+                    '{repo:$repo,status:(if $interrupted then "interrupted" else "failed" end),error:"Invalid or incomplete dependency session result",dependency:{status:"unverified",error_code:(if $interrupted then "interrupted" else "invalid_session_result" end)}}') || return 2
+                if [[ "$dep_update_interrupted" == true ]]; then session_exit=5; else session_exit=1; fi
             fi
             candidate=$(run_with_input "$session" jq -r '.dependency.verified_head // empty') || return 2
-            if [[ "$session_exit" -eq 0 ]] && run_with_input "$session" jq -e '.status == "success"' >/dev/null; then
-                operation_exit=0
+            if [[ "$session_exit" -eq 0 && "$dep_update_interrupted" != true ]] && run_with_input "$session" jq -e '.status == "success"' >/dev/null; then
+                operation_exit=0; promotion_receipt=null
                 if [[ "$no_push" == false && "$(get_commit_publication_target "$repo")" != "$target" ]]; then
                     operation_exit=1
                 elif ! dep_update_repo_matches "$candidate_repo" "$candidate" "$ref"; then
                     operation_exit=1
                 else
-                    run_inherited_ai_deadline "$deadline" "$attempt/promotion.stdout" "$attempt/promotion.stderr" \
+                    run_dep_update_deadline "$deadline" "$attempt/promotion.stdout" "$attempt/promotion.stderr" \
                         dep_update_promote_candidate "$repo" "$head" "$ref" "$candidate_repo" "$candidate" "$npm_lock" "$deadline" "$evidence" || operation_exit=$?
+                fi
+                if [[ "$operation_exit" -ne 0 && "$dep_update_interrupted" == true ]]; then
+                    # This short cleanup observation is deliberately separate
+                    # from the canceled operation budget. It cannot start work.
+                    reconciliation_exit=0
+                    run_interruptible_ai_deadline "$((SECONDS + 2))" "$attempt/promotion-observation.json" "$attempt/promotion-observation.stderr" \
+                        dep_update_observe_interrupted_promotion "$repo" "$head" "$ref" "$candidate" || reconciliation_exit=$?
+                    if [[ "$reconciliation_exit" -eq 0 ]] && promotion_receipt=$(jq -cse --arg before "$head" --arg candidate "$candidate" '
+                        select(length == 1) | .[0] |
+                        select((.status == "confirmed" or .status == "uncertain") and .reconciled == true and
+                            .before_head == $before and .approved_head == $candidate)' "$attempt/promotion-observation.json"); then
+                        if run_with_input "$promotion_receipt" jq -e '.status == "confirmed"' >/dev/null; then operation_exit=0; fi
+                    else
+                        promotion_receipt=$(jq -cn --arg before "$head" --arg candidate "$candidate" --argjson code "$reconciliation_exit" \
+                            '{status:"uncertain",reconciled:false,before_head:$before,approved_head:$candidate,
+                              observed_head:null,observed_ref:null,observation_exit:$code}') || return 2
+                    fi
                 fi
                 if [[ "$operation_exit" -eq 0 ]]; then
                     head="$candidate"
                     updated_count=$((updated_count + 1))
-                    record=$(run_with_input "$session" jq -c --argjson request "$request" --arg evidence "$attempt" \
-                        '. as $session | $request + $session.dependency + {status:"updated",tests:$session.tests,commit:$session.work.after_head,evidence_dir:$evidence,publication:"pending"}') || return 2
+                    record=$(run_with_input "$session" jq -c --argjson request "$request" --arg evidence "$attempt" --argjson promotion "$promotion_receipt" \
+                        '. as $session | $request + $session.dependency + {status:"updated",tests:$session.tests,commit:$session.work.after_head,evidence_dir:$evidence,publication:"pending"} +
+                            (if $promotion == null then {} else {promotion:$promotion} end)') || return 2
                 else
                     status=failed; result_exit=1; error='Validated dependency could not be promoted without changing repository ownership'
                     [[ "$operation_exit" -ne 124 ]] || status=timeout
-                    record=$(run_with_input "$session" jq -c --argjson request "$request" --arg evidence "$attempt" --arg error "$error" \
-                        '. as $session | $request + $session.dependency + {status:"unverified",tests:$session.tests,error_code:"promotion_failed",error:$error,evidence_dir:$evidence}') || return 2
+                    [[ "$promotion_receipt" == null ]] || error='Interrupted dependency promotion could not be confirmed; inspect the observed checkout before recovery'
+                    record=$(run_with_input "$session" jq -c --argjson request "$request" --arg evidence "$attempt" --arg error "$error" --argjson promotion "$promotion_receipt" \
+                        '. as $session | $request + $session.dependency + {status:"unverified",tests:$session.tests,
+                            error_code:(if $promotion == null then "promotion_failed" else "promotion_uncertain" end),error:$error,evidence_dir:$evidence} +
+                            (if $promotion == null then {} else {promotion:$promotion} end)') || return 2
                 fi
             else
                 dep_status=$(run_with_input "$session" jq -r '.dependency.status // "failed"') || return 2
+                [[ "$dep_update_interrupted" != true ]] || dep_status=unverified
                 if [[ "$dep_status" != skipped ]]; then
-                    result_exit=1
-                    [[ "$status" == timeout ]] || status=failed
+                    if [[ "$dep_update_interrupted" == true ]]; then result_exit=5; status=interrupted;
+                    else result_exit=1; [[ "$status" == timeout ]] || status=failed; fi
                 fi
                 if run_with_input "$session" jq -e '.status == "timeout"' >/dev/null; then status=timeout; fi
                 if [[ "$dep_status" != skipped && "$dep_status" != unverified ]] &&
@@ -7364,8 +7463,8 @@ run_dep_update_transactions() {
                     dep_status=reverted
                 fi
                 case "$dep_status" in skipped|unverified|reverted) ;; *) dep_status=failed ;; esac
-                record=$(run_with_input "$session" jq -c --argjson request "$request" --arg dep_status "$dep_status" --arg evidence "$attempt" --arg retained "$head" \
-                    '. as $session | $request + ($session.dependency // {}) + {status:$dep_status,tests:($session.tests // null),error:($session.error // "Dependency update not completed"),error_code:($session.dependency.error_code // "update_failed"),actual_version:($session.dependency.actual_version // null),evidence_dir:$evidence,rollback:{status:"isolated",preserved_head:$retained}}') || return 2
+                record=$(run_with_input "$session" jq -c --argjson request "$request" --arg dep_status "$dep_status" --arg evidence "$attempt" --arg retained "$head" --argjson interrupted "$dep_update_interrupted" \
+                    '. as $session | $request + ($session.dependency // {}) + {status:$dep_status,tests:($session.tests // null),error:($session.error // "Dependency update not completed"),error_code:(if $interrupted then "interrupted" else ($session.dependency.error_code // "update_failed") end),actual_version:($session.dependency.actual_version // null),evidence_dir:$evidence,rollback:{status:"isolated",preserved_head:$retained}}') || return 2
             fi
             records=$(printf '%s\n' "$records" "$record" | jq -cn 'input as $prior | $prior + [input]') || return 2
             printf '%s\n' "$records" > "$evidence/dependencies.json" || return 2
@@ -7380,12 +7479,12 @@ run_dep_update_transactions() {
             error='Could not retain verified dependency publication intent; local updates are retained'
         fi
     fi
-    if [[ "$updated_count" -gt 0 && "$no_push" == false && "$status" != timeout && "$recovery_saved" == true ]]; then
+    if [[ "$updated_count" -gt 0 && "$no_push" == false && "$status" != timeout && "$dep_update_interrupted" != true && "$recovery_saved" == true ]]; then
         operation_exit=0
         if ! dep_update_repo_matches "$repo" "$head" "$ref" "$npm_lock" "$deadline" "$evidence"; then
             operation_exit=1
         else
-            run_inherited_ai_deadline "$deadline" "$evidence/publication.stdout" "$evidence/publication.stderr" \
+            run_dep_update_deadline "$deadline" "$evidence/publication.stdout" "$evidence/publication.stderr" \
                 publish_ai_session_work "$repo" "$head" "$target" || operation_exit=$?
         fi
         if [[ "$operation_exit" -eq 0 ]]; then publication=success;
@@ -7394,7 +7493,7 @@ run_dep_update_transactions() {
             [[ "$operation_exit" -ne 124 ]] || status=timeout
         fi
     fi
-    if [[ "$result_exit" -ne 0 && "$status" != timeout ]]; then
+    if [[ "$dep_update_interrupted" != true && "$result_exit" -ne 0 && "$status" != timeout ]]; then
         if [[ "$updated_count" -gt 0 ]]; then status=partial; else status=failed; fi
     fi
     [[ "$updated_count" -gt 0 ]] || publication=not_requested
@@ -7406,9 +7505,14 @@ run_dep_update_transactions() {
         observed_head=$(git -C "$repo" rev-parse --verify HEAD) || observed_head=""
         observed_ref=$(git -C "$repo" symbolic-ref --quiet HEAD) || observed_ref=""
     fi
-    if dep_update_repo_matches "$repo" "$head" "$ref" "$npm_lock" "$deadline" "$evidence"; then final_state_verified=true;
+    if [[ "$dep_update_interrupted" != true ]] && dep_update_repo_matches "$repo" "$head" "$ref" "$npm_lock" "$deadline" "$evidence"; then final_state_verified=true;
     elif [[ "$result_exit" -eq 0 ]]; then
         status=failed; result_exit=1; error='Original repository changed after its last verified update'
+    fi
+    if [[ "$dep_update_interrupted" == true ]]; then
+        status=interrupted; result_exit=5
+        error='Dependency update interrupted; verified local updates and recovery evidence are retained'
+        [[ "$publication" != failed ]] || publication=uncertain
     fi
     records=$(run_with_input "$records" jq -c --arg publication "$publication" \
         'map(. + {before_version:(.before_version // null),actual_version:(.actual_version // null)} |
@@ -7423,7 +7527,6 @@ run_dep_update_transactions() {
           publication:{no_push:$no_push,status:$publication},duration_seconds:$duration,evidence_dir:$evidence}' > "$evidence/result.json" || return 2
     cat "$evidence/result.json"
     return "$result_exit"
-    )
 }
 
 # cmd_dep_update - Main entry point for dep-update subcommand
@@ -7440,6 +7543,7 @@ run_dep_update_transactions() {
 #   --repo=PATH         Single repo mode (default: all repos)
 #   --agent=TYPE        Agent type: claude (default), codex, gemini
 cmd_dep_update() {
+    local dep_update_interrupted=false
     local dry_run="false"
     local manager_filter=""
     local include_pattern=""
@@ -7671,10 +7775,15 @@ cmd_dep_update() {
 
         # Detect package managers in this repo
         local managers_json detection_rc=0 managers_array
-        ( supervise_ai_deadline "$repo_deadline" "$discovery_dir/detection.json" "$discovery_dir/detection.stderr" \
-            detect_package_managers "$repo_path" ) || detection_rc=$?
+        run_dep_update_deadline "$repo_deadline" "$discovery_dir/detection.json" "$discovery_dir/detection.stderr" \
+            detect_package_managers "$repo_path" || detection_rc=$?
         cat "$discovery_dir/detection.stderr" >&2
         managers_json=$(cat "$discovery_dir/detection.json") || detection_rc=3
+        if [[ "$dep_update_interrupted" == true ]]; then
+            ((failed++))
+            results+=("$(_dep_update_interrupted_json "$repo_path" detection "$discovery_dir")")
+            break
+        fi
         if [[ "$detection_rc" -eq 124 ]]; then
             log_error "Dependency discovery timed out for $repo_name"
             ((failed++))
@@ -7717,10 +7826,15 @@ cmd_dep_update() {
         local outdated_json scan_rc=0 total_outdated
         # Supervise the entire scan, not each adapter separately: multiple
         # managers and workspace members must consume the same repository limit.
-        ( supervise_ai_deadline "$repo_deadline" "$discovery_dir/scan.json" "$discovery_dir/scan.stderr" \
-            check_outdated_deps "$repo_path" "$manager_filter" ) || scan_rc=$?
+        run_dep_update_deadline "$repo_deadline" "$discovery_dir/scan.json" "$discovery_dir/scan.stderr" \
+            check_outdated_deps "$repo_path" "$manager_filter" || scan_rc=$?
         cat "$discovery_dir/scan.stderr" >&2
         outdated_json=$(cat "$discovery_dir/scan.json") || scan_rc=3
+        if [[ "$dep_update_interrupted" == true ]]; then
+            ((failed++))
+            results+=("$(_dep_update_interrupted_json "$repo_path" discovery "$discovery_dir")")
+            break
+        fi
         if [[ "$scan_rc" -eq 124 ]]; then
             log_error "Dependency discovery timed out for $repo_name; no update session started"
             ((failed++))
@@ -7837,10 +7951,15 @@ cmd_dep_update() {
         if [[ "$custom_test_cmd_set" == true ]]; then
             test_cmd="$custom_test_cmd"
         else
-            ( supervise_ai_deadline "$repo_deadline" "$discovery_dir/test-command.txt" "$discovery_dir/test-command.stderr" \
-                detect_dep_update_test_command "$repo_path" "$outdated_json" ) || test_detection_rc=$?
+            run_dep_update_deadline "$repo_deadline" "$discovery_dir/test-command.txt" "$discovery_dir/test-command.stderr" \
+                detect_dep_update_test_command "$repo_path" "$outdated_json" || test_detection_rc=$?
             cat "$discovery_dir/test-command.stderr" >&2
             test_cmd=$(cat "$discovery_dir/test-command.txt") || test_detection_rc=3
+        fi
+        if [[ "$dep_update_interrupted" == true ]]; then
+            ((failed++))
+            results+=("$(_dep_update_interrupted_json "$repo_path" test_detection "$discovery_dir")")
+            break
         fi
         remaining=$((repo_deadline - SECONDS))
         if [[ "$test_detection_rc" -eq 124 || "$remaining" -le 0 ]]; then
@@ -7861,18 +7980,33 @@ cmd_dep_update() {
         # Verify each dependency and its intermediate tests before promotion.
         log_info "Updating dependencies individually in $repo_name..."
         local session_result session_exit=0 status=failed
-        session_result=$(run_dep_update_transactions "$repo_path" "$outdated_json" "$test_cmd" \
-            "$remaining" "$agent_type" "$no_push" "$max_fix_attempts" "$repo_deadline" "$selected_checkout") || session_exit=$?
-        if run_with_input "$session_result" jq -es --argjson exit_code "$session_exit" \
-            'length == 1 and (.[0] | .exit_code == $exit_code and
+        run_dep_update_transactions "$repo_path" "$outdated_json" "$test_cmd" \
+            "$remaining" "$agent_type" "$no_push" "$max_fix_attempts" "$repo_deadline" "$selected_checkout" \
+            > "$discovery_dir/transaction.json" || session_exit=$?
+        session_result=$(cat "$discovery_dir/transaction.json") || session_exit=2
+        if [[ "$session_exit" -eq 5 ]]; then dep_update_interrupted=true; fi
+        if run_with_input "$session_result" jq -es --argjson exit_code "$session_exit" --argjson interrupted "$dep_update_interrupted" \
+            'length == 1 and (.[0] | (.exit_code | type == "number" and . >= 0 and . == floor) and
+                (.exit_code == $exit_code or $interrupted) and
                 (.dependencies | type == "array") and (.deps_updated | type == "number" and . >= 0) and
                 .deps_updated == ([.dependencies[] | select(.status == "updated")] | length) and
-                (if .status == "success" then $exit_code == 0 else $exit_code != 0 end))' >/dev/null; then
+                (if .status == "success" then .exit_code == 0 else .exit_code != 0 end))' >/dev/null; then
+            # A signal can arrive after the worker writes its final receipt.
+            # Keep the completed verified work while stopping the dispatcher.
+            if [[ "$dep_update_interrupted" == true ]]; then
+                session_result=$(run_with_input "$session_result" jq -c \
+                    '.status="interrupted" | .exit_code=5 | .error="Dependency update interrupted; verified local updates and recovery evidence are retained"') || return 3
+            fi
             status=$(printf '%s\n' "$session_result" | jq -r '.status') || status=failed
         else
             [[ "$session_exit" -ne 0 ]] || session_exit=2
-            session_result=$(jq -cen --arg repo "$repo_path" --argjson exit_code "$session_exit" \
-                '{repo:$repo,status:"failed",exit_code:$exit_code,error:"Invalid or incomplete dependency transaction result",deps_updated:0,dependencies:[]}') || return 3
+            if [[ "$dep_update_interrupted" == true ]]; then
+                session_result=$(_dep_update_interrupted_json "$repo_path" transaction "$discovery_dir") || return 3
+                status=interrupted
+            else
+                session_result=$(jq -cen --arg repo "$repo_path" --argjson exit_code "$session_exit" \
+                    '{repo:$repo,status:"failed",exit_code:$exit_code,error:"Invalid or incomplete dependency transaction result",deps_updated:0,dependencies:[]}') || return 3
+            fi
         fi
 
         case "$status" in
@@ -7899,6 +8033,7 @@ cmd_dep_update() {
                 results+=("$session_result")
                 ;;
         esac
+        [[ "$dep_update_interrupted" != true ]] || break
     done
 
     # Print summary
@@ -7920,6 +8055,7 @@ cmd_dep_update() {
     fi
 
     # Exit code based on results
+    [[ "$dep_update_interrupted" != true ]] || return 5
     if [[ $failed -gt 0 ]]; then
         return 1
     fi
@@ -7930,6 +8066,13 @@ cmd_dep_update() {
 # Usage: _dep_update_skipped_json <repo_path> <reason>
 _dep_update_skipped_json() {
     jq -cn --arg repo "$1" --arg reason "$2" '{repo:$repo,status:"skipped",reason:$reason}'
+}
+
+_dep_update_interrupted_json() {
+    jq -cn --arg repo "$1" --arg phase "$2" --arg evidence "$3" \
+        '{repo:$repo,status:"interrupted",exit_code:5,error_code:"interrupted",
+          error:"Dependency update interrupted; no later repositories were started",phase:$phase,
+          deps_updated:0,dependencies:[],evidence_dir:$evidence}'
 }
 
 # A timed-out scanner may have emitted partial JSON. Retain those bytes as

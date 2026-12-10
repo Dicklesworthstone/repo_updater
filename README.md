@@ -3517,6 +3517,13 @@ Combine `--retry-push` only with `--dry-run`, `--timeout` and output options. A 
 
 Updates and publication retries share an owner-identified repository lock. An interrupted lock operation can recover after its recorded owner exits. Anonymous lock files or directories left by older versions are preserved because their ownership cannot be established; finish those older processes before recovering their locks, and avoid running old and new versions against the same repository concurrently.
 
+Interrupting an update stops its active scanner, provider, verification command,
+or publication process and waits for owned work to terminate before returning
+exit code 5. Later dependencies and repositories do not start. Verified commits
+already applied to the original checkout remain available, with their receipts
+and any authorized publication recovery intent. An interrupted push reports an
+uncertain publication outcome; use `--retry-push` to reconcile the receiver.
+
 ### Exit Codes
 
 | Code | Meaning |
@@ -3525,7 +3532,7 @@ Updates and publication retries share an owner-identified repository lock. An in
 | `1` | Some dependencies failed to update, or publication recovery failed |
 | `3` | Missing dependencies (ntm, claude-code) |
 | `4` | Invalid arguments |
-| `5` | Publication retry interrupted |
+| `5` | Dependency update or publication retry interrupted |
 
 ---
 

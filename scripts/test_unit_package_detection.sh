@@ -61,7 +61,7 @@ for scan_function in _resolve_node_manager _dep_scan_pnpm _dep_scan_yarn_classic
     dep_update_checkout_identity dep_update_checkout_matches git_routing_environment_safe agent_sweep_repo_git_dir sweep_checkout_nodes _prune_identity_keys \
     repo_matches_requested_ref check_remote_mismatch get_remote_url normalize_url parse_repo_url \
     _is_safe_path_segment _set_out_var _set_out_array _is_valid_var_name \
-    cmd_dep_update _dep_update_skipped_json _dep_update_timeout_json supervise_ai_deadline _filter_outdated_deps _filter_major_updates \
+    cmd_dep_update _dep_update_skipped_json _dep_update_timeout_json _dep_update_interrupted_json run_dep_update_deadline run_interruptible_ai_deadline supervise_ai_deadline _filter_outdated_deps _filter_major_updates \
     validate_ai_session_result detect_test_command detect_dep_update_test_command run_test_gate \
     dep_update_pip_code _dep_update_evidence_file dep_update_go_workspace_safe; do
     source_ru_function "$scan_function"

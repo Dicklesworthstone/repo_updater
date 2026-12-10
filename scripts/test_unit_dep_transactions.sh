@@ -116,6 +116,12 @@ TMUX
 set -uo pipefail
 printf '%s | %s\n' "$PWD" "$*" >> "$TX_ROOT/npm.calls"
 if [[ "${1:-}" == view && -n "${TX_SCAN_PLAN:-}" ]]; then
+    if [[ "$TX_MODE" == scan-interrupt ]]; then
+        sleep 20 & child=$!
+        printf '%s\n' "$child" > "$TX_ROOT/timeout.child"
+        wait "$child" || exit "$?"
+        printf 'scan completed after cancellation\n' > "$TX_ROOT/scan.completed"
+    fi
     # The native ls and query calls still read the real Git fixture lock.
     jq -e --arg name "${@: -2:1}" '[.results[].outdated[] | select(.name==$name)][0].latest // error("unknown package")' "$TX_SCAN_PLAN" || exit 2
     case "$TX_MODE" in
@@ -359,6 +365,153 @@ test_dep_transaction_deadlines_and_rejected_publication() {
         tx_assert_scenario "$mode" push || ((failures+=1))
     done
     [[ "$failures" -eq 0 ]]
+}
+
+test_dep_cli_cancellation() {
+    local failures_before=$TF_ASSERTIONS_FAILED mode root repo before after later_before
+    local pid child child_state barrier rc started elapsed evidence names expected_agents expected_updates expected_commits
+    local TX_ROOT TX_MODE TX_NATIVE_NPM=false NPM_CONFIG_CACHE PATH="$TX_ORIGINAL_PATH"
+    export TX_ROOT TX_MODE TX_NATIVE_NPM TX_REAL_NPM NPM_CONFIG_CACHE PATH
+    for mode in scan-interrupt second-agent-timeout test-timeout promotion-interrupt promotion-no-push promotion-dirty publication-interrupt; do
+        names='["alpha","beta","gamma"]'
+        [[ "$mode" != publication-interrupt ]] || names='["alpha"]'
+        root=$(tx_create_fixture "$mode" "$names") || return 1
+        TX_ROOT="$root"; TX_MODE="$mode"; repo="$root/project"; NPM_CONFIG_CACHE="$root/npm-cache"
+        printf 'Retained dependency cancellation fixture %s: %s\n' "$mode" "$root" >&2
+        mkdir -p "$root/config/ru/repos.d" "$root/state/ru" "$root/cache/ru" || return 1
+        tx_plan "$names" > "$root/plan.json" || return 1
+        printf 'owner/project@main\nowner/z-later@main\n' > "$root/config/ru/repos.d/public.txt"
+        git -C "$repo" remote set-url origin https://github.com/owner/project.git || return 1
+        git -C "$repo" config "url.$root/receiver.git.insteadOf" https://github.com/owner/project.git || return 1
+        git clone -q --no-hardlinks -- "$repo" "$root/z-later" || return 1
+        git -C "$root/z-later" remote set-url origin https://github.com/owner/z-later.git || return 1
+        git -C "$root/z-later" config "url.$root/other.git.insteadOf" https://github.com/owner/z-later.git || return 1
+        before=$(git -C "$repo" rev-parse HEAD) || return 1
+        later_before=$(git -C "$root/z-later" rev-parse HEAD) || return 1
+        barrier="$root/timeout.child"
+        local -a extra_env=() extra_args=()
+        if [[ "$mode" == publication-interrupt ]]; then
+            barrier="$root/publication.entered"
+            extra_env+=("TX_RETRY_BARRIER=$root/publication")
+        fi
+        if [[ "$mode" == promotion-* ]]; then
+            cat > "$repo/.git/hooks/post-merge" <<'HOOK'
+#!/usr/bin/env bash
+set -uo pipefail
+git rev-parse HEAD > "$TX_ROOT/promotion.head" || exit 2
+cp "$TX_ROOT/npm.calls" "$TX_ROOT/promotion.npm-calls" || exit 2
+cp "$TX_ROOT/tests.trace" "$TX_ROOT/promotion.tests-trace" || exit 2
+if [[ "$TX_MODE" == promotion-dirty ]]; then
+    printf 'Concurrent user work after promotion\n' >> base.txt
+fi
+sleep 20 & child=$!
+printf '%s\n' "$child" > "$TX_ROOT/timeout.child"
+wait "$child" || exit "$?"
+printf 'promotion hook completed after cancellation\n' > "$TX_ROOT/promotion.completed"
+HOOK
+            chmod +x "$repo/.git/hooks/post-merge" || return 1
+            [[ "$mode" != promotion-no-push ]] || extra_args+=(--no-push)
+        fi
+        started=$SECONDS
+        env PATH="$root/bin:$TX_ORIGINAL_PATH" CI=true RU_CHECK_UPDATES=false \
+            RU_CONFIG_DIR="$root/config/ru" RU_STATE_DIR="$root/state/ru" RU_CACHE_DIR="$root/cache/ru" \
+            RU_PROJECTS_DIR="$root" RU_LAYOUT=flat TX_SCAN_PLAN="$root/plan.json" \
+            ${extra_env[@]+"${extra_env[@]}"} \
+            bash "$TX_PROJECT_DIR/ru" dep-update --agent=codex --timeout=45 --json --non-interactive \
+            ${extra_args[@]+"${extra_args[@]}"} "--test-cmd=bash $root/project-test.sh" > "$root/cancel.stdout" 2> "$root/cancel.stderr" &
+        pid=$!
+        while [[ ! -f "$barrier" ]] && kill -0 "$pid" 2>/dev/null && (( SECONDS - started < 30 )); do sleep 0.05; done
+        assert_file_exists "$barrier" "$mode reaches the real owned blocking process"
+        if [[ ! -f "$barrier" ]]; then
+            kill -TERM "$pid" 2>/dev/null || true
+            wait "$pid" 2>/dev/null || true
+            cat "$root/cancel.stderr" >&2
+            return 1
+        fi
+        child=$(cat "$barrier")
+        assert_true "[[ '$child' =~ ^[1-9][0-9]*$ ]]" "$mode records an actual owned process PID"
+        started=$SECONDS
+        kill -TERM "$pid" || return 1
+        rc=0; wait "$pid" || rc=$?
+        elapsed=$((SECONDS-started))
+        assert_equals 5 "$rc" "$mode cancellation returns the interruption exit code"
+        assert_true "[[ $elapsed -lt 10 ]]" "$mode cancellation drains work without waiting for the repository deadline"
+        child_state=$(ps -o stat= -p "$child" 2>/dev/null || true)
+        assert_true "[[ -z '$child_state' || '$child_state' == Z* ]]" "$mode stops its owned child before returning"
+        assert_success "$mode retains one interrupted result and stops later repositories" jq -e --arg repo "$repo" '
+            ._meta.exit_code==5 and .data.failed==1 and .data.updated==0 and (.data.results|length)==1 and
+            (.data.results[0] | .repo==$repo and .status=="interrupted" and .exit_code==5)' "$root/cancel.stdout"
+        expected_agents=1; expected_updates=0
+        case "$mode" in
+            scan-interrupt) expected_agents=0 ;;
+            second-agent-timeout) expected_agents=2; expected_updates=1 ;;
+            promotion-interrupt|promotion-no-push|publication-interrupt) expected_updates=1 ;;
+        esac
+        assert_equals "$expected_agents" "$(cat "$root/agent.count")" "$mode starts no later dependency agent"
+        assert_success "$mode counts only completed validated updates" jq -e --argjson expected "$expected_updates" \
+            '.data.results[0].deps_updated==$expected' "$root/cancel.stdout"
+        after=$(git -C "$repo" rev-parse HEAD) || return 1
+        expected_commits=$expected_updates
+        [[ "$mode" != promotion-dirty ]] || expected_commits=1
+        assert_equals "$expected_commits" "$(git -C "$repo" rev-list --count "$before..$after")" "$mode preserves precisely the observed local commits"
+        assert_equals "$before" "$(git -C "$root/receiver.git" rev-parse refs/heads/main)" "$mode leaves its blocked receiver unchanged"
+        assert_equals "$later_before" "$(git -C "$root/z-later" rev-parse HEAD)" "$mode never mutates the next configured repository"
+        if [[ "$mode" == promotion-dirty ]]; then
+            assert_equals ' M base.txt' "$(git -C "$repo" status --porcelain)" 'Uncertain promotion preserves concurrent user work'
+            assert_file_contains "$repo/base.txt" 'Concurrent user work after promotion' 'Cancellation never resets concurrent user content'
+        else
+            assert_equals "" "$(git -C "$repo" status --porcelain)" "$mode preserves a clean original checkout"
+        fi
+        assert_dir_not_exists "$repo/.git/ru-dep-update.lock" "$mode releases its completed transaction ownership"
+        if [[ "$mode" != scan-interrupt ]]; then
+            assert_file_exists "$root/ntm.stopped" "$mode confirms owned provider cleanup"
+        fi
+        if [[ "$expected_updates" -gt 0 ]]; then
+            evidence=$(jq -er '.data.results[0].evidence_dir' "$root/cancel.stdout") || return 1
+            if [[ "$mode" == promotion-no-push ]]; then
+                assert_file_not_exists "$evidence/publication-recovery.json" 'Interrupted --no-push promotion cannot authorize publication'
+                assert_success 'Interrupted --no-push receipt retains the explicit publication refusal' jq -e \
+                    '.data.results[0].publication | .no_push==true and .status=="not_requested"' "$root/cancel.stdout"
+            else
+                assert_file_exists "$evidence/publication-recovery.json" "$mode preserves recovery intent for previously verified work"
+            fi
+            if [[ "$mode" == second-agent-timeout || "$mode" == promotion-interrupt || "$mode" == promotion-no-push ]]; then
+                assert_success 'Interrupted and unstarted dependencies retain explicit receipts' jq -e '
+                    .data.results[0] | (.publication.status=="blocked" or .publication.no_push==true) and
+                    [.dependencies[]|select(.status=="updated")|.name]==["alpha"] and
+                    all(.dependencies[]|select(.name=="beta" or .name=="gamma"); .status=="unverified" and .error_code=="interrupted")' "$root/cancel.stdout"
+            else
+                assert_success 'Cancelled publication reports its transport uncertainty' jq -e \
+                    '.data.results[0].publication.status=="uncertain"' "$root/cancel.stdout"
+            fi
+        fi
+        if [[ "$mode" == promotion-* ]]; then
+            evidence=$(jq -er '.data.results[0].evidence_dir' "$root/cancel.stdout") || return 1
+            assert_equals "$after" "$(cat "$root/promotion.head")" "$mode observes the candidate actually installed before cancellation"
+            assert_success "$mode reconciliation starts no package manager" cmp "$root/promotion.npm-calls" "$root/npm.calls"
+            assert_success "$mode reconciliation runs no new tests" cmp "$root/promotion.tests-trace" "$root/tests.trace"
+            assert_file_exists "$evidence/1/promotion-observation.json" "$mode retains its bounded Git observation"
+            if [[ "$mode" == promotion-dirty ]]; then
+                assert_success 'An altered checkout retains an explicit uncertain promotion receipt' jq -e --arg after "$after" --arg before "$before" '
+                    .data.results[0] | .after_head==$after and .last_verified_head==$before and
+                    (.dependencies[0] | .status=="unverified" and .error_code=="promotion_uncertain" and
+                        .promotion.status=="uncertain" and .promotion.observed_head==$after and .promotion.approved_head==$after)' "$root/cancel.stdout"
+                assert_file_not_exists "$evidence/publication-recovery.json" 'Uncertain promotion cannot authorize recovery publication'
+            else
+                assert_success 'The exact landed candidate retains its verified receipt and observed promotion' jq -e --arg after "$after" '
+                    .data.results[0] | .after_head==$after and .last_verified_head==$after and
+                    (.dependencies[0] | .status=="updated" and .commit==$after and .tests.verified_head==$after and
+                        .promotion.status=="confirmed" and .promotion.observed_head==$after and .promotion.approved_head==$after)' "$root/cancel.stdout"
+            fi
+            assert_file_not_exists "$root/promotion.completed" "$mode leaves no promotion hook running after return"
+        fi
+        # Releasing the old receive barrier cannot allow delayed work to publish.
+        printf 'released after cancellation\n' > "$root/publication.release"
+        sleep 0.2
+        assert_equals "$before" "$(git -C "$root/receiver.git" rev-parse refs/heads/main)" "$mode cannot publish after returning"
+        assert_file_not_exists "$root/scan.completed" "$mode leaves no scanning child running after return"
+    done
+    [[ "$TF_ASSERTIONS_FAILED" -eq "$failures_before" ]]
 }
 
 tx_retry_cli() {
@@ -1938,6 +2091,7 @@ if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
         run_test test_dep_transaction_success_and_partial
         run_test test_dep_transaction_refusals
         run_test test_dep_transaction_deadlines_and_rejected_publication
+        run_test test_dep_cli_cancellation
         run_test test_dep_transaction_publication_recovery
         run_test test_dep_transaction_recovery_after_partial_timeout
         run_test test_dep_transaction_git_environment
