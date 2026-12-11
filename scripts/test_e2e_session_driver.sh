@@ -1525,7 +1525,7 @@ test_dep_update_cli_validates_options_unsupported_managers_and_missing_jq() {
     assert_equals "$(jq -c '.data' <<< "$out_cfg")" "$(jq -c '.data' <<< "$out_single")" \
         "Configured mode and --repo mode select identical repo and dry-run plan"
 
-    # Unsupported managers (Maven, Gradle, pip) fail closed with typed unsupported_scan errors (never empty current set)
+    # Unsupported manifests and a malformed Maven POM fail closed with typed scan errors.
     local unsup_repo="$env_root/projects/polyglot-unsupported"
     mkdir -p "$unsup_repo"
     git -C "$unsup_repo" init -b main >/dev/null 2>&1
@@ -1540,8 +1540,15 @@ test_dep_update_cli_validates_options_unsupported_managers_and_missing_jq() {
         RU_CONFIG_DIR="$env_root/config/ru" RU_STATE_DIR="$env_root/state/ru" RU_PROJECTS_DIR="$env_root/projects" \
         bash "$E2E_RU_SCRIPT" dep-update --dry-run --agent=codex "--repo=$unsup_repo" --json > "$env_root/unsup.stdout" 2> "$env_root/unsup.stderr" || rc=$?
     assert_equals 1 "$rc" "Maven/Gradle/pip repo fails closed with exit 1 instead of pretending current"
-    assert_success "Unsupported managers emit typed unsupported_scan errors" \
-        jq -e '.data.failed == 1 and .data.processed == 0 and (.data.results[0].scan.results | map(select(.error_code == "unsupported_scan") | .manager) | sort) == ["gradle","maven","pip"]' \
+    assert_success "Unsupported Gradle and pip manifests retain exact unsupported_scan errors" \
+        jq -e '.data.failed == 1 and .data.processed == 0 and
+            (.data.results[0].scan.results | map(select(.manager == "gradle" or .manager == "pip") |
+                select(.status == "error" and .error_code == "unsupported_scan" and .outdated == []) | .manager) | sort) == ["gradle","pip"]' \
+        "$env_root/unsup.stdout"
+    assert_success "Malformed Maven cannot produce a false-current or partial-success scan" \
+        jq -e '[.data.results[0].scan.results[] | select(.manager == "maven")] | length == 1 and
+            .[0].status == "error" and .[0].outdated == [] and
+            (.[0].error_code == "unsupported_scan" or .[0].error_code == "missing_tool")' \
         "$env_root/unsup.stdout"
 
     # Missing jq fails closed with exit 3 and typed JSON error envelope

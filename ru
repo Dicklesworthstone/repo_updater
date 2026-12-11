@@ -1088,7 +1088,7 @@ detect_test_command() {
     if [[ -z "$repo_path" || ! -d "$repo_path" ]]; then
         return 1
     fi
-    case "$requested_manager" in ''|npm|pnpm|yarn|cargo|go|composer|pip|pipenv|bundler) ;; *) return 1 ;; esac
+    case "$requested_manager" in ''|npm|pnpm|yarn|cargo|go|composer|pip|pipenv|bundler|maven) ;; *) return 1 ;; esac
 
     # 1. Check package.json scripts.test (npm/node projects)
     if [[ ( -z "$requested_manager" || "$requested_manager" == npm || "$requested_manager" == pnpm || "$requested_manager" == yarn ) && -f "$repo_path/package.json" ]]; then
@@ -1179,7 +1179,7 @@ detect_test_command() {
     fi
 
     # 6. Maven (Java)
-    if [[ -z "$requested_manager" && -f "$repo_path/pom.xml" ]]; then
+    if [[ ( -z "$requested_manager" || "$requested_manager" == maven ) && -f "$repo_path/pom.xml" ]]; then
         echo "mvn test"
         return 0
     fi
@@ -1233,9 +1233,10 @@ detect_dep_update_test_command() {
         if type == "object" and .status == "ok" and .failed_managers == 0
             and (.results | type == "array")
             and all(.results[]; .status == "ok" and
-                (.manager == "npm" or .manager == "pnpm" or .manager == "yarn" or .manager == "cargo" or .manager == "go" or .manager == "composer" or .manager == "pip" or .manager == "pipenv" or .manager == "bundler"
-                 or (.manager == "maven" and .outdated == []))
-                and (.outdated | type == "array"))
+                (.manager == "npm" or .manager == "pnpm" or .manager == "yarn" or .manager == "cargo" or .manager == "go" or .manager == "composer" or .manager == "pip" or .manager == "pipenv" or .manager == "bundler" or .manager == "maven")
+                and (.outdated | type == "array") and
+                (if .manager == "maven" then all(.outdated[]; (.name | type == "string" and length > 0) and
+                    (.current | type == "string" and length > 0) and (.latest | type == "string" and length > 0)) else true end))
         then [.results[] | select(.outdated | length > 0) | .manager] |
             reduce .[] as $manager ([]; if index($manager) == null then . + [$manager] else . end) |
             if length > 0 then .[] else error("No managers with planned updates") end
@@ -2288,6 +2289,14 @@ dep_update_snapshot() {
     name=$(printf '%s\n' "$request" | jq -r '.name') || return 3
     repo=$(cd "$repo" && pwd -P) || { _dep_update_evidence_error "$manager" "$name" invalid_repo "Dependency repository is unavailable"; return 3; }
     case "$manager" in
+        maven)
+            if ! state=$(dep_update_maven_run "$repo" "${3:-snapshot}" "${dep_update_maven_context:-}" "$request" "${artifact_dir:-}"); then
+                _dep_update_evidence_error maven "$name" unsupported_update "Could not bind a standalone Maven dependency to its native artifact graph"
+                return 3
+            fi
+            printf '%s\n' "$state"
+            return 0
+            ;;
         pipenv)
             if ! state=$(dep_update_pipenv_run "$repo" "${3:-snapshot}" "${dep_update_pipenv_context:-}" "$request"); then
                 _dep_update_evidence_error pipenv "$name" unsupported_update "Could not verify the single direct Pipenv resolution against the bound project"
@@ -2573,9 +2582,14 @@ dep_update_verify() {
             $x.transitive_lock == false and $x.lockfile_path == null and $x.manifest_path == "requirements.txt" and
             ($x.files | type == "array" and length > 0 and all(.[]; . as $path |
                 ($x.file_hashes[$path] | type == "string"))) and $x.version_evidence == "declared-pin";
+        def maven_graph($x): $dep.manager == "maven" and $x.dependency_scope == "maven-resolved-graph" and
+            $x.transitive_lock == false and $x.lockfile_path == null and $x.manifest_path == "pom.xml" and
+            $x.files == ["pom.xml"] and $x.version_evidence == "maven-resolver-artifacts" and
+            ($x.resolution.artifacts | type == "object" and length > 0) and
+            all($x.resolution.artifacts[]; (.sha256 | type == "string" and test("^[0-9a-f]{64}$")));
         def valid($x): $x.status == "success" and ($x.file_hashes | type) == "object" and
             ($x.manifest_path | type) == "string" and ($x.file_hashes[$x.manifest_path] | type) == "string" and
-            (if $dep.manager == "pip" then direct_pins($x) else
+            (if $dep.manager == "pip" then direct_pins($x) elif $dep.manager == "maven" then maven_graph($x) else
                 ($x.lockfile_path | type) == "string" and ($x.file_hashes[$x.lockfile_path] | type) == "string" end) and
             ($x.files | type) == "array" and ($x.direct_versions | type) == "object" and
             ($x.target_requirements | type) == "object" and ($x.dependency_key | type) == "string";
@@ -2596,11 +2610,19 @@ dep_update_verify() {
         then result("failed";"native_resolution_mismatch";"Gemfile.lock differs from the independently resolved native lock")
         elif $dep.manager == "pipenv" and ($before.native_target == null or $before.native_target != $after.resolution.entry)
         then result("failed";"native_resolution_mismatch";"The selected entry differs from the independently resolved native Pipenv lock")
+        elif $dep.manager == "maven" and ($before.native_target == null or $before.native_target != $after.resolution)
+        then result("failed";"native_resolution_mismatch";"The Maven candidate differs from the independently resolved artifact graph")
         elif normalized($after.actual_version) != normalized($dep.latest)
         then result("failed";"requested_version_not_reached";"The dependency record does not contain the requested version")
         elif normalized($before.actual_version) == normalized($after.actual_version)
         then if $before.file_hashes == $after.file_hashes then result("skipped";"already_current";"The baseline already contains the requested version")
              else result("failed";"no_version_change";"File changes did not advance the requested dependency") end
+        elif maven_graph($after) then
+            result("success";null;null) + {dependency_scope:"maven-resolved-graph",transitive_lock:false,
+                version_evidence:"maven-resolver-artifacts",manifest_changed:true,lockfile_changed:false,
+                before_files:$before.file_hashes,after_files:$after.file_hashes,
+                requirements_before:$before.target_requirements,requirements_after:$after.target_requirements,
+                resolution_before:$before.resolution,resolution_after:$after.resolution}
         elif direct_pins($after) then
             result("success";null;null) + {dependency_scope:"direct-requirements",transitive_lock:false,
                 version_evidence:"declared-pin",manifest_changed:true,lockfile_changed:false,
@@ -2630,6 +2652,15 @@ dep_update_verify_installed() {
         return 3
     fi
     case "$manager" in
+        maven)
+            local maven_installed
+            if ! maven_installed=$(run_with_input "$snapshot" dep_update_maven_run "$repo" installed "${dep_update_maven_context:-}" "$request" "${artifact_dir:-}" "${5:-false}"); then
+                _dep_update_evidence_error maven "$name" installed_validation_failed "Maven artifacts or the bound project changed after native verification"
+                return 3
+            fi
+            printf '%s\n' "$maven_installed"
+            return 0
+            ;;
         yarn)
             local direct version installed_snapshot checked
             if ! run_with_input "$snapshot" jq -e --arg name "$name" --arg version "$expected" '
@@ -3926,6 +3957,609 @@ _dep_scan_yarn_classic() {
         return 3
     fi
     printf '%s\n' "$rows" | jq -c '{manager:"yarn",status:"ok",outdated:.}'
+}
+
+# Maven has no standard transitive lockfile. Approve native artifact bytes
+# before the provider starts and guard the actual host test lifecycle.
+dep_update_maven_code() {
+    printf '%s\n' 'import copy
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import shlex
+import shutil
+import stat
+import subprocess
+import sys
+import tempfile
+import xml.etree.ElementTree as ET
+from zipfile import BadZipFile, ZipFile
+
+PARTICIPANT = r"""
+package ru.maven;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.*;
+import java.security.MessageDigest;
+import java.util.*;
+import javax.xml.parsers.DocumentBuilderFactory;
+import org.apache.maven.AbstractMavenLifecycleParticipant;
+import org.apache.maven.MavenExecutionException;
+import org.apache.maven.artifact.ArtifactUtils;
+import org.apache.maven.execution.MavenSession;
+import org.apache.maven.model.Dependency;
+import org.apache.maven.project.*;
+import org.eclipse.aether.artifact.Artifact;
+import org.eclipse.aether.repository.RemoteRepository;
+import org.codehaus.plexus.util.xml.Xpp3Dom;
+import org.w3c.dom.Element;
+
+public final class VerifiedGraph extends AbstractMavenLifecycleParticipant {
+    private final Map<String,String> priorReports = new HashMap<>();
+    private static String digest(byte[] bytes) throws Exception {
+        StringBuilder value = new StringBuilder();
+        for (byte b : MessageDigest.getInstance("SHA-256").digest(bytes)) value.append(String.format("%02x", b & 255));
+        return value.toString();
+    }
+    private static void exact(String value) {
+        if (value == null || !value.matches("[A-Za-z0-9][A-Za-z0-9._+-]*") ||
+                value.equals("LATEST") || value.equals("RELEASE") || ArtifactUtils.isSnapshot(value))
+            throw new IllegalArgumentException("Exact release artifacts are required: " + value);
+    }
+    private static String name(String group, String artifact, String classifier) {
+        if (!group.matches("[A-Za-z0-9_.-]+") || !artifact.matches("[A-Za-z0-9_.-]+") ||
+                !classifier.matches("[A-Za-z0-9_.-]*")) throw new IllegalArgumentException("Invalid artifact identity");
+        return group + ":" + artifact + (classifier.isEmpty() ? "" : ":jar:" + classifier);
+    }
+    private List<Path> reports(MavenProject project) throws Exception {
+        Path root = project.getBasedir().toPath().toRealPath();
+        Path build = Paths.get(project.getBuild().getDirectory()).toAbsolutePath().normalize();
+        if (!build.startsWith(root) || build.equals(root)) throw new IllegalStateException("Build output must remain inside the project");
+        List<Path> files = new ArrayList<>();
+        for (String kind : Arrays.asList("surefire-reports", "failsafe-reports")) {
+            Path directory = build.resolve(kind);
+            if (!Files.exists(directory)) continue;
+            if (!directory.toRealPath().startsWith(root)) throw new IllegalStateException("Test reports escape the project");
+            try (DirectoryStream<Path> entries = Files.newDirectoryStream(directory, "TEST-*.xml")) {
+                for (Path file : entries) {
+                    if (!Files.isRegularFile(file, LinkOption.NOFOLLOW_LINKS)) throw new IllegalStateException("Invalid native test report");
+                    files.add(file);
+                }
+            }
+        }
+        return files;
+    }
+    private void testPolicy(MavenSession session) throws Exception {
+        MavenProject project = session.getProjects().get(0);
+        for (Properties properties : Arrays.asList(session.getUserProperties(), project.getProperties())) {
+            for (String key : Arrays.asList("skipTests", "maven.test.skip", "maven.test.skip.exec", "skipITs")) {
+                String value = properties.getProperty(key);
+                if (value != null && !value.equalsIgnoreCase("false")) throw new IllegalStateException("Test skipping is not verified: " + key);
+            }
+        }
+        for (org.apache.maven.model.Plugin plugin : project.getBuildPlugins()) {
+            if (!(plugin.getArtifactId().equals("maven-surefire-plugin") || plugin.getArtifactId().equals("maven-failsafe-plugin"))) continue;
+            if (plugin.getConfiguration() instanceof Xpp3Dom) {
+                Xpp3Dom configuration = (Xpp3Dom) plugin.getConfiguration();
+                for (String key : Arrays.asList("skip", "skipTests", "skipITs", "skipExec")) {
+                    Xpp3Dom node = configuration.getChild(key);
+                    if (node != null && !"false".equalsIgnoreCase(node.getValue())) throw new IllegalStateException("The project disables its native tests");
+                }
+            }
+        }
+        for (Path report : reports(project)) priorReports.put(report.toString(), digest(Files.readAllBytes(report)));
+    }
+    private int completedTests(MavenSession session) throws Exception {
+        DocumentBuilderFactory factory = DocumentBuilderFactory.newInstance();
+        factory.setFeature("http://apache.org/xml/features/disallow-doctype-decl", true);
+        factory.setFeature("http://xml.org/sax/features/external-general-entities", false);
+        factory.setFeature("http://xml.org/sax/features/external-parameter-entities", false);
+        factory.setXIncludeAware(false);
+        factory.setExpandEntityReferences(false);
+        int executed = 0;
+        for (Path report : reports(session.getProjects().get(0))) {
+            if (digest(Files.readAllBytes(report)).equals(priorReports.get(report.toString()))) continue;
+            Element suite = factory.newDocumentBuilder().parse(report.toFile()).getDocumentElement();
+            if (!suite.getTagName().equals("testsuite")) throw new IllegalStateException("Unexpected Maven test report");
+            int tests = Integer.parseInt(suite.getAttribute("tests"));
+            int skipped = Integer.parseInt(suite.getAttribute("skipped"));
+            int failures = Integer.parseInt(suite.getAttribute("failures"));
+            int errors = Integer.parseInt(suite.getAttribute("errors"));
+            if (tests < 0 || skipped < 0 || skipped > tests || failures != 0 || errors != 0)
+                throw new IllegalStateException("A native test suite failed or returned invalid counts");
+            executed += tests - skipped;
+        }
+        for (String goal : session.getGoals()) {
+            if ((Arrays.asList("test", "prepare-package", "package", "pre-integration-test", "integration-test", "post-integration-test", "verify", "install", "deploy").contains(goal)
+                    || goal.endsWith(":test") || goal.endsWith(":integration-test")) && executed == 0)
+                throw new IllegalStateException("The Maven test lifecycle produced no newly executed tests");
+        }
+        return executed;
+    }
+    private List<String> observe(MavenSession session) throws Exception {
+        Properties properties = session.getUserProperties();
+        Path root = Paths.get(properties.getProperty("ru.maven.root")).toRealPath();
+        Path repository = Paths.get(properties.getProperty("ru.maven.repository")).toRealPath();
+        if (session.getProjects().size() != 1 || !Paths.get(session.getRepositorySession().getLocalRepository().getBasedir().toString()).toRealPath().equals(repository))
+            throw new IllegalStateException("Expected one project and the bound artifact repository");
+        MavenProject project = session.getProjects().get(0);
+        if (!project.getBasedir().toPath().toRealPath().equals(root) || !project.getFile().toPath().toRealPath().equals(root.resolve("pom.xml")))
+            throw new IllegalStateException("The selected Maven project changed");
+        List<String> records = new ArrayList<>();
+        Map<String,String> direct = new HashMap<>();
+        for (Dependency dep : project.getDependencies()) {
+            String classifier = dep.getClassifier() == null ? "" : dep.getClassifier();
+            String key = name(dep.getGroupId(), dep.getArtifactId(), classifier);
+            exact(dep.getVersion());
+            if (direct.put(key, dep.getVersion()) != null || !dep.getType().equals("jar") ||
+                    !Arrays.asList("compile", "provided", "runtime", "test").contains(dep.getScope()))
+                throw new IllegalArgumentException("Ambiguous or unsupported direct dependency: " + key);
+            records.add(String.join("\t", "direct", key, dep.getVersion(), dep.getScope(), Boolean.toString(dep.isOptional())));
+        }
+        ProjectDependenciesResolver resolver = session.getContainer().lookup(ProjectDependenciesResolver.class);
+        DependencyResolutionResult result = resolver.resolve(new DefaultDependencyResolutionRequest(project, session.getRepositorySession()));
+        if (!result.getCollectionErrors().isEmpty() || !result.getUnresolvedDependencies().isEmpty())
+            throw new IllegalStateException("Incomplete Maven dependency resolution");
+        Set<String> artifacts = new HashSet<>();
+        for (org.eclipse.aether.graph.Dependency dependency : result.getResolvedDependencies()) {
+            Artifact artifact = dependency.getArtifact();
+            String key = name(artifact.getGroupId(), artifact.getArtifactId(), artifact.getClassifier());
+            exact(artifact.getVersion());
+            if (!artifact.getExtension().equals("jar") || !artifacts.add(key) || artifact.getFile() == null)
+                throw new IllegalStateException("Expected one resolved JAR per coordinate: " + key);
+            if (direct.containsKey(key) && !direct.get(key).equals(artifact.getVersion()))
+                throw new IllegalStateException("A direct artifact resolved a different release: " + key);
+            Path file = artifact.getFile().toPath();
+            if (!Files.isRegularFile(file, LinkOption.NOFOLLOW_LINKS) || !file.toRealPath().startsWith(repository))
+                throw new IllegalStateException("Resolved artifact escapes its private repository");
+            records.add(String.join("\t", "artifact", key, artifact.getVersion(), dependency.getScope(),
+                    Boolean.toString(dependency.isOptional()), digest(Files.readAllBytes(file)), repository.relativize(file.toRealPath()).toString().replace("\\", "/")));
+        }
+        if (!artifacts.containsAll(direct.keySet())) throw new IllegalStateException("A direct artifact was not resolved");
+        List<String> sources = new ArrayList<>();
+        for (RemoteRepository source : project.getRemoteProjectRepositories()) {
+            sources.add(source.getId() + "\t" + source.getUrl() + "\t" + source.getPolicy(false).toString());
+        }
+        Collections.sort(sources);
+        records.add("sources\t" + digest(String.join("\n", sources).getBytes(StandardCharsets.UTF_8)));
+        Collections.sort(records);
+        return records;
+    }
+    private void inspect(MavenSession session, boolean completed) throws MavenExecutionException {
+        try {
+            List<String> records = observe(session);
+            String expected = session.getUserProperties().getProperty("ru.maven.expected", "");
+            if (!expected.isEmpty() && !records.equals(Files.readAllLines(Paths.get(expected), StandardCharsets.UTF_8)))
+                throw new IllegalStateException("The actual Maven build differs from its approved dependency artifacts");
+            String output = session.getUserProperties().getProperty("ru.maven.receipt", "");
+            if (!output.isEmpty()) {
+                Path path = Paths.get(output + (completed ? ".completed" : ""));
+                if (completed) Files.write(Paths.get(output + ".tests"), Arrays.asList(Integer.toString(completedTests(session))), StandardCharsets.UTF_8);
+                Files.write(path, records, StandardCharsets.UTF_8);
+            }
+        } catch (Exception error) {
+            throw new MavenExecutionException("Dependency artifact verification failed: " + error.getMessage(), error);
+        }
+    }
+    @Override public void afterProjectsRead(MavenSession session) throws MavenExecutionException {
+        if (!session.getUserProperties().getProperty("ru.maven.expected", "").isEmpty()) {
+            try { testPolicy(session); } catch (Exception error) { throw new MavenExecutionException("Native test verification failed", error); }
+        }
+        inspect(session, false);
+    }
+    @Override public void afterSessionEnd(MavenSession session) throws MavenExecutionException {
+        if (!session.getUserProperties().getProperty("ru.maven.expected", "").isEmpty() && !session.getResult().hasExceptions()) inspect(session, true);
+    }
+}
+"""
+DESCRIPTOR = """<component-set><components><component>
+<role>org.apache.maven.AbstractMavenLifecycleParticipant</role><role-hint>ru-verified-graph</role-hint>
+<implementation>ru.maven.VerifiedGraph</implementation></component></components></component-set>"""
+ROUTING_ENV = ("MAVEN_ARGS", "MAVEN_OPTS", "JAVA_TOOL_OPTIONS", "JDK_JAVA_OPTIONS", "MAVEN_EXT_CLASS_PATH",
+               "MAVEN_PROJECTBASEDIR", "MAVEN_BASEDIR", "MAVEN_CONFIG", "MAVEN_USER_HOME", "JAVA_HOME", "M2_HOME", "MAVEN_HOME", "_JAVA_OPTIONS")
+
+def sha(path):
+    digest = hashlib.sha256()
+    with Path(path).open("rb") as stream:
+        for block in iter(lambda: stream.read(1024 * 1024), b""):
+            digest.update(block)
+    return digest.hexdigest()
+
+def encoded(value):
+    return json.dumps(value, sort_keys=True, separators=(",", ":"))
+
+def emit(value):
+    print(encoded(value))
+
+def run(args, cwd, env=None, capture=False):
+    return subprocess.run(args, cwd=cwd, env=env, check=True, text=True,
+                          stdout=subprocess.PIPE if capture else sys.stderr)
+
+def exact(value):
+    return bool(value and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._+-]*", value) and
+                value not in ("LATEST", "RELEASE") and "SNAPSHOT" not in value.upper())
+
+def read_project(root):
+    root = Path(root).resolve()
+    pom = root / "pom.xml"
+    if not stat.S_ISREG(pom.lstat().st_mode):
+        raise ValueError("Maven requires a regular tracked pom.xml")
+    run(["git", "-C", str(root), "ls-files", "--error-unmatch", "--", "pom.xml"], root, capture=True)
+    if os.path.lexists(root / "mvnw") or any(os.path.lexists(parent / ".mvn") for parent in (root, *root.parents)):
+        raise ValueError("Maven wrappers and .mvn configuration need a project-specific workflow")
+    original = pom.read_bytes()
+    project = ET.fromstring(original)
+    ns = "{http://maven.apache.org/POM/4.0.0}" if project.tag.startswith("{") else ""
+    def find(path):
+        return project.findall("/".join(ns + part for part in path.split("/")))
+    if project.tag != ns + "project" or project.findtext(ns + "modelVersion") != "4.0.0":
+        raise ValueError("Expected a Maven 4.0.0 project")
+    if any(find(tag) for tag in ("parent", "modules", "profiles", "build/extensions/extension")) or any(
+            (item.text or "").strip().lower() != "false" for item in find("build/plugins/plugin/extensions")):
+        raise ValueError("Parent, reactor, profile and extension projects are not standalone")
+    if any((dep.findtext(ns + "scope") or "").strip() == "import" for dep in find("dependencyManagement/dependencies/dependency")):
+        raise ValueError("Imported dependency management is unsupported")
+    properties = {item.tag.removeprefix(ns): (item.text or "").strip() for item in find("properties/*")}
+    def literal(value):
+        match = re.fullmatch(r"\$\{([^}]+)\}", value or "")
+        return properties.get(match[1], "") if match else value
+    for plugin in find("build/plugins/plugin") + find("build/pluginManagement/plugins/plugin"):
+        if not exact(literal((plugin.findtext(ns + "version") or "").strip())):
+            raise ValueError("Explicit build plugins require exact locally declared release versions")
+        for dep in plugin.findall(ns + "dependencies/" + ns + "dependency"):
+            if not exact(literal((dep.findtext(ns + "version") or "").strip())):
+                raise ValueError("Plugin dependencies require exact release versions")
+    return project, ns, original
+
+def binding(project, ns, request):
+    name = request["name"]
+    def identity(dep):
+        group = (dep.findtext(ns + "groupId") or "").strip()
+        artifact = (dep.findtext(ns + "artifactId") or "").strip()
+        classifier = (dep.findtext(ns + "classifier") or "").strip()
+        kind = (dep.findtext(ns + "type") or "jar").strip()
+        if kind != "jar" or any("$" in part for part in (group, artifact, classifier)):
+            return None
+        return group + ":" + artifact + (":jar:" + classifier if classifier else "")
+    matches = [dep for dep in project.findall(ns + "dependencies/" + ns + "dependency") if identity(dep) == name]
+    if len(matches) != 1:
+        raise ValueError("Exactly one direct JAR declaration must identify the request")
+    selected = matches[0]
+    version = selected.find(ns + "version")
+    if version is None:
+        managed = [dep for dep in project.findall(ns + "dependencyManagement/" + ns + "dependencies/" + ns + "dependency")
+                   if identity(dep) == name]
+        if len(managed) != 1:
+            raise ValueError("The target version must be explicit or locally managed")
+        version = managed[0].find(ns + "version")
+    if version is None:
+        raise ValueError("The target has no locally editable version")
+    value = (version.text or "").strip()
+    reference = re.fullmatch(r"\$\{([^}]+)\}", value)
+    if reference:
+        if ET.tostring(project, encoding="unicode").count(value) != 1:
+            raise ValueError("A shared version property cannot be updated as one dependency")
+        nodes = project.findall(ns + "properties/" + ns + reference[1])
+        if len(nodes) != 1:
+            raise ValueError("The selected version property must be declared once in this POM")
+        version = nodes[0]
+        value = (version.text or "").strip()
+    if not exact(value) or not exact(request["latest"]):
+        raise ValueError("The current and requested versions must be exact releases")
+    return version
+
+def canonical(node):
+    return [node.tag, [[key, value] for key, value in sorted(node.attrib.items())], node.text if node.text and node.text.strip() else None,
+            [canonical(child) for child in node], node.tail if node.tail and node.tail.strip() else None]
+
+def native_env(context):
+    env = os.environ.copy()
+    for key in ROUTING_ENV:
+        env.pop(key, None)
+    env["MAVEN_SKIP_RC"] = "1"
+    env["JAVA_HOME"] = context["java_home"]
+    env["MAVEN_HOME"] = context["maven_home"]
+    env["M2_HOME"] = context["maven_home"]
+    return env
+
+def source_record(path):
+    path = Path(path).absolute()
+    if not path.exists():
+        if os.path.lexists(path):
+            raise ValueError("A Maven settings path is not a regular readable file")
+        return dict(path=str(path), physical=None, sha256=None)
+    if not path.is_file():
+        raise ValueError("Maven settings must be regular files")
+    return dict(path=str(path), physical=str(path.resolve()), sha256=sha(path))
+
+def context_create(root, destination):
+    read_project(root)
+    for key in (*ROUTING_ENV[1:9], "_JAVA_OPTIONS"):
+        if os.environ.get(key):
+            raise ValueError("Unsupported Maven runtime or routing override: " + key)
+    executable = shutil.which("mvn")
+    if not executable:
+        raise ValueError("Maven 3.9 and a JDK are required")
+    executable = str(Path(executable).resolve())
+    env = os.environ.copy()
+    env.pop("MAVEN_ARGS", None)
+    env["MAVEN_SKIP_RC"] = "1"
+    details = run([executable, "-B", "-Dstyle.color=never", "--version"], root, env, True).stdout
+    home = re.search(r"^Maven home: (.+)$", details, re.M)
+    runtime = re.search(r"^Java version: .*?, runtime: (.+)$", details, re.M)
+    if not re.search(r"^Apache Maven 3\.9\.", details, re.M) or not home or not runtime:
+        raise ValueError("Verified Maven updates require Maven 3.9 and a JDK 11 or later")
+    home, java_home = Path(home[1].strip()).resolve(), Path(runtime[1].strip()).resolve()
+    settings = dict(user=Path.home() / ".m2/settings.xml", global_settings=home / "conf/settings.xml")
+    args = shlex.split(os.environ.get("MAVEN_ARGS", ""))
+    while args:
+        option = args.pop(0)
+        if option in ("-s", "--settings", "-gs", "--global-settings") and args:
+            key = "user" if option in ("-s", "--settings") else "global_settings"
+            settings[key] = (root / args.pop(0)).resolve()
+        elif option not in ("-B", "--batch-mode", "-ntp", "--no-transfer-progress", "-U", "--update-snapshots"):
+            raise ValueError("Only settings and output flags are accepted in MAVEN_ARGS")
+    directory = destination.parent / "maven-runtime"
+    directory.mkdir(mode=0o700)
+    originals, frozen = [], {}
+    for key, source in settings.items():
+        record = source_record(source)
+        originals.append(record)
+        frozen[key] = str(directory / (key + ".xml"))
+        data = Path(source).read_bytes() if record["sha256"] else b"<settings/>"
+        Path(frozen[key]).write_bytes(data)
+        Path(frozen[key]).chmod(0o600)
+    jars = sorted((home / "lib").glob("*.jar"))
+    if not jars:
+        raise ValueError("The Maven runtime libraries are unavailable")
+    java = java_home / "bin/java"
+    files = [Path(executable), java, java_home / "release", *jars, *(home / "boot").glob("*.jar")]
+    runtime_files = {str(path): sha(path) for path in files}
+    classes = directory / "classes"
+    classes.mkdir()
+    (directory / "VerifiedGraph.java").write_text(PARTICIPANT, encoding="utf-8")
+    run([str(java), "--module", "jdk.compiler/com.sun.tools.javac.Main", "-proc:none", "-classpath",
+         os.pathsep.join(map(str, jars)), "-d", str(classes), "VerifiedGraph.java"], directory, env)
+    extension = directory / "verified-graph.jar"
+    with ZipFile(extension, "x") as archive:
+        archive.writestr("META-INF/plexus/components.xml", DESCRIPTOR)
+        for path in classes.rglob("*.class"):
+            archive.write(path, path.relative_to(classes))
+    context = dict(schema=1, repo=str(root), mvn=executable, java_home=str(java_home), maven_home=str(home),
+                   runtime_files=runtime_files, settings=frozen, original_settings=originals,
+                   frozen_settings={path: sha(path) for path in frozen.values()}, extension=str(extension),
+                   extension_sha256=sha(extension), environment={key: os.environ.get(key) for key in ROUTING_ENV})
+    with destination.open("x", encoding="utf-8") as stream:
+        stream.write(encoded(context) + "\n")
+    destination.chmod(0o600)
+    return context
+
+def context_check(root, path):
+    context = json.loads(path.read_text())
+    if context.get("schema") != 1 or context["environment"] != {key: os.environ.get(key) for key in ROUTING_ENV}:
+        raise ValueError("The selected Maven execution environment changed")
+    if any(source_record(item["path"]) != item for item in context["original_settings"]):
+        raise ValueError("Maven source settings changed after selection")
+    for filename, expected in {**context["runtime_files"], **context["frozen_settings"], context["extension"]: context["extension_sha256"]}.items():
+        if sha(filename) != expected:
+            raise ValueError("The bound Maven runtime or settings changed")
+    read_project(root)
+    return context
+
+def inventory(project, context, work, repository, label):
+    selected = copy.deepcopy(project)
+    ns = "{http://maven.apache.org/POM/4.0.0}" if selected.tag.startswith("{") else ""
+    for child in list(selected):
+        if child.tag in (ns + "build", ns + "reporting"):
+            selected.remove(child)
+    directory = Path(tempfile.mkdtemp(prefix=label + "-", dir=work))
+    if ns:
+        ET.register_namespace("", ns[1:-1])
+    ET.ElementTree(selected).write(directory / "pom.xml", encoding="utf-8", xml_declaration=True)
+    output = directory / "inventory.tsv"
+    run([context["mvn"], "-B", "-N", "-q", "-ntp", "-s", context["settings"]["user"], "-gs", context["settings"]["global_settings"],
+         "-Dstyle.color=never", "-Dmaven.repo.local=" + str(repository), "-Dmaven.ext.class.path=" + context["extension"],
+         "-Dru.maven.root=" + str(directory), "-Dru.maven.repository=" + str(repository),
+         "-Dru.maven.receipt=" + str(output), "validate"], directory, native_env(context))
+    lines = output.read_text(encoding="utf-8").splitlines()
+    direct, artifacts, sources = {}, {}, None
+    for line in lines:
+        fields = line.split("\t")
+        if fields[0] == "direct" and len(fields) == 5:
+            _, name, version, scope, optional = fields
+            if name in direct or optional not in ("true", "false"):
+                raise ValueError("Ambiguous native direct dependency")
+            direct[name] = dict(version=version, scope=scope, optional=optional == "true")
+        elif fields[0] == "artifact" and len(fields) == 7:
+            _, name, version, scope, optional, digest, relative = fields
+            if name in artifacts or optional not in ("true", "false") or not re.fullmatch(r"[0-9a-f]{64}", digest):
+                raise ValueError("Invalid native artifact inventory")
+            artifacts[name] = dict(version=version, scope=scope, optional=optional == "true", sha256=digest, path=relative)
+        elif fields[0] == "sources" and len(fields) == 2 and sources is None:
+            sources = fields[1]
+        else:
+            raise ValueError("Unexpected Maven artifact receipt")
+    if not sources or not set(direct).issubset(artifacts) or any(item["version"] != artifacts[key]["version"] for key, item in direct.items()):
+        raise ValueError("Incomplete Maven artifact receipt")
+    result = dict(direct=direct, artifacts=artifacts, sources_sha256=sources)
+    verify_archives(repository, result)
+    return result, lines
+
+def verify_archives(repository, resolution):
+    root = repository.resolve()
+    for item in resolution["artifacts"].values():
+        relative = Path(item["path"])
+        path = repository / relative
+        if relative.is_absolute() or ".." in relative.parts or not stat.S_ISREG(path.lstat().st_mode) or not path.resolve().is_relative_to(root):
+            raise ValueError("A resolved archive escaped the owned artifact repository")
+        if sha(path) != item["sha256"]:
+            raise ValueError("Resolved Maven artifact bytes changed")
+        with ZipFile(path) as archive:
+            if archive.testzip() is not None:
+                raise ValueError("An artifact is not a valid JAR archive")
+
+def snapshot(root, context_path, request, artifact, baseline):
+    context = context_check(root, context_path)
+    project, ns, original = read_project(root)
+    binding(project, ns, request)
+    work = artifact / "maven"
+    if baseline:
+        work.mkdir(mode=0o700)
+        (work / "repository").mkdir()
+    if not work.is_dir() or work.is_symlink() or (work / "repository").is_symlink():
+        raise ValueError("A private baseline artifact repository is required")
+    repository = work / "repository"
+    resolution, lines = inventory(project, context, work, repository, "baseline" if baseline else "candidate")
+    name = request["name"]
+    direct = resolution["direct"].get(name)
+    if direct is None:
+        raise ValueError("The native project did not resolve the selected direct dependency")
+    if "scope" in request and request["scope"] != direct["scope"]:
+        raise ValueError("The selected Maven scope changed")
+    stable = copy.deepcopy(project)
+    binding(stable, ns, request).text = "RU_SELECTED_VERSION"
+    digest = run(["git", "-C", str(root), "hash-object", "--", "pom.xml"], root, capture=True).stdout.strip()
+    result = dict(status="success", manager="maven", name=name, actual_version=direct["version"], dependency_key=name,
+                  manifest_path="pom.xml", lockfile_path=None, files=["pom.xml"], file_hashes={"pom.xml":digest},
+                  dependency_scope="maven-resolved-graph", transitive_lock=False, version_evidence="maven-resolver-artifacts",
+                  target_requirements={"maven":direct["version"]}, stable_manifest=canonical(stable),
+                  direct_versions=resolution["direct"], lock_metadata={"context_sha256":sha(context_path)},
+                  target_source={"sources_sha256":resolution["sources_sha256"]}, resolution=resolution)
+    if baseline:
+        approved = copy.deepcopy(project)
+        binding(approved, ns, request).text = request["latest"]
+        approved_graph, _ = inventory(approved, context, work, repository, "approved")
+        if approved_graph["direct"].get(name, {}).get("version") != request["latest"]:
+            raise ValueError("Maven did not resolve the requested release")
+        if {key:value for key,value in resolution["direct"].items() if key != name} != {key:value for key,value in approved_graph["direct"].items() if key != name}:
+            raise ValueError("The requested Maven update changes another direct dependency")
+        result["native_target"] = approved_graph
+    else:
+        (work / "candidate.tsv").write_text("\n".join(lines) + "\n", encoding="utf-8")
+    if (root / "pom.xml").read_bytes() != original:
+        raise ValueError("Maven inspection changed the tracked POM")
+    return result
+
+def candidate_snapshot(artifact, request):
+    snapshot = json.loads((artifact / "dependency-after.json").read_text())
+    if snapshot.get("status") != "success" or snapshot.get("manager") != "maven" or snapshot.get("name") != request["name"]:
+        raise ValueError("A verified Maven candidate snapshot is required")
+    return snapshot
+
+def receipt_lines(resolution):
+    lines = []
+    for name, item in resolution["direct"].items():
+        lines.append("\t".join(("direct", name, item["version"], item["scope"], str(item["optional"]).lower())))
+    for name, item in resolution["artifacts"].items():
+        lines.append("\t".join(("artifact", name, item["version"], item["scope"], str(item["optional"]).lower(), item["sha256"], item["path"])))
+    lines.append("sources\t" + resolution["sources_sha256"])
+    return sorted(lines)
+
+def install(root, context_path, request, artifact):
+    context = context_check(root, context_path)
+    snapshot = candidate_snapshot(artifact, request)
+    work = artifact / "maven"
+    repository = work / "repository"
+    verify_archives(repository, snapshot["resolution"])
+    if (work / "candidate.tsv").read_text().splitlines() != receipt_lines(snapshot["resolution"]):
+        raise ValueError("The native candidate graph receipt changed")
+    arguments = [context["mvn"], "-B", "-ntp", "-f", str(root / "pom.xml"), "-s", context["settings"]["user"],
+                 "-gs", context["settings"]["global_settings"], "-Dstyle.color=never", "-Dmaven.repo.local=" + str(repository),
+                 "-Dmaven.ext.class.path=" + context["extension"], "-Dru.maven.root=" + str(root),
+                 "-Dru.maven.repository=" + str(repository), "-Dru.maven.expected=" + str(work / "candidate.tsv")]
+    bindir = work / "bin"
+    bindir.mkdir()
+    runs = work / "test-runs"
+    runs.mkdir(mode=0o700)
+    launcher = ["#!/usr/bin/env bash", "set -uo pipefail",
+                "run_dir=$(mktemp -d " + shlex.quote(str(runs / "run.XXXXXXXX")) + ") || exit 70",
+                ": > \"$run_dir/started\" || exit 70", "property=false", "for argument in \"$@\"; do",
+                "  case \"$argument\" in",
+                "    -f|-f?*|--file|--file=*|-s|-s?*|--settings|--settings=*|-gs|-gs?*|--global-settings|--global-settings=*|-pl|-pl?*|--projects|--projects=*|-rf|-rf?*|--resume-from|--resume-from=*|-am|-amd|-P|-P?*|--activate-profiles|--activate-profiles=*) exit 64 ;;",
+                "    -Dmaven.repo.local*|-Dmaven.ext.class.path*|-Dmaven.multiModuleProjectDirectory*|-Dru.maven.*|--define=maven.repo.local*|--define=maven.ext.class.path*|--define=maven.multiModuleProjectDirectory*|--define=ru.maven.*) exit 64 ;;",
+                "  esac",
+                "  if [[ \"$property\" == true ]]; then case \"$argument\" in maven.repo.local*|maven.ext.class.path*|maven.multiModuleProjectDirectory*|ru.maven.*) exit 64 ;; esac; fi",
+                "  property=false; [[ \"$argument\" != -D && \"$argument\" != --define ]] || property=true", "done",
+                "unset " + " ".join(ROUTING_ENV), "export MAVEN_SKIP_RC=1 JAVA_HOME=" + shlex.quote(context["java_home"]) +
+                    " MAVEN_HOME=" + shlex.quote(context["maven_home"]) + " M2_HOME=" + shlex.quote(context["maven_home"]),
+                "exec " + shlex.quote(arguments[0]) + " \"$@\" " + " ".join(shlex.quote(item) for item in arguments[1:]) +
+                    " \"-Dru.maven.receipt=$run_dir/native.tsv\"", ""]
+    (bindir / "mvn").write_text("\n".join(launcher), encoding="utf-8")
+    (bindir / "mvn").chmod(0o700)
+    print("Verified native Maven artifacts are available in " + str(repository), file=sys.stderr)
+
+def installed(root, context_path, request, artifact, expected, require_test):
+    context_check(root, context_path)
+    snapshot = candidate_snapshot(artifact, request)
+    if expected != snapshot:
+        raise ValueError("The Maven candidate receipt changed")
+    work = artifact / "maven"
+    repository = work / "repository"
+    verify_archives(repository, snapshot["resolution"])
+    approved_lines = receipt_lines(snapshot["resolution"])
+    if (work / "candidate.tsv").read_text().splitlines() != approved_lines:
+        raise ValueError("The approved native graph changed")
+    runs = list((work / "test-runs").iterdir())
+    executed = 0
+    if require_test:
+        if not runs:
+            raise ValueError("Tests did not invoke Maven with the bound dependency guard")
+        for invocation in runs:
+            if invocation.is_symlink() or not invocation.is_dir() or not (invocation / "started").is_file():
+                raise ValueError("Invalid native Maven test invocation")
+            for suffix in ("", ".completed"):
+                receipt = invocation / ("native.tsv" + suffix)
+                if receipt.is_symlink() or receipt.read_text().splitlines() != approved_lines:
+                    raise ValueError("A native Maven test invocation failed or selected different dependency artifacts")
+            count = int((invocation / "native.tsv.tests").read_text().strip())
+            if count < 0:
+                raise ValueError("Invalid native test execution count")
+            executed += count
+        if executed == 0:
+            raise ValueError("No native Maven tests executed against the approved dependency artifacts")
+    project, ns, _ = read_project(root)
+    stable = copy.deepcopy(project)
+    binding(stable, ns, request).text = "RU_SELECTED_VERSION"
+    digest = run(["git", "-C", str(root), "hash-object", "--", "pom.xml"], root, capture=True).stdout.strip()
+    if snapshot["file_hashes"] != {"pom.xml":digest} or snapshot["stable_manifest"] != canonical(stable):
+        raise ValueError("The installed Maven project differs from its verified candidate")
+    return dict(status="success", manager="maven", name=request["name"], actual_version=snapshot["actual_version"],
+                installed=True, version_evidence="maven-resolver-artifacts", repository=str(repository),
+                native_test_invocations=(len(runs) if require_test else 0), native_tests_executed=executed,
+                artifacts_sha256=hashlib.sha256(encoded(snapshot["resolution"]).encode()).hexdigest(),
+                resolved_artifacts=snapshot["resolution"]["artifacts"])
+
+try:
+    root = Path(sys.argv[1]).resolve()
+    mode = sys.argv[2]
+    context_path = Path(sys.argv[3]).absolute()
+    if mode == "context":
+        context_create(root, context_path)
+    elif mode == "scope":
+        context_check(root, context_path)
+    else:
+        request = json.loads(sys.argv[4])
+        artifact = Path(sys.argv[5]).resolve()
+        if mode in ("baseline", "snapshot"):
+            emit(snapshot(root, context_path, request, artifact, mode == "baseline"))
+        elif mode == "install":
+            install(root, context_path, request, artifact)
+        elif mode == "installed":
+            emit(installed(root, context_path, request, artifact, json.load(sys.stdin), len(sys.argv) > 6 and sys.argv[6] == "true"))
+        else:
+            raise ValueError("Unknown Maven validation mode")
+except (OSError, ValueError, KeyError, TypeError, BadZipFile, ET.ParseError, subprocess.CalledProcessError) as error:
+    print("Maven validation: " + str(error), file=sys.stderr)
+    sys.exit(4)
+'
+}
+
+dep_update_maven_run() {
+    local repo="$1" mode="$2" context="$3"
+    shift 3
+    command -v python3 >/dev/null || return 4
+    python3 -I -c "$(dep_update_maven_code)" "$repo" "$mode" "$context" "$@"
 }
 
 # Read Maven's effective direct dependencies and its native version results.
@@ -5328,6 +5962,16 @@ validate_ai_session_result() {
                     $r.dependency.verified_head == $r.work.after_head and
                     $r.dependency.install.ran == true and $r.dependency.install.ok == true and
                     $r.dependency.install.exit_code == 0 and $r.dependency.installed.status == "success" and
+                    (if $dependency.manager == "maven" then
+                        $r.dependency.actual_version == $dependency.latest and
+                        all($r.dependency.installed, $r.dependency.installed_after_tests;
+                            .status == "success" and .manager == "maven" and .name == $dependency.name and
+                            .actual_version == $dependency.latest and
+                            (.artifacts_sha256 | type == "string" and test("^[0-9a-f]{64}$"))) and
+                        ($r.dependency.installed_after_tests.native_tests_executed | type == "number" and . > 0 and floor == .) and
+                        ($r.dependency.installed_after_tests.native_test_invocations | type == "number" and . > 0 and floor == .) and
+                        $r.dependency.installed.artifacts_sha256 == $r.dependency.installed_after_tests.artifacts_sha256
+                     else true end) and
                     $r.cleanup.status == "confirmed" and $r.publication.no_push == true
                  else true end) and
                 (if $r.publication.no_push then $r.publication.status == "not_requested" else $r.publication.status == "success" end)
@@ -5541,6 +6185,7 @@ run_ai_session_workflow() {
     local dep_update_python_context="${dep_update_python_context:-}" dependency_python_env=""
     local dep_update_pipenv_context="${dep_update_pipenv_context:-}" pipenv_baseline_install=null pipenv_installed_digest=""
     local dep_update_bundler_context="${dep_update_bundler_context:-}" bundler_installed_digest=""
+    local dep_update_maven_context="${dep_update_maven_context:-}"
     local selected_head ownership_common ownership_common_id ownership_json ownership_worker_pid="${BASHPID:-$}"
     printf 'preflight\n' > "$artifact_dir/phase"
     if [[ "$dependency_request" != null ]] && ! git_routing_environment_safe; then
@@ -5597,6 +6242,10 @@ run_ai_session_workflow() {
             dep_update_bundler_context="$artifact_dir/bundler-context.json"
             dep_update_bundler_run "$repo_path" context > "$dep_update_bundler_context" || return 1
         fi
+        if [[ -z "$dep_update_maven_context" ]] && run_with_input "$dependency_request" jq -e '.manager == "maven"' >/dev/null; then
+            dep_update_maven_context="$artifact_dir/maven-context.json"
+            dep_update_maven_run "$repo_path" context "$dep_update_maven_context" || return 1
+        fi
         dependency_before=$(dep_update_snapshot "$repo_path" "$dependency_request" baseline) || dependency_exit=$?
         printf '%s\n' "$dependency_before" > "$artifact_dir/dependency-before.json" || return 2
         if [[ "$dependency_exit" -ne 0 ]]; then
@@ -5604,13 +6253,15 @@ run_ai_session_workflow() {
             return 1
         fi
         if run_with_input "$dependency_before" jq -e --argjson request "$dependency_request" \
-            '(.actual_version | ltrimstr("v")) == ($request.latest | ltrimstr("v"))' >/dev/null; then
+            'if $request.manager == "maven" then .actual_version == $request.latest
+             else (.actual_version | ltrimstr("v")) == ($request.latest | ltrimstr("v")) end' >/dev/null; then
             run_with_input "$dependency_before" jq -c --argjson request "$dependency_request" \
                 '. + {status:"skipped",error_code:"already_current",before_version:.actual_version,requested_version:$request.latest}' > "$artifact_dir/dependency.json" || return 2
             return 1
         fi
         if ! run_with_input "$dependency_before" jq -e --argjson request "$dependency_request" \
-            '(.actual_version | ltrimstr("v")) == ($request.current | ltrimstr("v"))' >/dev/null; then
+            'if $request.manager == "maven" then .actual_version == $request.current
+             else (.actual_version | ltrimstr("v")) == ($request.current | ltrimstr("v")) end' >/dev/null; then
             run_with_input "$dependency_before" jq -c --argjson request "$dependency_request" \
                 '. + {status:"unverified",error_code:"stale_dependency_plan",before_version:.actual_version,requested_version:$request.latest,error:"The authoritative dependency baseline changed since discovery"}' > "$artifact_dir/dependency.json" || return 2
             return 1
@@ -5777,13 +6428,16 @@ run_ai_session_workflow() {
                     export BUNDLE_GEMFILE="$repo_path/Gemfile" BUNDLE_PATH="$artifact_dir/installed-gems" BUNDLE_IGNORE_CONFIG=1
                     export BUNDLE_FROZEN=true BUNDLE_DISABLE_SHARED_GEMS=true BUNDLE_PLUGINS=false RUBYOPT=-rbundler/setup
                 fi
+                if [[ -n "$dep_update_maven_context" ]]; then
+                    export PATH="$artifact_dir/maven/bin:$PATH"
+                fi
                 verify_ai_session_tests "$repo_path" "$session_test_command" "$timeout_seconds" "$artifact_dir" "$work_json"
             ) || tests_exit=$?
             ( set -C; printf '%s\n' "$tests_json" > "$artifact_dir/tests.json" ) || return 2
         fi
         if [[ "$dependency_request" != null && "$dependency_exit" -eq 0 && "$tests_exit" -eq 0 ]]; then
             installed_exit=0
-            installed_result=$(dep_update_verify_installed "$repo_path" "$dependency_request" "$(cat "$artifact_dir/dependency-after.json")" "$pipenv_installed_digest") || installed_exit=$?
+            installed_result=$(dep_update_verify_installed "$repo_path" "$dependency_request" "$(cat "$artifact_dir/dependency-after.json")" "$pipenv_installed_digest" true) || installed_exit=$?
             if [[ "$installed_exit" -ne 0 ]] || ! run_with_input "$installed_result" jq -e '.status == "success"' >/dev/null ||
                ! dep_update_repo_matches "$repo_path" "$(run_with_input "$work_json" jq -r '.after_head')" "$before_ref"; then
                 dependency_exit=1
@@ -6809,6 +7463,9 @@ dep_update_repo_matches() {
     if [[ -n "${dep_update_pipenv_context:-}" ]]; then
         dep_update_pipenv_run "$path" scope "$dep_update_pipenv_context" || return 1
     fi
+    if [[ -n "${dep_update_maven_context:-}" ]]; then
+        dep_update_maven_run "$path" scope "$dep_update_maven_context" || return 1
+    fi
     if [[ "$expected_npm_lock" == yarn.lock ]]; then
         [[ "$inspection_deadline" =~ ^[0-9]+$ && -d "$inspection_dir" ]] || return 1
         run_dep_update_deadline "$inspection_deadline" "$inspection_dir/yarn-layout.json" "$inspection_dir/yarn-layout.stderr" \
@@ -6859,6 +7516,11 @@ dep_update_install_command() {
             cargo) command='cargo fetch --locked' ;;
             go) command='go mod download' ;;
             composer) command='composer install --no-interaction --no-scripts --no-plugins --no-progress' ;;
+            maven)
+                [[ -n "${dep_update_maven_context:-}" && -n "${artifact_dir:-}" && -n "${2:-}" ]] || return 1
+                printf -v command 'python3 -I -c %q %q install %q %q %q' "$(dep_update_maven_code)" \
+                    "$2" "$dep_update_maven_context" "$1" "$artifact_dir"
+                ;;
             bundler)
                 [[ -n "${dep_update_bundler_context:-}" && -n "${artifact_dir:-}" && -n "${2:-}" ]] || return 1
                 printf -v command 'ruby -e %q -- %q install %q %q %q' "$(dep_update_bundler_code)" \
@@ -6920,7 +7582,7 @@ dep_update_promote_candidate() {
 # never resume package inspection, provider work, tests, or publication here.
 dep_update_observe_interrupted_promotion() {
     local repo="$1" before="$2" ref="$3" candidate="$4"
-    local dep_update_python_context="" dep_update_pipenv_context="" dep_update_yarn_context="" dep_update_bundler_context=""
+    local dep_update_python_context="" dep_update_pipenv_context="" dep_update_yarn_context="" dep_update_bundler_context="" dep_update_maven_context=""
     local status=uncertain observed_head="" observed_ref=""
     local -x GIT_OPTIONAL_LOCKS=0
     if git_routing_environment_safe; then
@@ -6975,6 +7637,13 @@ dep_update_publication_receipt() {
                     .status == "success" and .manager == $update.manager and .name == $update.name and
                     (.actual_version | text) and
                     (.actual_version | ltrimstr("v")) == ($update.actual_version | ltrimstr("v"))) and
+                (if .manager == "maven" then
+                    .actual_version == .requested_version and
+                    (.installed_after_tests.native_tests_executed | type == "number" and . > 0 and floor == .) and
+                    (.installed_after_tests.native_test_invocations | type == "number" and . > 0 and floor == .) and
+                    all(.installed, .installed_after_tests; .actual_version == $update.actual_version and
+                        (.artifacts_sha256 | type == "string" and test("^[0-9a-f]{64}$"))) and
+                    .installed.artifacts_sha256 == .installed_after_tests.artifacts_sha256 else true end) and
                 (.evidence_dir | text and startswith($evidence + "/"))) and
             ([.updates[].commit] | length == (unique | length)) and
             .updates[-1].commit == .after_head)
@@ -7171,7 +7840,7 @@ dep_update_transactions_work() {
     local status=success result_exit=0 publication=not_requested error="" error_code=repository_preflight_failed records='[]' updated_count=0
     local request ordinal=0 attempt candidate_repo prompt single_plan session session_exit remaining candidate record dep_status operation_exit
     local promotion_receipt reconciliation_exit
-    local dep_update_python_context="" dep_update_pipenv_context="" dep_update_yarn_context="" dep_update_bundler_context=""
+    local dep_update_python_context="" dep_update_pipenv_context="" dep_update_yarn_context="" dep_update_bundler_context="" dep_update_maven_context=""
     if [[ ! "$timeout_seconds" =~ ^[1-9][0-9]*$ || ${#timeout_seconds} -gt 5 || "$timeout_seconds" -gt 86400 ||
           ! "$max_attempts" =~ ^[1-9][0-9]*$ || ${#max_attempts} -gt 3 || "$max_attempts" -gt 100 ||
           ! "$test_command" =~ [^[:space:]] || ( "$no_push" != true && "$no_push" != false ) ]]; then
@@ -7327,6 +7996,22 @@ dep_update_transactions_work() {
             if [[ "$operation_exit" -eq 124 ]]; then status=timeout; error_code=deadline_expired; fi
         fi
     fi
+    if [[ -z "$error" ]] && run_with_input "$requests" jq -e 'any(.[]; .manager == "maven")' >/dev/null; then
+        if ! run_with_input "$requests" jq -e 'all(.[]; .manager == "maven")' >/dev/null; then
+            error='Select --manager=maven to validate Maven separately from other package managers'
+            error_code=unsupported_update
+        else
+            dep_update_maven_context="$evidence/maven-context.json"
+            operation_exit=0
+            run_dep_update_deadline "$deadline" "$evidence/maven-context.stdout" "$evidence/maven-context.stderr" \
+                dep_update_maven_run "$repo" context "$dep_update_maven_context" || operation_exit=$?
+            if [[ "$operation_exit" -ne 0 ]]; then
+                error='Maven updates require a standalone tracked POM, exact versions, bound settings and Maven 3.9 with a JDK'
+                error_code=unsupported_update
+                if [[ "$operation_exit" -eq 124 ]]; then status=timeout; error_code=deadline_expired; fi
+            fi
+        fi
+    fi
     if [[ -z "$error" && "$no_push" == false ]] && ! target=$(get_commit_publication_target "$repo"); then
         error='Requested publication has no valid destination'
     fi
@@ -7385,6 +8070,8 @@ dep_update_transactions_work() {
                 prompt+=$'\nFor Pipenv, preserve the Pipfile byte-for-byte and every other lock entry. Apply only the selected entry from the native Pipenv resolution. Leave collateral lock changes for a separate update.'
             elif run_with_input "$request" jq -e '.manager == "bundler"' >/dev/null; then
                 prompt+=$'\nFor Bundler, keep Gemfile unchanged. Run bundle lock --conservative --update NAME with the requested gem name. Preserve every other locked gem and dependency.'
+            elif run_with_input "$request" jq -e '.manager == "maven"' >/dev/null; then
+                prompt+=$'\nFor Maven, change only the selected direct dependency version or its uniquely used local property or dependency-management binding. Preserve every other POM setting, repository, plugin and direct dependency. Do not create a lockfile; ru independently resolves and verifies the requested artifact graph.'
             fi
             printf '%s\n\n%s\n' "$prompt" \
                 'This session owns exactly the single dependency listed above. Change only its manifest/lockfile requirements and necessary transitive lock entries. Do not change test commands, source files, other direct dependencies, Git configuration, branches, or publish anything. ru installs the locked packages, independently tests the candidate and retains one verified commit. Leave unsupported migrations for manual review.' > "$attempt/prompt.txt" || return 2
@@ -7940,12 +8627,12 @@ cmd_dep_update() {
             continue
         fi
 
-        if run_with_input "$outdated_json" jq -e 'any(.results[]; .manager == "maven" and (.outdated | length) > 0)' >/dev/null; then
+        if run_with_input "$outdated_json" jq -e 'any(.results[]; .manager == "maven" and (.outdated | length) > 0) and any(.results[]; .manager != "maven" and (.outdated | length) > 0)' >/dev/null; then
             ((failed++))
-            log_error "Maven updates require manual application; use --dry-run to inspect the resolved versions"
+            log_error "Select --manager=maven to update Maven separately from other package managers"
             results+=("$(run_with_input "$outdated_json" jq -c --arg repo "$repo_path" \
                 '{repo:$repo,status:"failed",error_code:"unsupported_update",deps_updated:0,
-                  error:"Automatic Maven dependency promotion is unavailable",outdated:.}')")
+                  error:"Select --manager=maven for a separate Maven update",outdated:.}')")
             continue
         fi
         if run_with_input "$outdated_json" jq -e 'any(.results[]; .manager == "bundler" and (.outdated | length) > 0) and any(.results[]; .manager != "bundler" and (.outdated | length) > 0)' >/dev/null; then

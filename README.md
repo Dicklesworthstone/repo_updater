@@ -3196,8 +3196,44 @@ classifier. Filters accept full coordinates, such as
 
 The POM must be tracked and standalone. Parent POMs, reactors, project
 profiles, imported BOMs, custom build extensions and project-specific Maven
-wrappers or `.mvn` configuration require a project-specific scan. Maven
-discovery supports preview only. Apply the proposed changes manually.
+wrappers or `.mvn` configuration require a project-specific workflow.
+
+With Maven 3.9, a JDK 11 or later and Python 3.9 or later,
+`ru dep-update --manager=maven` can apply one direct release JAR update at a
+time. The version may be a literal declaration, a local dependency-management
+entry, or a local property used only by that dependency. Other POM settings,
+build plugins, repositories and direct dependency versions must remain
+unchanged. Explicit build plugins and their dependencies require exact release
+versions. Shared version properties and runtime overrides such as
+`MAVEN_OPTS` require a project-specific update.
+
+Before the agent starts, RU uses native Maven Resolver to resolve the current
+project and an independently prepared version of the requested update. It
+retains the approved direct and transitive artifact graph, JAR bytes and SHA-256
+hashes in a private artifact repository. The proposed POM must resolve to that
+approved graph. Every resolved direct artifact must contain the declared
+release; relocation to another version cannot count as the requested update.
+Maven settings, mirrors, the selected runtime and source configuration stay
+bound to the original selection.
+
+RU runs the original Maven build and tests against those approved artifacts.
+Normal build-plugin resolution remains available in the private repository.
+A native Maven guard checks the actual project and dependency artifacts before
+and after lifecycle execution; RU also checks the physical JARs after tests.
+The build must produce fresh successful Surefire or Failsafe reports containing
+executed tests. A custom `--test-cmd` must invoke `mvn` through the provided
+PATH so its lifecycle is recorded. Skipped tests, missing reports, changed
+artifact bytes and commands that bypass the bound Maven launcher do not
+authorize a commit or publication. Each Maven invocation has its own completion
+receipt, so an earlier successful invocation cannot cover a later incomplete
+one.
+
+Maven does not supply a standard transitive lockfile. These results explicitly
+report `transitive_lock: false` and
+`version_evidence: "maven-resolver-artifacts"`; the retained artifact graph records
+what was resolved and tested for that update. Successful changes use the same
+isolated commit promotion, `--no-push` behavior and publication recovery as
+other supported dependency managers.
 
 For Bundler, `ru dep-update --manager=bundler --dry-run` compares the recorded
 versions with a fresh `bundle lock --update --print` resolution in a private

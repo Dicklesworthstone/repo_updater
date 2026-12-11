@@ -1699,6 +1699,15 @@ test_dep_update_manager_test_selection() {
         assert_dep_scan_result "$result" "$rc" 1 \
             '.results[0].observed_command=="npm test" and .results[0].observed_plan.total_outdated==1' \
             'A current Maven project does not block the selected npm update'
+        result=$(detect_test_command "$fixture_root/project" maven); rc=$?
+        assert_equals 0 "$rc" 'Maven-specific test detection accepts a selected Maven plan'
+        assert_equals 'mvn test' "$result" 'A Maven update selects its native lifecycle in a mixed project'
+        local maven_scan
+        maven_scan='{"status":"ok","failed_managers":0,"total_outdated":1,"results":[
+            {"manager":"maven","status":"ok","outdated":[{"name":"dev.fixture:alpha","current":"1.0.0","latest":"1.1.0"}]}]}'
+        result=$(detect_dep_update_test_command "$fixture_root/project" "$maven_scan"); rc=$?
+        assert_equals 0 "$rc" 'An actionable Maven update automatically selects its tests'
+        assert_equals 'mvn test' "$result" 'Maven dependency updates use the selected native test command'
         local maven_row
         for maven_row in '{"manager":"maven","status":"error","outdated":[]}' \
             '{"manager":"maven","status":"ok","outdated":null}' \

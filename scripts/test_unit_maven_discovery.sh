@@ -51,7 +51,7 @@ PY
 <dependency><groupId>dev.two</groupId><artifactId>shared</artifactId><scope>runtime</scope></dependency>
 <dependency><groupId>dev.test</groupId><artifactId>fixture</artifactId><version>3.1</version><classifier>tests</classifier><scope>test</scope></dependency>
 </dependencies>
-<build><plugins><plugin><groupId>never.load</groupId><artifactId>project-plugin</artifactId><version>1</version>
+<build><plugins><plugin><groupId>never.load</groupId><artifactId>project-plugin</artifactId><version>1-SNAPSHOT</version>
 <executions><execution><phase>validate</phase><goals><goal>unsafe-during-preview</goal></goals></execution></executions>
 </plugin></plugins></build></project>
 POM
@@ -81,10 +81,11 @@ POM
         chmod +x "$root/bin/$name"
     done
     PATH="$root/bin:$PATH" run_scan --no-push
-    assert_not_equals 0 "$rc" 'Preview-only Maven does not claim to apply changes'
-    assert_success 'A write request returns the resolved preview and no promoted dependencies' jq -e '
-      .data.results[0] | .error_code=="unsupported_update" and .deps_updated==0 and .outdated.total_outdated==1' "$root/result.json"
-    assert_file_not_exists "$root/provider-started" 'An unsupported write starts no provider'
+    assert_not_equals 0 "$rc" 'An unpinned build plugin cannot authorize a verified Maven update'
+    assert_success 'A write request accounts for the scan and refuses every unverified dependency' jq -e '
+      .data.results[0] | .status=="failed" and .deps_updated==0 and .deps_outdated_before==1 and
+      (.dependencies|length)==1 and all(.dependencies[]; .status=="unverified" and .error_code=="unsupported_update")' "$root/result.json"
+    assert_file_not_exists "$root/provider-started" 'An unsupported Maven build starts no provider'
     for group in one two; do
         cp "$registry/dev/$group/shared/maven-metadata.xml" "$root/$group.metadata" || return 1
         sed -E 's@<version>(1.4|2.1|2.0-SNAPSHOT)</version>@@g' "$root/$group.metadata" > "$registry/dev/$group/shared/maven-metadata.xml"

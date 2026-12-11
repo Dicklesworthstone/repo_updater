@@ -1199,6 +1199,328 @@ REGISTRY
     [[ "$TF_ASSERTIONS_FAILED" -eq "$failures_before" ]]
 )
 
+tx_maven_registry() {
+    local seed="$1" root
+    root=$(mktemp -d "${TMPDIR:-/tmp}/ru-maven-registry.XXXXXX") || return 1
+    mkdir "$root/registry" || return 1
+    cp -a "$seed/." "$root/registry/" || return 1
+    python3 -I - "$root" <<'PY' || return 1
+from pathlib import Path
+from zipfile import ZipFile
+import hashlib
+import subprocess
+import sys
+root = Path(sys.argv[1])
+registry = root / "registry"
+def checksums(path):
+    for algorithm in ("sha1", "sha256", "sha512"):
+        path.with_name(path.name + "." + algorithm).write_text(hashlib.new(algorithm, path.read_bytes()).hexdigest())
+def metadata(group, artifact, versions):
+    base = registry.joinpath(*group.split("."), artifact)
+    base.mkdir(parents=True, exist_ok=True)
+    value = "<metadata><groupId>" + group + "</groupId><artifactId>" + artifact + "</artifactId><versioning><release>" + versions[-1] + "</release><versions>"
+    value += "".join("<version>" + version + "</version>" for version in versions) + "</versions></versioning></metadata>"
+    (base / "maven-metadata.xml").write_text(value)
+    checksums(base / "maven-metadata.xml")
+for artifact, clazz in (("transitive", "Transitive"), ("alpha", "Alpha"), ("beta", "Beta")):
+    versions = ("1.0.0", "1.1.0", "1.2.0") if artifact == "alpha" else ("1.0.0", "1.1.0")
+    for version in versions:
+        source = root / (artifact + "-" + version)
+        source.mkdir()
+        classes = source / "classes"
+        classes.mkdir()
+        declaration = "package dev.fixture; public final class " + clazz + " { public static String version() { return \"" + version + "\"; }"
+        if artifact == "alpha":
+            declaration += " public static String transitive() { return Transitive.version(); }"
+            if version != "1.0.0":
+                declaration += " public static String newFeature() { return \"new-api\"; }"
+        declaration += " }"
+        (source / (clazz + ".java")).write_text(declaration)
+        command = ["java", "--module", "jdk.compiler/com.sun.tools.javac.Main", "-proc:none", "-d", str(classes)]
+        dep_version = "1.1.0" if version == "1.2.0" else version
+        if artifact == "alpha":
+            command += ["-classpath", str(registry / ("dev/fixture/transitive/" + dep_version + "/transitive-" + dep_version + ".jar"))]
+        subprocess.run(command + [str(source / (clazz + ".java"))], check=True)
+        destination = registry / "dev/fixture" / artifact / version
+        destination.mkdir(parents=True)
+        pom = "<project><modelVersion>4.0.0</modelVersion><groupId>dev.fixture</groupId><artifactId>" + artifact + "</artifactId><version>" + version + "</version>"
+        if artifact == "alpha":
+            pom += "<dependencies><dependency><groupId>dev.fixture</groupId><artifactId>transitive</artifactId><version>" + dep_version + "</version></dependency></dependencies>"
+        pom += "</project>"
+        (destination / (artifact + "-" + version + ".pom")).write_text(pom)
+        with ZipFile(destination / (artifact + "-" + version + ".jar"), "x") as jar:
+            for path in classes.rglob("*.class"):
+                jar.write(path, path.relative_to(classes))
+            jar.writestr("META-INF/maven/dev.fixture/" + artifact + "/pom.properties", "groupId=dev.fixture\nartifactId=" + artifact + "\nversion=" + version + "\n")
+        if artifact == "alpha":
+            (source / "AlphaTestSupport.java").write_text(declaration.replace("class Alpha", "class AlphaTestSupport"))
+            subprocess.run(command + [str(source / "AlphaTestSupport.java")], check=True)
+            with ZipFile(destination / (artifact + "-" + version + "-tests.jar"), "x") as jar:
+                jar.write(classes / "dev/fixture/AlphaTestSupport.class", "dev/fixture/AlphaTestSupport.class")
+        for path in destination.iterdir():
+            if path.suffix in (".jar", ".pom"):
+                checksums(path)
+    metadata("dev.fixture", artifact, ["1.0.0"] if artifact == "beta" else ["1.0.0", "1.1.0"])
+metadata("junit", "junit", ["4.13.2"])
+print(registry)
+PY
+}
+
+tx_assert_maven_receipts() {
+    local evidence="$1" session receipt request repo command mutation changed failures_before=$TF_ASSERTIONS_FAILED
+    session=$(cat "$evidence/1/session.stdout") || return 1
+    receipt=$(cat "$evidence/publication-recovery.json") || return 1
+    request=$(jq -c '.[0]' "$evidence/requests.json") || return 1
+    repo=$(jq -er '.repo' <<< "$session") || return 1
+    command=$(jq -er '.tests.command' <<< "$session") || return 1
+    assert_success 'The actual native Maven session satisfies the success contract' \
+        validate_ai_session_result "$session" 0 "$repo" "$command" "$request"
+    assert_success 'The actual native Maven recovery receipt retains publication authority' \
+        run_with_input "$receipt" dep_update_publication_receipt "$evidence"
+    for mutation in \
+        'del(.installed.artifacts_sha256,.installed_after_tests.artifacts_sha256)' \
+        '.installed.artifacts_sha256="invalid" | .installed_after_tests.artifacts_sha256="invalid"' \
+        '.installed_after_tests.artifacts_sha256=("0" * 64)' \
+        '.installed_after_tests.native_tests_executed="not-a-count"' \
+        '.installed_after_tests.native_tests_executed=0' \
+        '.installed_after_tests.native_tests_executed=1.5' \
+        '.installed_after_tests.native_test_invocations="1"' \
+        '.installed_after_tests.native_test_invocations=0' \
+        '.installed_after_tests.native_test_invocations=1.5' \
+        '.installed.manager="npm"' \
+        '.installed_after_tests.manager="npm"' \
+        '.installed.name="dev.fixture:wrong"' \
+        '.installed_after_tests.name="dev.fixture:wrong"' \
+        '.installed.actual_version="9.9.0"' \
+        '.installed_after_tests.actual_version="9.9.0"' \
+        '.actual_version="v1.1.0"' \
+        '.requested_version="v1.1.0"' \
+        '.installed.actual_version="v1.1.0"' \
+        '.installed_after_tests.actual_version="v1.1.0"'; do
+        changed=$(jq -c ".dependency |= ($mutation)" <<< "$session") || return 1
+        assert_fails "Malformed Maven session evidence is rejected: $mutation" \
+            validate_ai_session_result "$changed" 0 "$repo" "$command" "$request"
+        changed=$(jq -c ".updates[0] |= ($mutation)" <<< "$receipt") || return 1
+        assert_fails "Malformed Maven recovery evidence is rejected: $mutation" \
+            run_with_input "$changed" dep_update_publication_receipt "$evidence"
+    done
+    [[ "$TF_ASSERTIONS_FAILED" -eq "$failures_before" ]]
+}
+
+tx_assert_maven_scenario() {
+    local registry="$1" mode="$2" root repo before after evidence rc=0 expected=0 agents=1 name=dev.fixture:alpha
+    local failures_before=$TF_ASSERTIONS_FAILED command="" real_mvn
+    local TX_ROOT TX_MODE="$mode" TX_NATIVE_NPM=false NPM_CONFIG_CACHE MAVEN_ARGS PATH="$TX_ORIGINAL_PATH"
+    export TX_ROOT TX_MODE TX_NATIVE_NPM TX_REAL_NPM NPM_CONFIG_CACHE MAVEN_ARGS PATH
+    real_mvn=$(command -v mvn) || return 1
+    root=$(tx_create_fixture "$mode" '["alpha"]') || return 1
+    TX_ROOT="$root"; repo="$root/project"; NPM_CONFIG_CACHE="$root/npm-cache"
+    printf 'Retained native Maven transaction %s: %s\n' "$mode" "$root" >&2
+    mkdir "$root/registry" || return 1
+    cp -a "$registry/." "$root/registry/" || return 1
+    if [[ "$mode" == maven-relocation ]]; then
+        python3 -I - "$root/registry" <<'PY' || return 1
+from pathlib import Path
+import hashlib
+import sys
+import xml.etree.ElementTree as ET
+pom = Path(sys.argv[1]) / "dev/fixture/alpha/1.1.0/alpha-1.1.0.pom"
+project = ET.fromstring(pom.read_bytes())
+relocation = ET.SubElement(ET.SubElement(project, "distributionManagement"), "relocation")
+ET.SubElement(relocation, "version").text = "1.0.0"
+ET.ElementTree(project).write(pom, encoding="utf-8", xml_declaration=True)
+for algorithm in ("sha1", "sha256", "sha512"):
+    pom.with_name(pom.name + "." + algorithm).write_text(hashlib.new(algorithm, pom.read_bytes()).hexdigest())
+PY
+    fi
+    printf '<settings><mirrors><mirror><id>fixture</id><mirrorOf>*</mirrorOf><url>file://%s/registry/</url></mirror></mirrors></settings>\n' "$root" > "$root/settings.xml"
+    MAVEN_ARGS="--settings $root/settings.xml"
+    [[ "$mode" != maven-classifier ]] || name=dev.fixture:alpha:jar:tests
+    printf 'target/\n' >> "$repo/.gitignore"
+    mkdir -p "$repo/src/main/java/app" "$repo/src/test/java/app" || return 1
+    python3 -I - "$repo" "$mode" <<'PY' || return 1
+from pathlib import Path
+import re
+import subprocess
+import sys
+root, mode = Path(sys.argv[1]), sys.argv[2]
+details = subprocess.run(["java", "-XshowSettings:properties", "-version"], check=True, text=True, capture_output=True)
+release = re.search(r"java.specification.version\s*=\s*(\d+)", details.stderr)[1]
+if int(release) < 11:
+    raise ValueError("The native fixture requires a JDK 11 or later")
+target = "<version>1.0.0</version>" if mode == "maven-literal" else "<version>${alpha.version}</version>"
+managed = ""
+if mode == "maven-managed":
+    target = ""
+    managed = "<dependencyManagement><dependencies><dependency><groupId>dev.fixture</groupId><artifactId>alpha</artifactId><version>${alpha.version}</version></dependency></dependencies></dependencyManagement>"
+classifier = "<classifier>tests</classifier>" if mode == "maven-classifier" else ""
+peer = "${alpha.version}" if mode == "maven-shared-property" else "${beta.version}"
+pom = """<project xmlns="http://maven.apache.org/POM/4.0.0"><modelVersion>4.0.0</modelVersion>
+<groupId>app</groupId><artifactId>native-maven-fixture</artifactId><version>1</version><packaging>jar</packaging>
+<properties><alpha.version>1.0.0</alpha.version><beta.version>1.0.0</beta.version>
+<maven.compiler.source>JAVA_RELEASE</maven.compiler.source><maven.compiler.target>JAVA_RELEASE</maven.compiler.target>
+<project.build.sourceEncoding>UTF-8</project.build.sourceEncoding></properties>""" + managed + """<dependencies>
+<dependency><groupId>dev.fixture</groupId><artifactId>alpha</artifactId>""" + target + classifier + """</dependency>
+<dependency><groupId>dev.fixture</groupId><artifactId>beta</artifactId><version>""" + peer + """</version></dependency>
+<dependency><groupId>junit</groupId><artifactId>junit</artifactId><version>4.13.2</version><scope>test</scope></dependency>
+</dependencies><build><plugins>
+<plugin><groupId>org.apache.maven.plugins</groupId><artifactId>maven-resources-plugin</artifactId><version>3.3.1</version></plugin>
+<plugin><groupId>org.apache.maven.plugins</groupId><artifactId>maven-compiler-plugin</artifactId><version>3.14.1</version></plugin>
+<plugin><groupId>org.apache.maven.plugins</groupId><artifactId>maven-surefire-plugin</artifactId><version>3.5.4</version></plugin>
+</plugins></build></project>"""
+(root / "pom.xml").write_text(pom.replace("JAVA_RELEASE", release))
+clazz = "AlphaTestSupport" if mode == "maven-classifier" else "Alpha"
+(root / "src/main/java/app/UsingAlpha.java").write_text("package app; import dev.fixture." + clazz + "; public class UsingAlpha { public String feature() { return " + clazz + ".newFeature(); } }")
+test = r"""package app;
+import dev.fixture.ALPHA;
+import dev.fixture.Beta;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.*;
+import org.junit.Test;
+import static org.junit.Assert.*;
+public class NativeDependencyTest {
+  @Test public void usesTheRequestedArtifacts() throws Exception {
+    assertEquals("new-api", new UsingAlpha().feature());
+    assertEquals("1.1.0", ALPHA.version());
+    assertEquals("1.1.0", ALPHA.transitive());
+    assertEquals("1.0.0", Beta.version());
+    assertFalse("deliberate native test failure", "maven-test-failure".equals(System.getenv("TX_MODE")));
+    Path root = Paths.get(System.getenv("TX_ROOT"));
+    assertEquals(Files.readString(root.resolve("ntm.state")), Files.readString(root.resolve("ntm.stopped")));
+    String head = new String(new ProcessBuilder("git", "rev-parse", "HEAD").start().getInputStream().readAllBytes(), StandardCharsets.UTF_8).trim();
+    String tree = new String(new ProcessBuilder("git", "rev-parse", "HEAD^{tree}").start().getInputStream().readAllBytes(), StandardCharsets.UTF_8).trim();
+    Files.writeString(root.resolve("tested"), head + " " + tree + "\n", StandardOpenOption.CREATE, StandardOpenOption.APPEND);
+    Files.writeString(root.resolve("native-test-executed"), ALPHA.version() + " " + ALPHA.transitive() + "\n", StandardOpenOption.CREATE, StandardOpenOption.APPEND);
+  }
+}
+""".replace("ALPHA", clazz)
+if mode != "maven-no-tests":
+    (root / "src/test/java/app/NativeDependencyTest.java").write_text(test)
+PY
+    git -C "$repo" add pom.xml src .gitignore || return 1
+    git -C "$repo" commit -qm 'Native Maven project and JUnit suite' || return 1
+    git -C "$root/receiver.git" fetch -q "$repo" refs/heads/main:refs/heads/main || return 1
+    before=$(git -C "$repo" rev-parse HEAD) || return 1
+    cat > "$root/agent.sh" <<'AGENT'
+#!/usr/bin/env bash
+set -uo pipefail
+repo=$(cat "$TX_ROOT/ntm.repo") || exit 2
+python3 -I - "$repo" "$TX_MODE" <<'PY' || exit 2
+from pathlib import Path
+import sys
+import xml.etree.ElementTree as ET
+repo, mode = Path(sys.argv[1]), sys.argv[2]
+pom = repo / "pom.xml"
+project = ET.fromstring(pom.read_bytes())
+ns = "{http://maven.apache.org/POM/4.0.0}"
+ET.register_namespace("", ns[1:-1])
+if mode == "maven-literal":
+    node = project.find(ns + "dependencies/" + ns + "dependency/" + ns + "version")
+else:
+    node = project.find(ns + "properties/" + ns + ("beta.version" if mode == "maven-wrong-dependency" else "alpha.version"))
+node.text = "1.2.0" if mode == "maven-wrong-version" else "1.1.0"
+if mode == "maven-plugin-change":
+    plugin = project.findall(ns + "build/" + ns + "plugins/" + ns + "plugin")[-1]
+    ET.SubElement(ET.SubElement(plugin, ns + "configuration"), ns + "skipTests").text = "true"
+ET.ElementTree(project).write(pom, encoding="utf-8", xml_declaration=True)
+PY
+if [[ "$TX_MODE" == maven-settings-change ]]; then printf '\n<!-- changed after native selection -->\n' >> "$TX_ROOT/settings.xml"; fi
+if [[ "$TX_MODE" == maven-registry-change ]]; then
+    cp "$TX_ROOT/registry/dev/fixture/alpha/1.0.0/alpha-1.0.0.jar" "$TX_ROOT/registry/dev/fixture/alpha/1.1.0/alpha-1.1.0.jar" || exit 2
+fi
+git -C "$repo" add pom.xml || exit 2
+git -C "$repo" commit -qm 'Provider proposes a Maven version update' || exit 2
+AGENT
+    case "$mode" in
+        maven-literal|maven-property|maven-managed|maven-classifier|maven-registry-change) expected=1 ;;
+        maven-shared-property|maven-relocation) agents=0 ;;
+        maven-skip-tests) command='mvn -q -DskipTests test' ;;
+        maven-bypass-tests) printf -v command '%q -B -q -Dmaven.repo.local=%q test' "$real_mvn" "$root/bypassed-repository" ;;
+        maven-define-bypass) printf -v command 'mvn --define=maven.repo.local=%q test || true' "$root/bypassed-repository" ;;
+        maven-artifact-mutation|maven-transitive-mutation)
+            cat > "$root/mutate-artifact.py" <<'PY'
+from pathlib import Path
+from zipfile import ZipFile
+import os, shutil
+repository = Path(shutil.which("mvn")).parent.parent / "repository"
+name = "transitive" if os.environ["TX_MODE"] == "maven-transitive-mutation" else "alpha"
+with ZipFile(repository / ("dev/fixture/" + name + "/1.1.0/" + name + "-1.1.0.jar"), "a") as jar:
+    jar.writestr("changed-after-tests.txt", "unapproved installed bytes")
+PY
+            printf -v command 'mvn -q test && python3 %q' "$root/mutate-artifact.py"
+            ;;
+    esac
+    local -a options=()
+    [[ -z "$command" ]] || options+=("--test-cmd=$command")
+    [[ "$mode" != maven-managed ]] || options+=(--no-push)
+    PATH="$root/bin:$TX_ORIGINAL_PATH" CI=true RU_CHECK_UPDATES=false AGENT_SWEEP_SECRET_SCAN=block \
+        RU_CONFIG_DIR="$root/config/ru" RU_STATE_DIR="$root/state/ru" RU_CACHE_DIR="$root/cache/ru" \
+        bash "$TX_PROJECT_DIR/ru" dep-update "--repo=$repo" --manager=maven --agent=codex --timeout=180 \
+        --json --non-interactive ${options[@]+"${options[@]}"} > "$root/maven.stdout" 2> "$root/maven.stderr" || rc=$?
+    after=$(git -C "$repo" rev-parse HEAD) || return 1
+    assert_equals "$agents" "$(cat "$root/agent.count")" "$mode has the expected real provider boundary count"
+    assert_success "$mode returns a typed native Maven transaction" jq -e --argjson expected "$expected" \
+        '.data.results[0].deps_updated==$expected and (.data.results[0].dependencies|type)=="array"' "$root/maven.stdout"
+    assert_equals "$expected" "$(git -C "$repo" rev-list --count "$before..$after")" "$mode retains only verified native commits"
+    assert_equals "" "$(git -C "$repo" status --porcelain)" "$mode preserves a clean original checkout"
+    evidence=$(jq -er '.data.results[0].evidence_dir' "$root/maven.stdout") || return 1
+    if [[ "$expected" -eq 1 ]]; then
+        assert_equals 0 "$rc" "$mode completes the actual Maven lifecycle and transaction" || cat "$root/maven.stderr" >&2
+        assert_success "$mode binds artifact hashes and executed native tests to the retained commit" jq -e --arg head "$after" --arg name "$name" '
+            .data.results[0] | .last_verified_head==$head and
+            (.dependencies[0] | .status=="updated" and .name==$name and .actual_version=="1.1.0" and
+             .version_evidence=="maven-resolver-artifacts" and .transitive_lock==false and .lockfile_changed==false and
+             .tests.ran==true and .tests.ok==true and .tests.verified_head==$head and
+             .installed_after_tests.native_tests_executed==1 and .installed_after_tests.native_test_invocations==1 and
+             .installed.artifacts_sha256==.installed_after_tests.artifacts_sha256 and
+             .resolution_after.artifacts["dev.fixture:transitive"].version=="1.1.0")' "$root/maven.stdout"
+        assert_file_contains "$root/native-test-executed" '1.1.0 1.1.0' "$mode actually loads the requested direct and transitive JAR classes"
+        if [[ "$mode" == maven-managed ]]; then
+            assert_equals "$before" "$(git -C "$root/receiver.git" rev-parse refs/heads/main)" 'Maven --no-push retains the original receiver'
+            assert_file_not_exists "$evidence/publication-recovery.json" 'Maven --no-push grants no publication authorization'
+        else
+            assert_equals "$after" "$(git -C "$root/receiver.git" rev-parse refs/heads/main)" "$mode publishes exactly the tested native commit"
+            assert_file_exists "$evidence/publication-recovery.json" "$mode retains immutable publication evidence"
+        fi
+        if [[ "$mode" == maven-registry-change ]]; then
+            assert_not_equals "$(sha256sum "$root/registry/dev/fixture/alpha/1.1.0/alpha-1.1.0.jar" | cut -d' ' -f1)" \
+                "$(jq -r '.data.results[0].dependencies[0].resolution_after.artifacts["dev.fixture:alpha"].sha256' "$root/maven.stdout")" \
+                'A changed registry cannot replace the independently approved artifact bytes'
+        fi
+        if [[ "$mode" == maven-literal ]]; then tx_assert_maven_receipts "$evidence" || return 1; fi
+    else
+        assert_not_equals 0 "$rc" "$mode refuses unverified native work"
+        assert_equals "$before" "$(git -C "$root/receiver.git" rev-parse refs/heads/main)" "$mode never publishes unverified work"
+        assert_file_not_exists "$evidence/publication-recovery.json" "$mode grants no recovery publication for refused work"
+        case "$mode" in
+            maven-artifact-mutation|maven-transitive-mutation|maven-bypass-tests|maven-define-bypass)
+                assert_success "$mode fails the physical or bound test evidence check" jq -e \
+                    '.data.results[0].dependencies[0].error_code=="post_test_dependency_changed"' "$root/maven.stdout" ;;
+        esac
+    fi
+    [[ "$TF_ASSERTIONS_FAILED" -eq "$failures_before" ]]
+}
+
+test_dep_transaction_native_maven() {
+    local seed="${RU_MAVEN_TEST_REPOSITORY:-$HOME/.m2/repository}" registry mode failures=0
+    if ! command -v mvn >/dev/null || ! command -v java >/dev/null || ! command -v python3 >/dev/null; then
+        skip_test 'Native Maven transactions require Maven 3.9 and a JDK'
+        return
+    fi
+    if [[ ! -f "$seed/org/apache/maven/plugins/maven-surefire-plugin/3.5.4/maven-surefire-plugin-3.5.4.jar" ]]; then
+        if [[ -n "${RU_MAVEN_TEST_REPOSITORY:-}" ]]; then fail 'The explicitly selected native Maven test repository is incomplete'; return 1; fi
+        skip_test 'Native Maven fixture needs warmed compiler3.14.1/resources3.3.1/Surefire3.5.4/JUnit4.13.2; set RU_MAVEN_TEST_REPOSITORY'
+        return
+    fi
+    registry=$(tx_maven_registry "$seed") || return 1
+    for mode in maven-literal maven-property maven-managed maven-classifier maven-wrong-dependency maven-wrong-version \
+        maven-plugin-change maven-shared-property maven-relocation maven-settings-change maven-test-failure maven-no-tests maven-skip-tests \
+        maven-bypass-tests maven-define-bypass maven-artifact-mutation maven-transitive-mutation maven-registry-change; do
+        tx_assert_maven_scenario "$registry" "$mode" || ((failures+=1))
+    done
+    [[ "$failures" -eq 0 ]]
+}
+
 test_dep_transaction_native_npm() {
     local failures=0 mode
     for mode in native-success native-forged; do
@@ -2206,6 +2528,7 @@ if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
         run_test test_dep_cli_selected_checkout_identity
         run_test test_dep_cli_selected_checkout_promotion_and_recovery
         run_test test_dep_transaction_native_npm
+        run_test test_dep_transaction_native_maven
         run_test test_dep_transaction_native_npm_workspaces
         run_test test_dep_transaction_native_yarn
         run_test test_dep_transaction_native_pip
