@@ -536,6 +536,7 @@ ru [command] [options]
 | `--clone-only` | Only clone missing repos, don't pull |
 | `--pull-only` | Only pull existing repos, don't clone |
 | `--autostash` | Stash changes before pull, pop after |
+| `--recurse-submodules` | Initialize/update all nested submodules at their recorded commits (default: off) |
 | `--rebase` | Replay local commits onto the fetched upstream |
 | `--dry-run` | Show what would happen without making changes |
 | `--dir PATH` | Override projects directory |
@@ -543,6 +544,39 @@ ru [command] [options]
 | `--timeout SECONDS` | Network timeout for slow operations (default: 30) |
 | `--resume` | Resume an interrupted sync from where it left off |
 | `--restart` | Discard interrupted sync state and start fresh |
+
+`ru sync --recurse-submodules` synchronizes each submodule to the exact gitlink
+recorded by its parent, including nested modules and modules missing from an
+otherwise current checkout. It does not follow a submodule's remote branch.
+Enable it persistently with `RECURSE_SUBMODULES=true` in the config file or
+`RU_RECURSE_SUBMODULES=true` in the environment. Parallel workers apply the same
+checks, and the entire parent/child operation shares the configured timeout.
+
+Recursive sync checks initialized children before moving the parent. Modified,
+staged, untracked, hidden-index, or unpushed child work is preserved and reported
+as a conflict; `--autostash` applies to the parent only. Ignored files that an
+incoming child commit would replace also stop the update. Git's configured
+transport policy remains in effect. Custom submodule update commands are never
+executed, and `submodule.recurse=true` cannot bypass these checks.
+
+If a child fetch fails after the parent advances, the repository remains pending.
+An identity-bound record in the parent's Git directory lets `ru sync --resume`
+continue with the approved old child commits. Resume restores recursion and an
+original recursive `--clone-only` request: it repairs the children without pulling
+the already-cloned parent. An explicit `RU_RECURSE_SUBMODULES=false` overrides
+restored recursion. Ordinary completed child checkouts are also verified before
+a resume skips them. `--dry-run` does not fetch, initialize modules, or write
+recovery records.
+
+Automatic initialization requires an absent or empty child directory without
+retained Git metadata. A deinitialized module, or a clone interrupted before its
+gitfile was installed, may still have local commits in the parent's
+`modules/<name>` Git directory. In that case, ru reports the path and requires
+manual inspection and initialization instead of replacing its HEAD. Preserve
+any needed commits with a branch or tag in that Git directory before completing
+the native submodule initialization, then retry sync. Replaced child checkouts,
+changed parent HEADs during pending recovery, and removed modules with directories
+still on disk likewise require inspection; ru leaves those directories intact.
 
 Sync checks for unfinished Git operations and unresolved index entries before fetching.
 A conflict skips that checkout’s fetch and preserves its `FETCH_HEAD` until you resolve it.
@@ -805,6 +839,9 @@ UPDATE_STRATEGY=ff-only
 
 # Auto-stash local changes before pull
 AUTOSTASH=false
+
+# Initialize/update nested submodules at recorded Gitlinks (opt-in)
+RECURSE_SUBMODULES=false
 
 # Parallel operations (1 = serial)
 PARALLEL=1
@@ -4688,6 +4725,7 @@ All checks passed!
 | `RU_PARALLEL` | Number of parallel workers | `1` |
 | `RU_TIMEOUT` | Network timeout in seconds | `30` |
 | `RU_AUTOSTASH` | Auto-stash before pull | `false` |
+| `RU_RECURSE_SUBMODULES` | Initialize/update nested submodules at recorded commits | `false` |
 | `RU_UPDATE_STRATEGY` | Pull strategy (ff-only/rebase/merge) | `ff-only` |
 | `RU_CONFIG_DIR` | Configuration directory | `~/.config/ru` |
 | `RU_LOG_DIR` | Log directory | `~/.local/state/ru/logs` |

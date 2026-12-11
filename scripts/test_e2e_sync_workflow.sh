@@ -2637,12 +2637,228 @@ test_resume_rechecks_changed_pin_and_clone_mode() {
     e2e_cleanup
 }
 
+# A real parent -> child -> leaf hierarchy. File transport is enabled only in
+# this fixture's isolated Git configuration; production sync must honor Git's
+# normal policy. Spaces in the child path exercise Git's path framing.
+submodule_fixture_create() {
+    git config --global protocol.file.allow always || return 1
+    git config --global init.defaultBranch main || return 1
+    SM_WRITERS="$E2E_TEMP_DIR/module-writers"
+    SM_REMOTES="$E2E_TEMP_DIR/module-remotes"
+    mkdir -p "$SM_WRITERS" "$SM_REMOTES" || return 1
+    local role writer
+    for role in leaf child parent; do
+        writer="$SM_WRITERS/$role"
+        git init -q "$writer" || return 1
+        printf '%s A\n' "$role" > "$writer/$role.txt"
+        if [[ "$role" == leaf ]]; then
+            printf 'local.env\n' > "$writer/.gitignore"
+        elif [[ "$role" == child ]]; then
+            git -C "$writer" submodule add -q "$SM_REMOTES/leaf.git" deps/leaf || return 1
+        else
+            git -C "$writer" submodule add -q "$SM_REMOTES/child.git" 'modules/child space' || return 1
+        fi
+        git -C "$writer" add --all || return 1
+        git -C "$writer" commit -qm "$role A" || return 1
+        git clone -q --bare "$writer" "$SM_REMOTES/$role.git" || return 1
+        git -C "$writer" remote add origin "$SM_REMOTES/$role.git" || return 1
+    done
+    SM_PARENT_A=$(git -C "$SM_WRITERS/parent" rev-parse HEAD)
+    SM_CHILD_A=$(git -C "$SM_WRITERS/child" rev-parse HEAD)
+    SM_LEAF_A=$(git -C "$SM_WRITERS/leaf" rev-parse HEAD)
+    REMOTE_REGISTRY[modules/parent]="$SM_REMOTES/parent.git"
+    configure_ru_repos modules/parent
+    sync_test_finalize_mock
+    SM_PARENT="$RU_PROJECTS_DIR/parent"
+    SM_CHILD="$SM_PARENT/modules/child space"
+    SM_LEAF="$SM_CHILD/deps/leaf"
+}
+
+submodule_fixture_advance() {
+    printf 'leaf B\n' > "$SM_WRITERS/leaf/leaf.txt"
+    printf 'UPSTREAM\n' > "$SM_WRITERS/leaf/local.env"
+    git -C "$SM_WRITERS/leaf" add -f leaf.txt local.env || return 1
+    git -C "$SM_WRITERS/leaf" commit -qm 'leaf B' || return 1
+    git -C "$SM_WRITERS/leaf" push -q origin main || return 1
+    SM_LEAF_B=$(git -C "$SM_WRITERS/leaf" rev-parse HEAD)
+    git -C "$SM_WRITERS/child/deps/leaf" fetch -q --no-recurse-submodules origin || return 1
+    git -C "$SM_WRITERS/child/deps/leaf" checkout -q --detach "$SM_LEAF_B" || return 1
+    git -C "$SM_WRITERS/child" add deps/leaf || return 1
+    git -C "$SM_WRITERS/child" commit -qm 'child B' || return 1
+    git -C "$SM_WRITERS/child" push -q origin main || return 1
+    SM_CHILD_B=$(git -C "$SM_WRITERS/child" rev-parse HEAD)
+    git -C "$SM_WRITERS/parent/modules/child space" fetch -q --no-recurse-submodules origin || return 1
+    git -C "$SM_WRITERS/parent/modules/child space" checkout -q --detach "$SM_CHILD_B" || return 1
+    git -C "$SM_WRITERS/parent" add 'modules/child space' || return 1
+    git -C "$SM_WRITERS/parent" commit -qm 'parent B' || return 1
+    git -C "$SM_WRITERS/parent" push -q origin main || return 1
+    SM_PARENT_B=$(git -C "$SM_WRITERS/parent" rev-parse HEAD)
+}
+
+test_sync_recursive_submodule_clone_and_current_repair() {
+    sync_test_setup
+    local -x GIT_CONFIG_GLOBAL="$E2E_TEMP_DIR/submodule.gitconfig" GIT_CONFIG_NOSYSTEM=1
+    submodule_fixture_create || return 1
+    run_ru_sync --json
+    assert_equals 0 "$RU_EXIT_CODE" "Default sync still clones the parent only"
+    assert_file_not_exists "$SM_CHILD/.git" "Submodules remain opt-in"
+    run_ru_sync --recurse-submodules --dry-run --json
+    assert_equals 0 "$RU_EXIT_CODE" "Recursive dry run can preview missing modules"
+    assert_file_not_exists "$SM_CHILD/.git" "Dry run does not initialize a module"
+    assert_file_not_exists "$SM_PARENT/.git/ru-submodule-sync.state" "Dry run does not create a recovery record"
+    run_ru_sync --recurse-submodules -j2 --json
+    assert_equals 0 "$RU_EXIT_CODE" "Current parent initializes both levels of missing modules"
+    assert_equals "$SM_CHILD_A" "$(git -C "$SM_CHILD" rev-parse HEAD)" "Child selects its exact gitlink"
+    assert_equals "$SM_LEAF_A" "$(git -C "$SM_LEAF" rev-parse HEAD)" "Nested child selects its exact gitlink"
+    submodule_fixture_advance || return 1
+    git -C "$SM_PARENT" config submodule.recurse true
+    git -C "$SM_PARENT" config 'submodule.modules/child space.update' "!touch '$E2E_TEMP_DIR/custom-ran'"
+    git -C "$SM_CHILD" config submodule.deps/leaf.update "!touch '$E2E_TEMP_DIR/nested-custom-ran'"
+    run_ru_sync --recurse-submodules -j2 --json
+    assert_equals 0 "$RU_EXIT_CODE" "Recursive pull updates both nested levels"
+    assert_equals "$SM_PARENT_B" "$(git -C "$SM_PARENT" rev-parse HEAD)" "Parent reaches new upstream"
+    assert_equals "$SM_CHILD_B" "$(git -C "$SM_CHILD" rev-parse HEAD)" "Child reaches recorded new commit"
+    assert_equals "$SM_LEAF_B" "$(git -C "$SM_LEAF" rev-parse HEAD)" "Nested child reaches recorded new commit"
+    assert_file_not_exists "$E2E_TEMP_DIR/custom-ran" "Root custom update command cannot run"
+    assert_file_not_exists "$E2E_TEMP_DIR/nested-custom-ran" "Nested custom update command cannot run"
+    git -C "$SM_LEAF" checkout -q --detach "$SM_LEAF_A" || return 1
+    run_ru_sync --recurse-submodules --json
+    assert_equals 0 "$RU_EXIT_CODE" "An already-current parent repairs a stale nested checkout"
+    assert_equals "$SM_LEAF_B" "$(git -C "$SM_LEAF" rev-parse HEAD)" "Nested-only drift is repaired"
+    assert_equals 1 "$(jq -r '.data.summary.updated' <<< "$RU_STDOUT")" "Submodule-only progress is reported as updated"
+    e2e_preserve_on_failure
+    e2e_cleanup
+}
+
+test_sync_recursive_submodule_preserves_local_work() {
+    sync_test_setup
+    local -x GIT_CONFIG_GLOBAL="$E2E_TEMP_DIR/submodule.gitconfig" GIT_CONFIG_NOSYSTEM=1
+    submodule_fixture_create || return 1
+    run_ru_sync --recurse-submodules --json
+    assert_equals 0 "$RU_EXIT_CODE" "Fresh recursive clone initializes the hierarchy"
+    submodule_fixture_advance || return 1
+    printf 'INDEX\n' > "$SM_LEAF/leaf.txt"
+    git -C "$SM_LEAF" add leaf.txt
+    printf 'WORKTREE\n' > "$SM_LEAF/leaf.txt"
+    printf 'UNTRACKED\n' > "$SM_LEAF/local-work.txt"
+    run_ru_sync --recurse-submodules --autostash --json
+    assert_equals 2 "$RU_EXIT_CODE" "Parent autostash cannot conceal staged or untracked child work"
+    assert_equals "$SM_PARENT_A" "$(git -C "$SM_PARENT" rev-parse HEAD)" "Child work is checked before advancing the parent"
+    assert_equals INDEX "$(git -C "$SM_LEAF" show :leaf.txt)" "Child staged version survives"
+    assert_equals WORKTREE "$(cat "$SM_LEAF/leaf.txt")" "Child working version survives"
+    assert_equals UNTRACKED "$(cat "$SM_LEAF/local-work.txt")" "Child untracked file survives"
+    git -C "$SM_LEAF" show HEAD:leaf.txt > "$SM_LEAF/leaf.txt"
+    git -C "$SM_LEAF" add leaf.txt local-work.txt
+    git -C "$SM_LEAF" commit -qm 'local detached work'
+    local local_head
+    local_head=$(git -C "$SM_LEAF" rev-parse HEAD)
+    run_ru_sync --recurse-submodules --json
+    assert_equals 2 "$RU_EXIT_CODE" "Unique detached child commits require manual handling"
+    assert_equals "$local_head" "$(git -C "$SM_LEAF" rev-parse HEAD)" "Unpushed child commit remains checked out"
+    assert_equals "$SM_PARENT_A" "$(git -C "$SM_PARENT" rev-parse HEAD)" "Local child commits prevent parent advancement"
+    e2e_preserve_on_failure
+    e2e_cleanup
+}
+
+test_sync_recursive_submodule_partial_fetch_resume() {
+    sync_test_setup
+    local -x GIT_CONFIG_GLOBAL="$E2E_TEMP_DIR/submodule.gitconfig" GIT_CONFIG_NOSYSTEM=1
+    submodule_fixture_create || return 1
+    run_ru_sync --recurse-submodules --json
+    submodule_fixture_advance || return 1
+    mv "$SM_REMOTES/leaf.git" "$SM_REMOTES/leaf.offline.git"
+    run_ru_sync --recurse-submodules --json
+    mv "$SM_REMOTES/leaf.offline.git" "$SM_REMOTES/leaf.git"
+    assert_equals 1 "$RU_EXIT_CODE" "Nested transport failure remains a failed repository"
+    assert_equals "$SM_PARENT_B" "$(git -C "$SM_PARENT" rev-parse HEAD)" "Failure occurs after a real parent advance"
+    assert_equals "$SM_CHILD_B" "$(git -C "$SM_CHILD" rev-parse HEAD)" "First child can advance before a nested failure"
+    assert_equals "$SM_LEAF_A" "$(git -C "$SM_LEAF" rev-parse HEAD)" "Failed nested fetch preserves its old checkout"
+    assert_file_exists "$SM_PARENT/.git/ru-submodule-sync.state" "Partial recursion retains an owned recovery record"
+    printf 'NEW LOCAL COMMIT\n' > "$SM_LEAF/user.txt"
+    git -C "$SM_LEAF" add user.txt
+    git -C "$SM_LEAF" commit -qm 'work after failed sync'
+    local local_head
+    local_head=$(git -C "$SM_LEAF" rev-parse HEAD)
+    run_ru_sync --resume --json
+    assert_equals 2 "$RU_EXIT_CODE" "A stale receipt cannot authorize newly committed child work"
+    assert_equals "$local_head" "$(git -C "$SM_LEAF" rev-parse HEAD)" "New child commit remains checked out after refusal"
+    git -C "$SM_LEAF" branch preserved-local "$local_head"
+    git -C "$SM_LEAF" checkout -q --detach "$SM_LEAF_A"
+    run_ru_sync --resume --json
+    assert_equals 0 "$RU_EXIT_CODE" "Bare resume restores recursion and finishes the original partial update"
+    assert_equals "$SM_LEAF_B" "$(git -C "$SM_LEAF" rev-parse HEAD)" "Retry selects the nested commit from the current parent"
+    assert_equals "$local_head" "$(git -C "$SM_LEAF" rev-parse preserved-local)" "Explicitly retained local branch is untouched"
+    e2e_preserve_on_failure
+    e2e_cleanup
+}
+
+test_sync_recursive_clone_only_restores_bare_resume() {
+    sync_test_setup
+    local -x GIT_CONFIG_GLOBAL="$E2E_TEMP_DIR/submodule.gitconfig" GIT_CONFIG_NOSYSTEM=1
+    submodule_fixture_create || return 1
+    printf '\nRECURSE_SUBMODULES=false\n' >> "$RU_CONFIG_DIR/config"
+    mv "$SM_REMOTES/leaf.git" "$SM_REMOTES/leaf.offline.git"
+    run_ru_sync --clone-only --recurse-submodules --json
+    mv "$SM_REMOTES/leaf.offline.git" "$SM_REMOTES/leaf.git"
+    assert_equals 1 "$RU_EXIT_CODE" "Recursive clone-only reports missing nested remote"
+    assert_equals "$SM_PARENT_A" "$(git -C "$SM_PARENT" rev-parse HEAD)" "Failed recursive clone preserves its parent"
+    assert_equals true "$(jq -r '.recurse_submodules' "$XDG_STATE_HOME/ru/sync_state.json")" "Checkpoint stores recursive intent"
+    assert_equals true "$(jq -r '.recursive_clone_only' "$XDG_STATE_HOME/ru/sync_state.json")" "Checkpoint stores recursive clone-only mode"
+    submodule_fixture_advance || return 1
+    run_ru_sync --resume --json
+    assert_equals 0 "$RU_EXIT_CODE" "Bare resume repairs modules after an initial recursive clone failure"
+    assert_equals "$SM_PARENT_A" "$(git -C "$SM_PARENT" rev-parse HEAD)" "Restored clone-only never pulls the newer parent"
+    assert_equals "$SM_CHILD_A" "$(git -C "$SM_CHILD" rev-parse HEAD)" "Restored clone-only keeps the original child gitlink"
+    assert_equals "$SM_LEAF_A" "$(git -C "$SM_LEAF" rev-parse HEAD)" "Missing nested checkout initializes at the original gitlink"
+    e2e_preserve_on_failure
+    e2e_cleanup
+}
+
+test_sync_recursive_submodule_preserves_ignored_and_retained_work() {
+    sync_test_setup
+    local -x GIT_CONFIG_GLOBAL="$E2E_TEMP_DIR/submodule.gitconfig" GIT_CONFIG_NOSYSTEM=1
+    submodule_fixture_create || return 1
+    run_ru_sync --recurse-submodules --json
+    printf 'LOCAL\n' > "$SM_LEAF/local.env"
+    submodule_fixture_advance || return 1
+    run_ru_sync --recurse-submodules --json
+    assert_equals 2 "$RU_EXIT_CODE" "An incoming tracked path cannot replace ignored nested data"
+    assert_equals LOCAL "$(cat "$SM_LEAF/local.env")" "Ignored local data remains byte-for-byte intact"
+    assert_equals "$SM_LEAF_A" "$(git -C "$SM_LEAF" rev-parse HEAD)" "Ignored collision preserves the old nested HEAD"
+    e2e_preserve_on_failure
+    e2e_cleanup
+
+    sync_test_setup
+    GIT_CONFIG_GLOBAL="$E2E_TEMP_DIR/submodule.gitconfig"
+    submodule_fixture_create || return 1
+    run_ru_sync --recurse-submodules --json
+    printf 'LOCAL DETACHED COMMIT\n' > "$SM_LEAF/retained.txt"
+    git -C "$SM_LEAF" add retained.txt
+    git -C "$SM_LEAF" commit -qm 'retained detached work'
+    local retained_dir retained_head
+    retained_dir=$(git -C "$SM_LEAF" rev-parse --absolute-git-dir)
+    retained_head=$(git -C "$SM_LEAF" rev-parse HEAD)
+    git -C "$SM_CHILD" submodule deinit -q --force -- deps/leaf
+    run_ru_sync --recurse-submodules --json
+    assert_equals 2 "$RU_EXIT_CODE" "Empty module directories do not authorize replacing retained Git metadata"
+    assert_equals "$retained_head" "$(git --git-dir="$retained_dir" rev-parse HEAD)" "Retained unique commit is still the metadata HEAD"
+    assert_file_not_exists "$SM_LEAF/.git" "Refused retained metadata is not adopted by native initialization"
+    assert_contains "$RU_STDERR" 'retained Git metadata' "Failure explains the manual recovery boundary"
+    e2e_preserve_on_failure
+    e2e_cleanup
+}
+
 #==============================================================================
 # Run Tests
 #==============================================================================
 
 log_suite_start "E2E Tests: Sync Workflow Scenarios (bd-h0m0)"
 
+run_test test_sync_recursive_submodule_clone_and_current_repair
+run_test test_sync_recursive_submodule_preserves_local_work
+run_test test_sync_recursive_submodule_partial_fetch_resume
+run_test test_sync_recursive_clone_only_restores_bare_resume
+run_test test_sync_recursive_submodule_preserves_ignored_and_retained_work
 run_test test_sync_refuses_inherited_git_routing
 run_test test_sync_rejects_redirected_worktree_roots
 run_test test_sync_preserves_checkout_after_status_inspection_failure

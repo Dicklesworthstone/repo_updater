@@ -188,6 +188,7 @@ DEFAULT_PROJECTS_DIR="${RU_PROJECTS_DIR:-/data/projects}"
 DEFAULT_LAYOUT="flat"           # flat | owner-repo | full
 DEFAULT_UPDATE_STRATEGY="ff-only"  # ff-only | rebase | merge
 DEFAULT_AUTOSTASH="false"
+DEFAULT_RECURSE_SUBMODULES="false"
 DEFAULT_PARALLEL="4"
 
 #==============================================================================
@@ -220,6 +221,8 @@ PROJECTS_DIR=""
 LAYOUT=""
 UPDATE_STRATEGY=""
 AUTOSTASH=""
+RECURSE_SUBMODULES=""
+RECURSE_SUBMODULES_EXPLICIT=false
 PARALLEL=""
 JSON_OUTPUT="false"
 OUTPUT_FORMAT=""  # text|json|toon (resolved after parse_args; env: RU_OUTPUT_FORMAT/TOON_DEFAULT_FORMAT)
@@ -14046,6 +14049,7 @@ SYNC OPTIONS:
     --clone-only         Only clone missing repos, don'\''t pull
     --pull-only          Only pull existing repos, don'\''t clone
     --autostash          Stash changes before pull, pop after
+    --recurse-submodules Initialize/update nested submodules at recorded commits
     --rebase             Use git pull --rebase
     --dry-run            Show what would happen without making changes
     --dir PATH           Override projects directory
@@ -14457,6 +14461,14 @@ resolve_config() {
     LAYOUT=$(get_config_value "LAYOUT" "$DEFAULT_LAYOUT" "$LAYOUT")
     UPDATE_STRATEGY=$(get_config_value "UPDATE_STRATEGY" "$DEFAULT_UPDATE_STRATEGY" "$UPDATE_STRATEGY")
     AUTOSTASH=$(get_config_value "AUTOSTASH" "$DEFAULT_AUTOSTASH" "$AUTOSTASH")
+    local configured_recurse
+    if [[ -n "$RECURSE_SUBMODULES" || -n "${RU_RECURSE_SUBMODULES+x}" ]]; then RECURSE_SUBMODULES_EXPLICIT=true; fi
+    configured_recurse=$(get_config_value "RECURSE_SUBMODULES" "" "$RECURSE_SUBMODULES")
+    if [[ -n "$configured_recurse" ]]; then
+        RECURSE_SUBMODULES="$configured_recurse"
+    else
+        RECURSE_SUBMODULES="$DEFAULT_RECURSE_SUBMODULES"
+    fi
     PARALLEL=$(get_config_value "PARALLEL" "$DEFAULT_PARALLEL" "$PARALLEL")
     # Both documented environment settings outrank the file. Prefer RU_TIMEOUT
     # when both are set; an explicit CLI value outranks either environment value.
@@ -14533,9 +14545,12 @@ UPDATE_STRATEGY=%s
 # Auto-stash local changes before pull
 AUTOSTASH=%s
 
+# Initialize/update submodules recursively at their recorded commits (opt-in)
+RECURSE_SUBMODULES=%s
+
 # Parallel operations (1 = serial)
 PARALLEL=%s
-' "$DEFAULT_PROJECTS_DIR" "$DEFAULT_LAYOUT" "$DEFAULT_UPDATE_STRATEGY" "$DEFAULT_AUTOSTASH" "$DEFAULT_PARALLEL"
+' "$DEFAULT_PROJECTS_DIR" "$DEFAULT_LAYOUT" "$DEFAULT_UPDATE_STRATEGY" "$DEFAULT_AUTOSTASH" "$DEFAULT_RECURSE_SUBMODULES" "$DEFAULT_PARALLEL"
 }
 
 print_default_public_list() {
@@ -15780,7 +15795,14 @@ setup_git_timeout() {
 # Bound the entire network command, including SSH and stalled subprocesses.
 # The Bash fallback gives this invocation its own process group; it never
 # signals the caller or an unrelated agent's process group.
+# Recursive sync owns the whole repository's deadline, including child fetches.
+# Disable Git's implicit recursion so only the checked traversal below can move
+# a submodule. This also overrides a user's submodule.recurse=true setting.
 run_network_command() {
+    if [[ "${sync_module_enabled:-false}" == true && "${1:-}" == git ]]; then
+        shift
+        set -- git -c submodule.recurse=false "$@"
+    fi
     # The AI operation's outer process group already owns this command's deadline.
     # A nested timeout process would detach publication from that owned group.
     if [[ "${ai_session_worker_active:-false}" == true ]]; then
@@ -15791,6 +15813,11 @@ run_network_command() {
     if [[ ! "$seconds" =~ ^[1-9][0-9]*$ ]]; then
         log_error "GIT_TIMEOUT must be a positive integer"
         return 4
+    fi
+    if [[ "${sync_module_enabled:-false}" == true ]]; then
+        local remaining=$((sync_module_deadline - SECONDS))
+        (( remaining > 0 )) || return 124
+        (( seconds <= remaining )) || seconds=$remaining
     fi
     if command -v timeout >/dev/null 2>&1; then
         timeout --kill-after=2 "$seconds" "$@"
@@ -15820,6 +15847,409 @@ run_network_command() {
     )
 }
 
+# Submodules are opt-in. Their recovery record belongs to this exact checkout,
+# not to a remote URL or a path that could later contain a different clone.
+# Worker-local maps carry the approved child HEADs across the parent update.
+sync_submodule_fail() {
+    sync_module_error="$1"
+    sync_module_failure="${2:-conflict}"
+    return 1
+}
+
+sync_submodule_safe_path() {
+    local base="$1" rest="$2" part prefix=""
+    [[ -n "$rest" && "$rest" != /* && "$rest" != */ && "$rest" != *\\* && ! "$rest" =~ [[:cntrl:]] ]] || return 1
+    while [[ -n "$rest" ]]; do
+        part="${rest%%/*}"
+        [[ -n "$part" && "$part" != . && "$part" != .. && "${part,,}" != .git && "$part" != -* ]] || return 1
+        prefix+="${prefix:+/}$part"
+        [[ ! -L "$base/$prefix" ]] || return 1
+        if [[ "$rest" == */* ]]; then
+            [[ ! -e "$base/$prefix" || -d "$base/$prefix" ]] || return 1
+            rest="${rest#*/}"
+        else
+            rest=""
+        fi
+    done
+}
+
+# Populate the caller's arrays from committed gitlinks and .gitmodules. Read
+# NUL-framed plumbing, never source .gitmodules or execute an update strategy.
+sync_submodule_list() {
+    local parent="$1" record metadata path name key value index_record committed_config actual_config complete=false
+    local -A names=() used_names=()
+    sync_module_paths=() sync_module_names=() sync_module_targets=()
+    while IFS= read -r -d '' record; do
+        if [[ -z "$record" ]]; then complete=true; break; fi
+        metadata="${record%%$'\t'*}"
+        [[ "$metadata" == '160000 commit '* ]] || continue
+        path="${record#*$'\t'}"
+        sync_submodule_safe_path "$parent" "$path" || {
+            sync_submodule_fail "Unsafe or symlinked submodule path in $parent: $path"; return 1;
+        }
+        sync_module_paths+=("$path")
+        sync_module_targets+=("${metadata##* }")
+    done < <(git -C "$parent" ls-tree -r -z HEAD -- && printf '\0')
+    [[ "$complete" == true ]] || { sync_submodule_fail "Cannot read committed submodules in $parent" failed; return 1; }
+    (( ${#sync_module_paths[@]} > 0 )) || return 0
+    if [[ ! -f "$parent/.gitmodules" || -L "$parent/.gitmodules" ]] ||
+       ! committed_config=$(git -C "$parent" rev-parse --verify HEAD:.gitmodules) ||
+       ! actual_config=$(git -C "$parent" hash-object -- .gitmodules) || [[ "$committed_config" != "$actual_config" ]] ||
+       ! git -C "$parent" diff --cached --quiet --no-ext-diff HEAD -- .gitmodules; then
+        sync_submodule_fail "Submodule configuration has local changes or is missing in $parent"
+        return 1
+    fi
+    complete=false
+    while IFS= read -r -d '' record; do
+        if [[ -z "$record" ]]; then complete=true; break; fi
+        key="${record%%$'\n'*}" value="${record#*$'\n'}"
+        [[ "$key" == submodule.*.path && "$record" == *$'\n'* ]] || break
+        name="${key#submodule.}" name="${name%.path}"
+        if ! sync_submodule_safe_path "$parent" "$value" ||
+           ! sync_submodule_safe_path "$sync_module_git_dir" "$name" || [[ -n "${names[$value]:-}" || -n "${used_names[$name]:-}" ]]; then
+            sync_submodule_fail "Ambiguous or unsafe submodule registration in $parent: $value"
+            return 1
+        fi
+        names["$value"]="$name"
+        used_names["$name"]=1
+    done < <(git -C "$parent" config --no-includes --blob HEAD:.gitmodules --null --get-regexp '^submodule\..*\.path$' && printf '\0')
+    [[ "$complete" == true ]] || { sync_submodule_fail "Cannot read committed .gitmodules in $parent" failed; return 1; }
+    local i
+    for i in "${!sync_module_paths[@]}"; do
+        path="${sync_module_paths[i]}"
+        [[ -n "${names[$path]:-}" ]] || { sync_submodule_fail "Missing .gitmodules registration for $parent/$path"; return 1; }
+        # An explicitly staged gitlink is local work even when porcelain hides
+        # submodules. The checked-out child alone cannot authorize replacing it.
+        index_record=$(git -C "$parent" ls-files --stage -- "$path") || return 1
+        if [[ "$index_record" != "160000 ${sync_module_targets[i]} 0"$'\t'"$path" ]]; then
+            sync_submodule_fail "Staged or unmerged submodule pointer in $parent: $path"
+            return 1
+        fi
+        sync_module_names+=("${names[$path]}")
+    done
+}
+
+sync_submodule_clean() {
+    local child="$1" git_dir="$2" changes marker record complete=false
+    for marker in rebase-merge rebase-apply MERGE_HEAD CHERRY_PICK_HEAD REVERT_HEAD sequencer BISECT_START; do
+        [[ ! -e "$git_dir/$marker" ]] || { sync_submodule_fail "Submodule has a Git operation in progress: $child ($marker)"; return 1; }
+    done
+    if ! changes=$(GIT_OPTIONAL_LOCKS=0 git -c core.fsmonitor=false -C "$child" status \
+            --porcelain=v1 --untracked-files=all --ignore-submodules=all) ||
+       [[ -n "$changes" ]] || ! git -C "$child" diff --cached --quiet --ignore-submodules=none HEAD --; then
+        sync_submodule_fail "Submodule has staged, modified, or untracked work: $child"
+        return 1
+    fi
+    while IFS= read -r -d '' record; do
+        if [[ -z "$record" ]]; then complete=true; break; fi
+        if [[ "${record:0:1}" == S || "${record:0:1}" =~ [a-z] ]]; then
+            sync_submodule_fail "Submodule has skip-worktree or assume-unchanged files: $child"
+            return 1
+        fi
+    done < <(git -C "$child" ls-files -v -z && printf '\0')
+    [[ "$complete" == true ]] || { sync_submodule_fail "Cannot inspect submodule index: $child" failed; return 1; }
+}
+
+# Verify a native submodule gitfile, including the physical checkout and its
+# metadata. A foreign repository at the same path must never be adopted.
+sync_submodule_identify() {
+    local parent="$1" path="$2" name="$3" child parent_dir expected actual root
+    child="$parent/$path"
+    parent_dir=$(git -C "$parent" rev-parse --absolute-git-dir) || return 1
+    sync_submodule_safe_path "$parent_dir" "modules/$name" || {
+        sync_submodule_fail "Unsafe submodule metadata path: $child"; return 1;
+    }
+    expected="$parent_dir/modules/$name"
+    if [[ ! -f "$child/.git" || -L "$child/.git" || ! -d "$expected" ]] ||
+       ! root=$(git -C "$child" rev-parse --show-toplevel 2>/dev/null) || [[ ! "$root" -ef "$child" ]] ||
+       ! actual=$(git -C "$child" rev-parse --absolute-git-dir) || [[ ! "$actual" -ef "$expected" ]]; then
+        sync_submodule_fail "Submodule path is not its owned Git checkout: $child"
+        return 1
+    fi
+    sync_module_child_dir=$(cd -- "$expected" && pwd -P) || return 1
+    sync_module_child_nodes=$(sweep_checkout_nodes "$child" "$sync_module_child_dir") || return 1
+    sync_module_child_head=$(git -C "$child" rev-parse --verify 'HEAD^{commit}') || return 1
+}
+
+sync_submodule_save() {
+    [[ "$DRY_RUN" != true ]] || return 0
+    local phase="${1:-pending}" path temporary
+    # mktemp creates an exclusive sibling; a malformed or symlinked receipt is
+    # rejected by begin before this atomic replacement is ever attempted.
+    [[ ! -L "$sync_module_state" ]] || { sync_submodule_fail "Submodule recovery receipt became a symlink"; return 1; }
+    temporary=$(mktemp "$sync_module_state.tmp.XXXXXX") || return 1
+    if ! {
+        printf '%s\0' ru-submodules-v1 "$phase" "$sync_module_root_nodes" "$sync_module_root_head" "$sync_module_root_ref"
+        for path in "${!sync_module_heads[@]}"; do
+            printf '%s\0' "$path" "${sync_module_dirs[$path]}" "${sync_module_nodes[$path]}" "${sync_module_heads[$path]}"
+        done
+        printf '\0'
+    } > "$temporary" || ! mv -- "$temporary" "$sync_module_state"; then
+        sync_submodule_fail "Cannot save resumable submodule state in $sync_module_state" failed
+        return 1
+    fi
+}
+
+sync_submodule_load() {
+    [[ -e "$sync_module_state" || -L "$sync_module_state" ]] || return 0
+    [[ -f "$sync_module_state" && ! -L "$sync_module_state" ]] || {
+        sync_submodule_fail "Invalid submodule recovery receipt: $sync_module_state"; return 1;
+    }
+    local magic phase nodes head ref path dir child_nodes child_head tail complete=false
+    local -A saved_heads=() saved_dirs=() saved_nodes=()
+    {
+        IFS= read -r -d '' magic && IFS= read -r -d '' phase && IFS= read -r -d '' nodes &&
+            IFS= read -r -d '' head && IFS= read -r -d '' ref || return 1
+        [[ "$magic" == ru-submodules-v1 && "$phase" =~ ^(pending|complete)$ ]] || return 1
+        while IFS= read -r -d '' path; do
+            if [[ -z "$path" ]]; then complete=true; break; fi
+            sync_submodule_safe_path "$sync_module_root" "$path" || return 1
+            [[ -z "${saved_heads[$path]:-}" ]] || return 1
+            IFS= read -r -d '' dir && IFS= read -r -d '' child_nodes && IFS= read -r -d '' child_head || return 1
+            [[ "$dir" == /* && "$child_head" =~ ^[0-9a-f]{40,64}$ && -n "$child_nodes" ]] || return 1
+            saved_heads["$path"]="$child_head" saved_dirs["$path"]="$dir" saved_nodes["$path"]="$child_nodes"
+        done
+        [[ "$complete" == true ]] || return 1
+        if IFS= read -r -n 1 tail || [[ -n "$tail" ]]; then return 1; fi
+    } < "$sync_module_state"
+    [[ "$phase" == pending ]] || return 0
+    if [[ "$nodes" != "$sync_module_root_nodes" || "$head" != "$sync_module_root_head" || "$ref" != "$sync_module_root_ref" ]]; then
+        sync_submodule_fail "Pending submodule recovery belongs to a different checkout or parent HEAD: $sync_module_state"
+        return 1
+    fi
+    for path in "${!saved_heads[@]}"; do
+        sync_module_heads["$path"]="${saved_heads[$path]}"
+        sync_module_dirs["$path"]="${saved_dirs[$path]}"
+        sync_module_nodes["$path"]="${saved_nodes[$path]}"
+    done
+}
+
+sync_submodule_fetch_target() {
+    local child="$1" target="$2" output rc=0
+    git -C "$child" cat-file -e "$target^{commit}" 2>/dev/null && return 0
+    if output=$(run_network_command git -C "$child" fetch --quiet origin 2>&1); then
+        if git -C "$child" cat-file -e "$target^{commit}" 2>/dev/null; then return 0; fi
+        output=$(run_network_command git -C "$child" fetch --quiet origin "$target" 2>&1) || rc=$?
+    else
+        rc=$?
+    fi
+    if (( rc != 0 )) || ! git -C "$child" cat-file -e "$target^{commit}" 2>/dev/null; then
+        local reason=failed
+        [[ "$rc" != 124 && "$rc" != 137 ]] || reason=timeout
+        sync_submodule_fail "Cannot fetch recorded submodule commit $target in $child: $output" "$reason"
+        return 1
+    fi
+}
+
+# mode=inspect approves the old graph before the parent moves. mode=apply then
+# traverses the new graph, rechecking identity, local work, and the approved HEAD
+# on both sides of every network operation. Nested traversal is deliberately
+# separate from `git submodule update --recursive` so no child escapes this gate.
+sync_submodule_walk() {
+    local parent="$1" prefix="$2" mode="$3" depth="${4:-0}"
+    (( depth < 64 )) || { sync_submodule_fail "Submodule nesting exceeds 64 levels"; return 1; }
+    local parent_head parent_nodes
+    parent_head=$(git -C "$parent" rev-parse --verify 'HEAD^{commit}') || return 1
+    parent_nodes=$(sweep_checkout_nodes "$parent") || return 1
+    local -a sync_module_paths=() sync_module_names=() sync_module_targets=()
+    sync_submodule_list "$parent" || return 1
+    local i path name target relative child dir nodes head output rc entry parent_dir
+    for i in "${!sync_module_paths[@]}"; do
+        path="${sync_module_paths[i]}" name="${sync_module_names[i]}" target="${sync_module_targets[i]}"
+        relative="${prefix:+$prefix/}$path" child="$parent/$path"
+        sync_module_seen["$relative"]=1
+        sync_module_active=true
+        if [[ "$mode" == apply ]]; then sync_submodule_verify_root || return 1; fi
+        sync_submodule_verify_parent "$parent" "$parent_head" "$parent_nodes" "$path" "$target" || return 1
+        if [[ ! -e "$child/.git" && ! -L "$child/.git" ]]; then
+            if [[ -e "$child" ]]; then
+                [[ -d "$child" ]] || { sync_submodule_fail "Submodule destination is occupied: $child"; return 1; }
+                entry=$(find "$child" -mindepth 1 -maxdepth 1 -print -quit) || return 1
+                [[ -z "$entry" ]] || { sync_submodule_fail "Uninitialized submodule contains local files: $child"; return 1; }
+            fi
+            [[ -z "${sync_module_heads[$relative]:-}" ]] || {
+                sync_submodule_fail "Previously approved submodule checkout disappeared: $child"; return 1;
+            }
+            parent_dir=$(git -C "$parent" rev-parse --absolute-git-dir) || return 1
+            if ! sync_submodule_safe_path "$parent_dir" "modules/$name" ||
+               [[ -e "$parent_dir/modules/$name" ]]; then
+                sync_submodule_fail "Uninitialized submodule has retained Git metadata; inspect and initialize it manually before retrying: $child"
+                return 1
+            fi
+            if [[ "$mode" != apply || "$DRY_RUN" == true ]]; then continue; fi
+            rc=0
+            output=$(run_network_command git -C "$parent" submodule update --init --checkout -- "$path" 2>&1) || rc=$?
+            if (( rc != 0 )); then
+                local reason=failed
+                [[ "$rc" != 124 && "$rc" != 137 ]] || reason=timeout
+                sync_submodule_fail "Cannot initialize submodule $child: $output" "$reason"
+                return 1
+            fi
+            sync_submodule_verify_parent "$parent" "$parent_head" "$parent_nodes" "$path" "$target" || return 1
+            sync_submodule_identify "$parent" "$path" "$name" || return 1
+            [[ "$sync_module_child_head" == "$target" ]] || {
+                sync_submodule_fail "Submodule initialization did not select its recorded commit: $child"; return 1;
+            }
+            sync_module_changed=true
+        fi
+        sync_submodule_identify "$parent" "$path" "$name" || return 1
+        dir="$sync_module_child_dir" nodes="$sync_module_child_nodes" head="$sync_module_child_head"
+        sync_submodule_clean "$child" "$dir" || return 1
+        if [[ -n "${sync_module_heads[$relative]:-}" ]]; then
+            if [[ "${sync_module_dirs[$relative]}" != "$dir" || "${sync_module_nodes[$relative]}" != "$nodes" ||
+                  ( "$head" != "${sync_module_heads[$relative]}" && "$head" != "$target" ) ]]; then
+                sync_submodule_fail "Approved submodule checkout or HEAD changed: $child"
+                return 1
+            fi
+        elif [[ "$head" != "$target" ]]; then
+            # A previously stale checkout can move forward to its recorded
+            # descendant. Unique local commits always require manual handling.
+            if [[ "$DRY_RUN" != true ]]; then sync_submodule_fetch_target "$child" "$target" || return 1; fi
+            if ! git -C "$child" merge-base --is-ancestor "$head" "$target" 2>/dev/null; then
+                sync_submodule_fail "Submodule HEAD has local commits or cannot be verified against its recorded commit: $child"
+                return 1
+            fi
+        fi
+        sync_module_heads["$relative"]="$head" sync_module_dirs["$relative"]="$dir" sync_module_nodes["$relative"]="$nodes"
+        if [[ "$mode" == apply && "$head" != "$target" && "$DRY_RUN" != true ]]; then
+            sync_submodule_fetch_target "$child" "$target" || return 1
+            sync_submodule_verify_root || return 1
+            sync_submodule_verify_parent "$parent" "$parent_head" "$parent_nodes" "$path" "$target" || return 1
+            sync_submodule_identify "$parent" "$path" "$name" || return 1
+            [[ "$sync_module_child_dir" == "$dir" && "$sync_module_child_nodes" == "$nodes" && "$sync_module_child_head" == "$head" ]] || {
+                sync_submodule_fail "Submodule changed during fetch: $child"; return 1;
+            }
+            sync_submodule_clean "$child" "$dir" || return 1
+            if ! output=$(check_ignored_overwrites "$child" "$target"); then
+                sync_submodule_fail "Submodule update would overwrite ignored work in $child: $output"
+                return 1
+            fi
+            rc=0
+            output=$(run_network_command git -C "$child" checkout --quiet --detach --no-overwrite-ignore "$target" -- 2>&1) || rc=$?
+            if (( rc != 0 )); then
+                local reason=conflict
+                [[ "$rc" != 124 && "$rc" != 137 ]] || reason=timeout
+                sync_submodule_fail "Cannot select recorded submodule commit in $child: $output" "$reason"
+                return 1
+            fi
+            sync_submodule_identify "$parent" "$path" "$name" || return 1
+            [[ "$sync_module_child_dir" == "$dir" && "$sync_module_child_nodes" == "$nodes" && "$sync_module_child_head" == "$target" ]] || {
+                sync_submodule_fail "Cannot verify updated submodule checkout: $child"; return 1;
+            }
+            sync_module_heads["$relative"]="$target"
+            sync_module_changed=true
+        fi
+        if [[ "$mode" == apply ]]; then sync_submodule_save pending || return 1; fi
+        sync_submodule_walk "$child" "$relative" "$mode" "$((depth + 1))" || return 1
+    done
+    sync_submodule_verify_parent "$parent" "$parent_head" "$parent_nodes"
+}
+
+sync_submodule_verify_parent() {
+    local parent="$1" head="$2" nodes="$3" path="${4:-}" target="${5:-}" current_head current_nodes index_record
+    current_head=$(git -C "$parent" rev-parse --verify 'HEAD^{commit}') || return 1
+    current_nodes=$(sweep_checkout_nodes "$parent") || return 1
+    if [[ "$head" != "$current_head" || "$nodes" != "$current_nodes" ]]; then
+        sync_submodule_fail "Submodule parent checkout or HEAD changed during synchronization: $parent"
+        return 1
+    fi
+    if [[ -n "$path" ]]; then
+        index_record=$(git -C "$parent" ls-files --stage -- "$path") || return 1
+        if [[ "$index_record" != "160000 $target 0"$'\t'"$path" ]]; then
+            sync_submodule_fail "Submodule parent index changed during synchronization: $parent/$path"
+            return 1
+        fi
+    fi
+}
+
+sync_submodule_verify_root() {
+    local nodes head ref
+    nodes=$(sweep_checkout_nodes "$sync_module_root" "$sync_module_git_dir") || return 1
+    head=$(git -C "$sync_module_root" rev-parse --verify 'HEAD^{commit}') || return 1
+    ref=$(git -C "$sync_module_root" symbolic-ref --quiet HEAD) || ref=detached
+    if [[ "$nodes" != "$sync_module_root_nodes" || "$head" != "$sync_module_root_head" || "$ref" != "$sync_module_root_ref" ]]; then
+        sync_submodule_fail "Parent checkout or HEAD changed during submodule synchronization"
+        return 1
+    fi
+}
+
+sync_submodules_begin() {
+    [[ "${sync_module_enabled:-false}" == true ]] || return 0
+    sync_module_root=$(cd -- "$1" && pwd -P) || return 1
+    sync_module_git_dir=$(git -C "$sync_module_root" rev-parse --absolute-git-dir) || return 1
+    sync_module_root_nodes=$(sweep_checkout_nodes "$sync_module_root" "$sync_module_git_dir") || return 1
+    sync_module_root_head=$(git -C "$sync_module_root" rev-parse --verify 'HEAD^{commit}') || return 1
+    sync_module_root_ref=$(git -C "$sync_module_root" symbolic-ref --quiet HEAD) || sync_module_root_ref=detached
+    sync_module_state="$sync_module_git_dir/ru-submodule-sync.state"
+    local marker unmerged
+    for marker in rebase-merge rebase-apply MERGE_HEAD CHERRY_PICK_HEAD REVERT_HEAD sequencer BISECT_START; do
+        [[ ! -e "$sync_module_git_dir/$marker" ]] || { sync_submodule_fail "Parent has a Git operation in progress ($marker)"; return 1; }
+    done
+    unmerged=$(git -C "$sync_module_root" ls-files --unmerged) || return 1
+    [[ -z "$unmerged" ]] || { sync_submodule_fail "Parent has unmerged index entries"; return 1; }
+    if git -C "$sync_module_root" rev-parse --verify --quiet refs/worktree/ru/autostash-recovery >/dev/null; then
+        sync_submodule_fail "Parent has an unresolved autostash recovery snapshot"
+        return 1
+    fi
+    if ! sync_submodule_load; then
+        [[ -n "$sync_module_error" ]] || sync_submodule_fail "Unreadable submodule recovery receipt: $sync_module_state"
+        return 1
+    fi
+    sync_submodule_walk "$sync_module_root" "" inspect || return 1
+    sync_submodule_verify_root
+}
+
+sync_submodules_apply() {
+    [[ "${sync_module_enabled:-false}" == true ]] || return 0
+    [[ "$DRY_RUN" != true ]] || return 0
+    if [[ "$(sweep_checkout_nodes "$sync_module_root" "$sync_module_git_dir")" != "$sync_module_root_nodes" ]]; then
+        sync_submodule_fail "Parent checkout changed before submodule synchronization"
+        return 1
+    fi
+    sync_module_root_head=$(git -C "$sync_module_root" rev-parse --verify 'HEAD^{commit}') || return 1
+    sync_module_root_ref=$(git -C "$sync_module_root" symbolic-ref --quiet HEAD) || sync_module_root_ref=detached
+    sync_module_seen=()
+    # Bind the approved old child HEADs to the exact new parent before the first
+    # child operation. A failed fetch can then be retried without losing trust.
+    sync_submodule_save pending || return 1
+    sync_submodule_walk "$sync_module_root" "" apply || return 1
+    local path
+    for path in "${!sync_module_heads[@]}"; do
+        if [[ -z "${sync_module_seen[$path]:-}" && -e "$sync_module_root/$path" ]]; then
+            sync_submodule_fail "Removed submodule checkout was preserved at $sync_module_root/$path; relocate it before retrying"
+            return 1
+        fi
+    done
+    sync_submodule_verify_root || return 1
+    sync_submodule_save complete
+}
+
+sync_submodules_result_failure() {
+    local repo_name="$1" action="$2" path="$3" duration="${4:-0}"
+    [[ -n "$sync_module_error" ]] || sync_module_error="Could not verify recursive submodule synchronization"
+    log_warn "$repo_name: $sync_module_error"
+    write_result "$repo_name" "$action" "$sync_module_failure" "$duration" "$sync_module_error" "$path"
+    return 1
+}
+
+# Completion receipts include the initialized recursive graph. Missing, moved,
+# or repinned children must be revisited on --resume even if the parent did not
+# move. Ordinary edits inside an otherwise completed checkout remain untouched.
+sync_submodule_snapshot() {
+    local parent="$1" prefix="$2" depth="${3:-0}"
+    (( depth < 64 )) || return 1
+    local -a sync_module_paths=() sync_module_names=() sync_module_targets=()
+    sync_submodule_list "$parent" || return 1
+    local i path relative
+    for i in "${!sync_module_paths[@]}"; do
+        path="${sync_module_paths[i]}" relative="${prefix:+$prefix/}${sync_module_paths[i]}"
+        sync_submodule_identify "$parent" "$path" "${sync_module_names[i]}" || return 1
+        [[ "$sync_module_child_head" == "${sync_module_targets[i]}" ]] || return 1
+        printf '%s\0' "$relative" "$sync_module_child_dir" "$sync_module_child_nodes" "$sync_module_child_head"
+        sync_submodule_snapshot "$parent/$path" "$relative" "$((depth + 1))" || return 1
+    done
+}
+
 # Check the configured pin without changing the working tree.
 repo_matches_requested_ref() {
     local repo_path="$1" requested="${2:-}"
@@ -15843,6 +16273,8 @@ repo_matches_requested_ref() {
 # tracked path, so a missing pin could restore a file and report success.
 checkout_requested_ref() {
     local repo_path="$1" requested="$2"
+    local -a checkout_git=(git)
+    [[ "${sync_module_enabled:-false}" != true ]] || checkout_git+=(-c submodule.recurse=false)
     # Switching a detached checkout must not strand its only copy of a commit
     # in the reflog. An existing branch, tag or tracking ref can retain it.
     if ! git -C "$repo_path" symbolic-ref --quiet HEAD >/dev/null 2>&1; then
@@ -15855,15 +16287,15 @@ checkout_requested_ref() {
         fi
     fi
     if git -C "$repo_path" show-ref --verify --quiet "refs/heads/$requested"; then
-        git -C "$repo_path" checkout --no-overwrite-ignore "$requested" -- || return $?
+        "${checkout_git[@]}" -C "$repo_path" checkout --no-overwrite-ignore "$requested" -- || return $?
     elif git -C "$repo_path" show-ref --verify --quiet "refs/remotes/origin/$requested"; then
         # Let Git set upstream when origin's fetch refspec maps this branch.
         # An explicit pin can also fetch outside a single-branch clone's
         # refspec. Git refuses --track there, but can still select the tip.
-        git -c branch.autoSetupMerge=true -C "$repo_path" checkout --no-overwrite-ignore \
+        "${checkout_git[@]}" -c branch.autoSetupMerge=true -C "$repo_path" checkout --no-overwrite-ignore \
             -b "$requested" "refs/remotes/origin/$requested" -- || return $?
     elif git -C "$repo_path" show-ref --verify --quiet "refs/tags/$requested"; then
-        git -C "$repo_path" checkout --no-overwrite-ignore --detach "refs/tags/$requested" -- || return $?
+        "${checkout_git[@]}" -C "$repo_path" checkout --no-overwrite-ignore --detach "refs/tags/$requested" -- || return $?
     else
         printf 'Requested branch/tag not found: %s\n' "$requested" >&2
         return 1
@@ -15939,10 +16371,12 @@ clone_repository() {
     esac
 
     local GIT_TIMEOUT="$GIT_TIMEOUT"
+    local -a clone_flags=(--quiet)
+    [[ "${sync_module_enabled:-false}" != true ]] || clone_flags+=(--no-recurse-submodules)
     if [[ "$git_url" == https://github.com/* ]] && command -v gh >/dev/null 2>&1; then
         local started=$SECONDS clone_target output rc
         clone_target=$(url_to_clone_target "$url") || return 1
-        if output=$(GH_HOST=github.com run_network_command gh repo clone "$clone_target" "$target_dir" -- --quiet 2>&1); then
+        if output=$(GH_HOST=github.com run_network_command gh repo clone "$clone_target" "$target_dir" -- "${clone_flags[@]}" 2>&1); then
             return 0
         else
             rc=$?
@@ -15957,7 +16391,7 @@ clone_repository() {
         GIT_TIMEOUT=$((GIT_TIMEOUT - (SECONDS - started)))
         (( GIT_TIMEOUT > 0 )) || return 124
     fi
-    run_network_command git clone --quiet -- "$git_url" "$target_dir"
+    run_network_command git clone "${clone_flags[@]}" -- "$git_url" "$target_dir"
 }
 
 # Clone repository and select the requested ref.
@@ -16016,6 +16450,10 @@ do_clone() {
             log_success "Cloned: $repo_name@$branch (${duration}s)"
         else
             log_success "Cloned: $repo_name (${duration}s)"
+        fi
+        if [[ "${sync_module_enabled:-false}" == true ]] && { ! sync_submodules_begin "$target_dir" || ! sync_submodules_apply; }; then
+            sync_submodules_result_failure "$repo_name" clone "$target_dir" "$duration"
+            return 1
         fi
         write_result "$repo_name" "clone" "ok" "$duration" "" "$target_dir"
         return 0
@@ -16268,7 +16706,11 @@ do_pull() {
     if [[ -n "$branch" ]] &&
        ! git -C "$repo_path" symbolic-ref --quiet HEAD >/dev/null 2>&1 &&
        repo_matches_requested_ref "$repo_path" "$branch"; then
-        if [[ "$requested_was_current" == true ]]; then
+        if [[ "${sync_module_enabled:-false}" == true ]] && ! sync_submodules_apply; then
+            sync_submodules_result_failure "$repo_name" pull "$repo_path"
+            return 1
+        fi
+        if [[ "$requested_was_current" == true && "${sync_module_changed:-false}" != true ]]; then
             write_result "$repo_name" "pull" "current" "0" "pinned tag $branch" "$repo_path"
             log_info "Current: $repo_name@$branch (pinned tag)"
         else
@@ -16314,8 +16756,13 @@ do_pull() {
             return 2
         fi
 
-        # Determine if anything changed by comparing HEADs (not by parsing strings)
-        if [[ "$old_head" == "$new_head" && "$requested_was_current" == true ]]; then
+        if [[ "${sync_module_enabled:-false}" == true ]] && ! sync_submodules_apply; then
+            sync_submodules_result_failure "$repo_name" pull "$repo_path" "$duration"
+            return 1
+        fi
+        duration=$(($(date +%s) - start_time))
+        # A current parent may still have had missing or stale submodules.
+        if [[ "$old_head" == "$new_head" && "$requested_was_current" == true && "${sync_module_changed:-false}" != true ]]; then
             log_info "Current: $repo_name"
             write_result "$repo_name" "pull" "current" "$duration" "" "$repo_path"
         else
@@ -16401,7 +16848,7 @@ load_sync_state() {
     local rest field encoded value escaped is_array
     local object_start='^[[:space:]]*\{[[:space:]]*'
     local object_end='^\}[[:space:]]*$'
-    local key='^"(run_id|status|config_hash|results_file|completed|completed_keys|pending)"[[:space:]]*:[[:space:]]*'
+    local key='^"(run_id|status|config_hash|results_file|recurse_submodules|recursive_clone_only|completed|completed_keys|pending)"[[:space:]]*:[[:space:]]*'
     local string='^"(([^"\\[:cntrl:]]|\\["\\/bfnrt])*)"[[:space:]]*'
     local array_start='^\[[[:space:]]*' array_end='^\][[:space:]]*' comma='^,[[:space:]]*'
     local -A seen=() scalars=()
@@ -16470,9 +16917,13 @@ load_sync_state() {
         [[ -n "${seen[$field]:-}" ]] || return 1
     done
     if [[ -n "${seen[completed_keys]:-}" && ${#completed_keys[@]} -ne ${#completed[@]} ]]; then return 1; fi
+    local saved_recurse="${scalars[recurse_submodules]:-false}" saved_clone_only="${scalars[recursive_clone_only]:-false}"
+    [[ "$saved_recurse" =~ ^(true|false)$ && "$saved_clone_only" =~ ^(true|false)$ ]] || return 1
     SYNC_RUN_ID="${scalars[run_id]}"
     SYNC_STATUS="${scalars[status]}"
     SYNC_CONFIG_HASH="${scalars[config_hash]}"
+    SYNC_RECURSE_SUBMODULES="$saved_recurse"
+    SYNC_RECURSIVE_CLONE_ONLY="$saved_clone_only"
     SYNC_COMPLETED=("${completed[@]+"${completed[@]}"}")
     SYNC_COMPLETED_KEYS=("${completed_keys[@]+"${completed_keys[@]}"}")
     SYNC_PENDING=("${pending[@]+"${pending[@]}"}")
@@ -16544,6 +16995,8 @@ save_sync_state() {
         echo "  \"status\": \"$status\","
         echo "  \"config_hash\": \"$config_hash\","
         echo "  \"results_file\": \"$(json_escape "${RESULTS_FILE:-}")\","
+        echo "  \"recurse_submodules\": \"${RECURSE_SUBMODULES:-false}\","
+        echo "  \"recursive_clone_only\": \"${CLONE_ONLY:-false}\","
         echo "  \"completed\": [$completed_json],"
         echo "  \"completed_keys\": [$keys_json],"
         echo "  \"pending\": [$pending_json]"
@@ -16580,7 +17033,7 @@ is_repo_completed() {
 
 # Process a single repo spec (used by both sequential and parallel modes)
 # Writes result status to stdout (for aggregation)
-# Args: repo_spec projects_dir layout update_strategy autostash clone_only pull_only fetch_remotes
+# Args: repo_spec projects_dir layout update_strategy autostash clone_only pull_only fetch_remotes [recurse_submodules]
 process_single_repo_worker() {
     local repo_spec="$1"
     local projects_dir="$2"
@@ -16590,6 +17043,16 @@ process_single_repo_worker() {
     local clone_only="$6"
     local pull_only="$7"
     local fetch_remotes="$8"
+    local sync_module_enabled="${9:-false}" sync_module_deadline=0
+    if [[ "$sync_module_enabled" == true ]]; then
+        [[ "${GIT_TIMEOUT:-30}" =~ ^[1-9][0-9]*$ ]] || return 4
+        sync_module_deadline=$((SECONDS + ${GIT_TIMEOUT:-30}))
+    fi
+    local sync_module_root="" sync_module_git_dir="" sync_module_state="" sync_module_root_nodes=""
+    local sync_module_root_head="" sync_module_root_ref="" sync_module_error="" sync_module_failure=conflict
+    local sync_module_child_dir="" sync_module_child_nodes="" sync_module_child_head=""
+    local sync_module_changed=false sync_module_active=false
+    local -A sync_module_heads=() sync_module_dirs=() sync_module_nodes=() sync_module_seen=()
 
     # Parse and resolve the repo spec
     local url branch custom_name local_path repo_id
@@ -16619,7 +17082,7 @@ process_single_repo_worker() {
             echo "FAIL:failed:$repo_label"
         fi
     else
-        if [[ "$clone_only" == "true" ]]; then
+        if [[ "$clone_only" == "true" && "$sync_module_enabled" != true ]]; then
             log_verbose "Skipping $repo_label (--clone-only)" >&2
             write_result "$repo_label" "skip" "skipped" "0" "clone-only mode" "$local_path"
             echo "SKIP:skipped:$repo_label"
@@ -16646,6 +17109,31 @@ process_single_repo_worker() {
             return 0
         fi
 
+        if [[ "$sync_module_enabled" == true ]] && ! sync_submodules_begin "$local_path"; then
+            sync_submodules_result_failure "$repo_label" pull "$local_path" || true
+            echo "CONFLICT:submodules:$repo_label"
+            return 0
+        fi
+        if [[ "$clone_only" == true && "$sync_module_enabled" == true ]]; then
+            if ! repo_matches_requested_ref "$local_path" "$branch"; then
+                log_warn "Clone-only submodule repair cannot change the requested parent ref: $repo_label"
+                write_result "$repo_label" pull branch_error 0 "parent does not match requested ref; run a full sync before recursive clone-only repair" "$local_path"
+                return 0
+            fi
+            if [[ "$DRY_RUN" == true ]]; then
+                log_info "[DRY RUN] Would initialize/update recorded submodules: $repo_label"
+                write_result "$repo_label" pull dry_run 0 "recursive clone-only repair" "$local_path"
+            elif ! sync_submodules_apply; then
+                sync_submodules_result_failure "$repo_label" pull "$local_path" || true
+            elif [[ "$sync_module_changed" == true ]]; then
+                log_success "Updated submodules: $repo_label"
+                write_result "$repo_label" pull updated 0 "recursive clone-only repair" "$local_path"
+            else
+                write_result "$repo_label" pull current 0 "recursive clone-only repair" "$local_path"
+            fi
+            return 0
+        fi
+
         local status_info dirty status status_rc
         # Even a preliminary fetch updates refs and FETCH_HEAD.
         [[ "$DRY_RUN" == true ]] && fetch_remotes=false
@@ -16658,6 +17146,13 @@ process_single_repo_worker() {
         status=${status%% *}
         dirty=${status_info#* DIRTY=}
         dirty=${dirty%% *}
+        if [[ "$sync_module_enabled" == true && "$dirty" == true ]]; then
+            local parent_changes
+            if parent_changes=$(GIT_OPTIONAL_LOCKS=0 git -c core.fsmonitor=false -C "$local_path" status \
+                    --porcelain=v1 --untracked-files=normal --ignore-submodules=all); then
+                [[ -n "$parent_changes" ]] || dirty=false
+            fi
+        fi
 
         if [[ "$status_rc" -ne 0 || "$status" == fetch_failed ]]; then
             local status_error="could not inspect configured checkout (exit $status_rc)"
@@ -16699,6 +17194,16 @@ process_single_repo_worker() {
         fi
 
         if [[ "$status" == "current" && "$DRY_RUN" != true ]] && repo_matches_requested_ref "$local_path" "$branch"; then
+            if [[ "$sync_module_enabled" == true ]] && ! sync_submodules_apply; then
+                sync_submodules_result_failure "$repo_label" pull "$local_path" || true
+                return 0
+            fi
+            if [[ "$sync_module_changed" == true ]]; then
+                log_success "Updated submodules: $repo_label" >&2
+                write_result "$repo_label" pull updated 0 "recorded submodules synchronized" "$local_path"
+                echo "OK:updated:$repo_label"
+                return 0
+            fi
             log_info "Current: $repo_label" >&2
             write_result "$repo_label" "pull" "current" "0" "" "$local_path"
             echo "OK:current:$repo_label"
@@ -16749,7 +17254,7 @@ sync_completion_key() {
     if [[ ! -d "$path" ]]; then
         [[ "$PULL_ONLY" == true ]] || return 1
         printf 'absent\n'
-    elif [[ "$CLONE_ONLY" == true ]]; then
+    elif [[ "$CLONE_ONLY" == true && "${RECURSE_SUBMODULES:-false}" != true ]]; then
         # Clone-only deliberately skips every existing directory.
         _prune_identity_keys "$path"
     else
@@ -16785,12 +17290,19 @@ sync_completion_key() {
             fi
         fi
 
+        local submodule_key=""
+        if [[ "${RECURSE_SUBMODULES:-false}" == true ]]; then
+            local sync_module_git_dir="$git_dir" sync_module_error="" sync_module_failure=conflict
+            local sync_module_child_dir="" sync_module_child_nodes="" sync_module_child_head=""
+            submodule_key=$(sync_submodule_snapshot "$root" "" | git -C "$root" hash-object --stdin) || return 1
+        fi
+
         # Dirty/index contents and upstream tips are deliberately excluded:
         # unrelated local edits or fetches do not redo an unchanged completion.
         # NUL framing preserves boundaries without writing URL credentials.
         printf '%s\0' "$path" "$url" "$branch" "$root" "$git_dir" "$common_dir" "$nodes" \
             "$raw_origin" "$effective_origin" "$head_ref" "$head" "$tracking_ref" \
-            "$tracking_remote" "$tracking_merge" "$tracking_raw" "$tracking_urls" |
+            "$tracking_remote" "$tracking_merge" "$tracking_raw" "$tracking_urls" "$submodule_key" |
             git -C "$root" hash-object --stdin
     fi
 }
@@ -16923,7 +17435,7 @@ run_parallel_sync() {
                     RESULTS_FILE="$receipts/$slot"
                     RESULTS_LOCK_DIR=""
                     process_single_repo_worker "$spec" "$PROJECTS_DIR" "$LAYOUT" \
-                        "$UPDATE_STRATEGY" "$AUTOSTASH" "$CLONE_ONLY" "$PULL_ONLY" "$FETCH_REMOTES" >/dev/null
+                        "$UPDATE_STRATEGY" "$AUTOSTASH" "$CLONE_ONLY" "$PULL_ONLY" "$FETCH_REMOTES" "${RECURSE_SUBMODULES:-false}" >/dev/null
                 ) &
                 worker_pids[slot]=${!:-}
                 ((next++))
@@ -17092,6 +17604,10 @@ parse_args() {
                 ;;
             --autostash)
                 AUTOSTASH="true"
+                shift
+                ;;
+            --recurse-submodules)
+                RECURSE_SUBMODULES="true"
                 shift
                 ;;
             --rebase)
@@ -17812,6 +18328,26 @@ compute_exit_code() {
 #==============================================================================
 
 cmd_sync() {
+    # A failed recursive clone already owns a root checkout. Continue that
+    # original request on --resume even when the user does not repeat its flag;
+    # otherwise clone-only would skip the very modules whose fetch failed.
+    if [[ "$RESUME" == true && "$RESTART" != true && ${#ARGS[@]} -eq 0 ]] && load_sync_state &&
+       [[ "$SYNC_STATUS" == in_progress || "$SYNC_STATUS" == failed ]] && [[ "$SYNC_RECURSE_SUBMODULES" == true ]]; then
+        if [[ "$RECURSE_SUBMODULES_EXPLICIT" != true ]]; then RECURSE_SUBMODULES=true; fi
+        if [[ "$RECURSE_SUBMODULES" == true && "$SYNC_RECURSIVE_CLONE_ONLY" == true && "$PULL_ONLY" != true ]]; then
+            CLONE_ONLY=true
+        fi
+    fi
+    if [[ ! "$RECURSE_SUBMODULES" =~ ^(true|false)$ ]]; then
+        log_error "RECURSE_SUBMODULES must be true or false"
+        emit_command_refusal sync invalid_recurse_submodules 4
+        return 4
+    fi
+    if [[ "$RECURSE_SUBMODULES" == true && ! "$GIT_TIMEOUT" =~ ^[1-9][0-9]*$ ]]; then
+        log_error "GIT_TIMEOUT must be a positive integer"
+        emit_command_refusal sync invalid_timeout 4
+        return 4
+    fi
     # Git -C does not cancel inherited repository, index or object routing.
     # Check before auto-init or checkpoint setup, including positional syncs.
     if ! git_routing_environment_safe; then
@@ -17941,7 +18477,7 @@ cmd_sync() {
     # alone does not invalidate completions from a saved real run.
     local sync_snapshot_hash
     sync_snapshot_hash=$({
-        printf '%s\0' "$PROJECTS_DIR" "$LAYOUT" "$CLONE_ONLY" "$PULL_ONLY" false "$FETCH_REMOTES" "$AUTOSTASH" "$UPDATE_STRATEGY"
+        printf '%s\0' "$PROJECTS_DIR" "$LAYOUT" "$CLONE_ONLY" "$PULL_ONLY" false "$FETCH_REMOTES" "$AUTOSTASH" "$UPDATE_STRATEGY" "$RECURSE_SUBMODULES"
         printf '%s\0' "${#repos[@]}" "${repos[@]+"${repos[@]}"}" \
             "${#collision_specs[@]}" "${collision_specs[@]+"${collision_specs[@]}"}" \
             "${collision_winners[@]+"${collision_winners[@]}"}"
@@ -19916,6 +20452,7 @@ cmd_config() {
     echo "  LAYOUT=$LAYOUT" >&2
     echo "  UPDATE_STRATEGY=$UPDATE_STRATEGY" >&2
     echo "  AUTOSTASH=$AUTOSTASH" >&2
+    echo "  RECURSE_SUBMODULES=$RECURSE_SUBMODULES" >&2
     echo "  PARALLEL=$PARALLEL" >&2
     echo "  TIMEOUT=$GIT_TIMEOUT" >&2
     echo "" >&2
@@ -19935,8 +20472,8 @@ cmd_config() {
                 return 3
             fi
         fi
-        config_data=$(printf '{"resolved":{"PROJECTS_DIR":"%s","LAYOUT":"%s","UPDATE_STRATEGY":"%s","AUTOSTASH":"%s","PARALLEL":"%s","TIMEOUT":"%s"},"config_file":"%s","file_contents":"%s"}' \
-            "$(json_escape "$PROJECTS_DIR")" "$(json_escape "$LAYOUT")" "$(json_escape "$UPDATE_STRATEGY")" "$(json_escape "$AUTOSTASH")" "$(json_escape "$PARALLEL")" "$(json_escape "$GIT_TIMEOUT")" "$(json_escape "$RU_CONFIG_DIR/config")" "$(json_escape "$file_contents")")
+        config_data=$(printf '{"resolved":{"PROJECTS_DIR":"%s","LAYOUT":"%s","UPDATE_STRATEGY":"%s","AUTOSTASH":"%s","RECURSE_SUBMODULES":"%s","PARALLEL":"%s","TIMEOUT":"%s"},"config_file":"%s","file_contents":"%s"}' \
+            "$(json_escape "$PROJECTS_DIR")" "$(json_escape "$LAYOUT")" "$(json_escape "$UPDATE_STRATEGY")" "$(json_escape "$AUTOSTASH")" "$(json_escape "$RECURSE_SUBMODULES")" "$(json_escape "$PARALLEL")" "$(json_escape "$GIT_TIMEOUT")" "$(json_escape "$RU_CONFIG_DIR/config")" "$(json_escape "$file_contents")")
         emit_structured "$(build_json_envelope config "$config_data" '{"exit_code":0}')"
     fi
     return 0
@@ -39139,6 +39676,7 @@ _robot_docs_commands() {
         {"flag": "--clone-only", "description": "Only clone missing repos, skip pulling existing"},
         {"flag": "--pull-only", "description": "Only pull existing repos, skip cloning new"},
         {"flag": "--autostash", "description": "Stash local changes before pull, pop after"},
+        {"flag": "--recurse-submodules", "description": "Initialize/update nested submodules at recorded Gitlinks; preserve local work and resume failed child fetches. Config: RECURSE_SUBMODULES; env: RU_RECURSE_SUBMODULES; default false"},
         {"flag": "--rebase", "description": "Use git pull --rebase instead of merge"},
         {"flag": "--dry-run", "description": "Preview what would happen without changes"},
         {"flag": "--dir PATH", "description": "Override projects directory"},
