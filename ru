@@ -6915,8 +6915,8 @@ dep_update_promote_candidate() {
     dep_update_repo_matches "$repo" "$candidate" "$ref" "$npm_lock" "$inspection_deadline" "$inspection_dir"
 }
 
-# Cancellation can interrupt a post-merge hook after Git installs the approved
-# commit. Observe only local Git state after the promotion worker is drained;
+# Cancellation or deadline expiry can interrupt a post-merge hook after Git
+# installs the approved commit. Observe local Git after the worker is drained;
 # never resume package inspection, provider work, tests, or publication here.
 dep_update_observe_interrupted_promotion() {
     local repo="$1" before="$2" ref="$3" candidate="$4"
@@ -7421,12 +7421,19 @@ dep_update_transactions_work() {
                     run_dep_update_deadline "$deadline" "$attempt/promotion.stdout" "$attempt/promotion.stderr" \
                         dep_update_promote_candidate "$repo" "$head" "$ref" "$candidate_repo" "$candidate" "$npm_lock" "$deadline" "$evidence" || operation_exit=$?
                 fi
-                if [[ "$operation_exit" -ne 0 && "$dep_update_interrupted" == true ]]; then
+                if [[ "$operation_exit" -eq 124 ]]; then
+                    # A confirmed landed commit does not renew the expired
+                    # budget or authorize more updates/tests/publication.
+                    status=timeout; result_exit=1
+                    error='Dependency promotion exceeded the repository deadline; inspect the retained update and recovery evidence'
+                fi
+                if [[ "$operation_exit" -ne 0 ]] && { [[ "$dep_update_interrupted" == true ]] || [[ "$operation_exit" -eq 124 ]]; }; then
                     # This short cleanup observation is deliberately separate
-                    # from the canceled operation budget. It cannot start work.
+                    # from the stopped operation budget. It cannot start work.
                     reconciliation_exit=0
                     run_interruptible_ai_deadline "$((SECONDS + 2))" "$attempt/promotion-observation.json" "$attempt/promotion-observation.stderr" \
                         dep_update_observe_interrupted_promotion "$repo" "$head" "$ref" "$candidate" || reconciliation_exit=$?
+                    if [[ "$reconciliation_exit" -eq 130 || "$reconciliation_exit" -eq 143 ]]; then dep_update_interrupted=true; fi
                     if [[ "$reconciliation_exit" -eq 0 ]] && promotion_receipt=$(jq -cse --arg before "$head" --arg candidate "$candidate" '
                         select(length == 1) | .[0] |
                         select((.status == "confirmed" or .status == "uncertain") and .reconciled == true and
@@ -7447,7 +7454,7 @@ dep_update_transactions_work() {
                 else
                     status=failed; result_exit=1; error='Validated dependency could not be promoted without changing repository ownership'
                     [[ "$operation_exit" -ne 124 ]] || status=timeout
-                    [[ "$promotion_receipt" == null ]] || error='Interrupted dependency promotion could not be confirmed; inspect the observed checkout before recovery'
+                    [[ "$promotion_receipt" == null ]] || error='Stopped dependency promotion could not be confirmed; inspect the observed checkout before recovery'
                     record=$(run_with_input "$session" jq -c --argjson request "$request" --arg evidence "$attempt" --arg error "$error" --argjson promotion "$promotion_receipt" \
                         '. as $session | $request + $session.dependency + {status:"unverified",tests:$session.tests,
                             error_code:(if $promotion == null then "promotion_failed" else "promotion_uncertain" end),error:$error,evidence_dir:$evidence} +
@@ -7508,7 +7515,7 @@ dep_update_transactions_work() {
         observed_head=$(git -C "$repo" rev-parse --verify HEAD) || observed_head=""
         observed_ref=$(git -C "$repo" symbolic-ref --quiet HEAD) || observed_ref=""
     fi
-    if [[ "$dep_update_interrupted" != true ]] && dep_update_repo_matches "$repo" "$head" "$ref" "$npm_lock" "$deadline" "$evidence"; then final_state_verified=true;
+    if [[ "$dep_update_interrupted" != true && "$status" != timeout ]] && dep_update_repo_matches "$repo" "$head" "$ref" "$npm_lock" "$deadline" "$evidence"; then final_state_verified=true;
     elif [[ "$result_exit" -eq 0 ]]; then
         status=failed; result_exit=1; error='Original repository changed after its last verified update'
     fi

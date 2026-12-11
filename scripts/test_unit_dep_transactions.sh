@@ -514,6 +514,112 @@ HOOK
     [[ "$TF_ASSERTIONS_FAILED" -eq "$failures_before" ]]
 }
 
+# A deadline can stop Git's post-merge hook after the verified commit has
+# already landed. Exercise the actual CLI timer and native merge, including
+# the boundary between safe retention and concurrent user work.
+test_dep_cli_promotion_timeout() {
+    local failures_before=$TF_ASSERTIONS_FAILED mode root repo before after rc evidence child child_state expected_updates
+    local TX_ROOT TX_MODE TX_NATIVE_NPM=false NPM_CONFIG_CACHE PATH="$TX_ORIGINAL_PATH"
+    local -a options=()
+    export TX_ROOT TX_MODE TX_NATIVE_NPM TX_REAL_NPM NPM_CONFIG_CACHE PATH
+    for mode in promotion-deadline promotion-deadline-no-push promotion-deadline-dirty; do
+        root=$(tx_create_fixture "$mode" '["alpha","beta"]') || return 1
+        TX_ROOT="$root"; TX_MODE="$mode"; repo="$root/project"; NPM_CONFIG_CACHE="$root/npm-cache"
+        printf 'Retained dependency promotion deadline fixture %s: %s\n' "$mode" "$root" >&2
+        mkdir -p "$root/config/ru/repos.d" "$root/state/ru" "$root/cache/ru" "$root/retry-bin" || return 1
+        tx_plan '["alpha","beta"]' > "$root/plan.json" || return 1
+        before=$(git -C "$repo" rev-parse HEAD) || return 1
+        cat > "$repo/.git/hooks/post-merge" <<'HOOK'
+#!/usr/bin/env bash
+set -uo pipefail
+git rev-parse HEAD > "$TX_ROOT/promotion.head" || exit 2
+cp "$TX_ROOT/npm.calls" "$TX_ROOT/promotion.npm-calls" || exit 2
+cp "$TX_ROOT/tests.trace" "$TX_ROOT/promotion.tests-trace" || exit 2
+if [[ "$TX_MODE" == promotion-deadline-dirty ]]; then
+    printf 'Concurrent user work after promotion\n' >> base.txt
+fi
+sleep 30 & child=$!
+printf '%s\n' "$child" > "$TX_ROOT/timeout.child"
+wait "$child" || exit "$?"
+printf 'promotion hook completed after timeout\n' > "$TX_ROOT/promotion.completed"
+HOOK
+        chmod +x "$repo/.git/hooks/post-merge" || return 1
+        options=()
+        [[ "$mode" != promotion-deadline-no-push ]] || options+=(--no-push)
+        rc=0
+        env PATH="$root/bin:$TX_ORIGINAL_PATH" CI=true RU_CHECK_UPDATES=false \
+            RU_CONFIG_DIR="$root/config/ru" RU_STATE_DIR="$root/state/ru" RU_CACHE_DIR="$root/cache/ru" \
+            TX_SCAN_PLAN="$root/plan.json" \
+            bash "$TX_PROJECT_DIR/ru" dep-update "--repo=$repo" --agent=codex --timeout=10 --json --non-interactive \
+            ${options[@]+"${options[@]}"} "--test-cmd=bash $root/project-test.sh" > "$root/deadline.stdout" 2> "$root/deadline.stderr" || rc=$?
+        assert_equals 1 "$rc" "$mode preserves the timeout exit code"
+        assert_file_exists "$root/timeout.child" "$mode reaches the real blocking post-merge hook"
+        if [[ ! -f "$root/timeout.child" ]]; then cat "$root/deadline.stderr" >&2; return 1; fi
+        child=$(cat "$root/timeout.child")
+        child_state=$(ps -o stat= -p "$child" 2>/dev/null || true)
+        assert_true "[[ -z '$child_state' || '$child_state' == Z* ]]" "$mode drains its owned hook child before returning"
+        assert_file_not_exists "$root/promotion.completed" "$mode leaves no hook running after return"
+        assert_success "$mode reports timeout rather than converting reconciliation into success" jq -e '
+            ._meta.exit_code==1 and .data.failed==1 and .data.updated==0 and (.data.results|length)==1 and
+            (.data.results[0] | .status=="timeout" and .exit_code==1)' "$root/deadline.stdout"
+        assert_equals 1 "$(cat "$root/agent.count")" "$mode starts no later dependency agent"
+        assert_success "$mode starts no package inspection after the expired promotion" cmp "$root/promotion.npm-calls" "$root/npm.calls"
+        assert_success "$mode runs no tests after the expired promotion" cmp "$root/promotion.tests-trace" "$root/tests.trace"
+        assert_file_not_exists "$root/received-updates" "$mode does not attempt publication with an expired budget"
+        assert_equals "$before" "$(git -C "$root/receiver.git" rev-parse refs/heads/main)" "$mode leaves the receiving branch unchanged"
+        after=$(git -C "$repo" rev-parse HEAD) || return 1
+        assert_equals "$after" "$(cat "$root/promotion.head")" "$mode observes the candidate actually installed by native Git"
+        assert_equals 1 "$(git -C "$repo" rev-list --count "$before..$after")" "$mode retains the one landed commit"
+        evidence=$(jq -er '.data.results[0].evidence_dir' "$root/deadline.stdout") || return 1
+        assert_file_exists "$evidence/1/promotion-observation.json" "$mode retains bounded local Git observation evidence"
+        assert_dir_not_exists "$repo/.git/ru-dep-update.lock" "$mode releases transaction ownership"
+        expected_updates=1
+        [[ "$mode" != promotion-deadline-dirty ]] || expected_updates=0
+        assert_success "$mode counts only confirmed landed updates and leaves the next dependency unstarted" jq -e --argjson expected "$expected_updates" '
+            .data.results[0] | .deps_updated==$expected and
+            ([.dependencies[] | select(.status=="updated")] | length)==$expected and
+            (.dependencies[1] | .name=="beta" and .status=="unverified" and .error_code=="deadline_expired")' "$root/deadline.stdout"
+        if [[ "$mode" == promotion-deadline-dirty ]]; then
+            assert_file_contains "$repo/base.txt" 'Concurrent user work after promotion' 'Timed-out promotion never discards concurrent user content'
+            assert_equals ' M base.txt' "$(git -C "$repo" status --porcelain)" 'Concurrent work remains exactly in the original checkout'
+            assert_success 'Unsafe landed candidate stays unverified with the previous retained HEAD' jq -e --arg after "$after" --arg before "$before" '
+                .data.results[0] | .after_head==$after and .last_verified_head==$before and
+                (.dependencies[0] | .status=="unverified" and .error_code=="promotion_uncertain" and
+                    .promotion.status=="uncertain" and .promotion.observed_head==$after)' "$root/deadline.stdout"
+            assert_file_not_exists "$evidence/publication-recovery.json" 'Uncertain timed-out promotion cannot authorize publication recovery'
+        else
+            assert_equals "" "$(git -C "$repo" status --porcelain)" "$mode leaves a clean original checkout"
+            assert_success "$mode binds retained work to the exact tested and observed candidate" jq -e --arg after "$after" '
+                .data.results[0] | .after_head==$after and .last_verified_head==$after and
+                (.dependencies[0] | .status=="updated" and .commit==$after and .verified_head==$after and
+                    .tests.verified_head==$after and .promotion.status=="confirmed" and .promotion.observed_head==$after)' "$root/deadline.stdout"
+            if [[ "$mode" == promotion-deadline-no-push ]]; then
+                assert_file_not_exists "$evidence/publication-recovery.json" 'Timed-out --no-push update cannot create publication authorization'
+                assert_success 'Timed-out --no-push result retains the original publication refusal' jq -e \
+                    '.data.results[0].publication | .no_push==true and .status=="not_requested"' "$root/deadline.stdout"
+                rc=0; tx_retry_cli "--retry-push=$evidence" || rc=$?
+                assert_equals 1 "$rc" 'Publication retry refuses a timed-out --no-push run'
+                assert_file_not_exists "$root/received-updates" 'Refused --no-push retry cannot reach the receiving hook'
+            else
+                assert_file_exists "$evidence/publication-recovery.json" 'Confirmed timeout retains the originally authorized publication intent'
+                assert_success 'Saved timeout receipt retains only the landed tested commit and one unresolved dependency' jq -e --arg after "$after" '
+                    .after_head==$after and .unresolved_dependencies==1 and (.updates|length)==1 and
+                    .updates[0].commit==$after and .updates[0].tests.verified_head==$after' "$evidence/publication-recovery.json"
+                rc=0; tx_retry_cli "--retry-push=$evidence" || rc=$?
+                assert_equals 0 "$rc" 'Explicit retry can publish the verified commit retained after timeout'
+                assert_equals "$after" "$(git -C "$root/receiver.git" rev-parse refs/heads/main)" 'Retry publishes exactly the previously tested commit'
+                assert_success 'Retry reports publication separately from new updates' jq -e '
+                    .data.updated==0 and .data.published==1 and (.data.results[0] |
+                        .deps_updated==0 and .deps_published==1 and .unresolved_dependencies==1)' "$root/retry.stdout"
+                assert_equals 1 "$(cat "$root/agent.count")" 'Transport-only retry starts no new dependency agent'
+                assert_success 'Transport-only retry invokes no package tools' cmp "$root/promotion.npm-calls" "$root/npm.calls"
+                assert_success 'Transport-only retry does not rerun tests' cmp "$root/promotion.tests-trace" "$root/tests.trace"
+            fi
+        fi
+    done
+    [[ "$TF_ASSERTIONS_FAILED" -eq "$failures_before" ]]
+}
+
 tx_retry_cli() {
     env PATH="$TX_ROOT/retry-bin:$TX_ORIGINAL_PATH" CI=true RU_CHECK_UPDATES=false \
         RU_CONFIG_DIR="$TX_ROOT/config/ru" RU_STATE_DIR="$TX_ROOT/state/ru" RU_PROJECTS_DIR="$TX_ROOT/projects" \
@@ -2092,6 +2198,7 @@ if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
         run_test test_dep_transaction_refusals
         run_test test_dep_transaction_deadlines_and_rejected_publication
         run_test test_dep_cli_cancellation
+        run_test test_dep_cli_promotion_timeout
         run_test test_dep_transaction_publication_recovery
         run_test test_dep_transaction_recovery_after_partial_timeout
         run_test test_dep_transaction_git_environment
