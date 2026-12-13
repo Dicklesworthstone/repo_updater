@@ -2286,8 +2286,13 @@ tx_native_pip_case() {
     printf 'Retained native pip fixture %s: %s\n' "$mode" "$root" >&2
     tx_python_wheels "$repo/wheelhouse" "$mode" || return 1
     printf '\n.venv/\nwheelhouse/\n__pycache__/\n' >> "$repo/.gitignore"
-    local TX_PIP_REQUIREMENTS=requirements.txt
-    if [[ "$mode" == python-success ]]; then
+    local TX_PIP_REQUIREMENTS=requirements.txt baseline=requirements.txt timeout=90
+    if [[ "$mode" == python-project ]]; then
+        TX_PIP_REQUIREMENTS=pyproject.toml
+        baseline="$root/initial-pins.txt"
+        timeout=900
+        printf '%s\n' 'ru-fixture-alpha[feature]==1.0.0' 'ru-fixture-aux==0.5.0' > "$baseline"
+    elif [[ "$mode" == python-success ]]; then
         TX_PIP_REQUIREMENTS=requirements/pins/runtime.txt
         mkdir -p "$repo/requirements/pins" || return 1
         printf '%s\n' '--requirement=requirements/shared.txt' > "$repo/requirements.txt"
@@ -2300,7 +2305,13 @@ tx_native_pip_case() {
         fi
     fi
     export TX_PIP_REQUIREMENTS
-    if [[ "$mode" == python-success ]]; then
+    if [[ "$mode" == python-project ]]; then
+        printf '%s\n' '[project]' 'name="fixture"' 'version="1"' 'requires-python=">=3.11"' \
+            'dependencies = [' '  "ru-fixture-alpha[feature]==1.0.0",  # keep this comment' \
+            '  "ru-fixture-aux==0.5.0",' '  "absent==0.1.0; python_version < \"3\"",' ']' \
+            '[build-system]' 'requires=["absent-build-tool==1"]' 'build-backend="absent"' \
+            > "$repo/pyproject.toml"
+    elif [[ "$mode" == python-success ]]; then
         printf '%s\n' 'ru-fixture-alpha==1.0.0  # keep this comment' 'ru-fixture-leaf==1.0.0' > "$repo/$TX_PIP_REQUIREMENTS"
         python3 -I - "$repo/requirements.txt" <<'PY'
 from pathlib import Path
@@ -2317,7 +2328,7 @@ PY
     PATH="$root/bin:$repo/.venv/bin:$TX_ORIGINAL_PATH"; VIRTUAL_ENV="$repo/.venv"
     export PATH VIRTUAL_ENV
     (cd "$repo" && python3 -I -m pip --disable-pip-version-check --no-input install --no-cache-dir \
-        -r requirements.txt) > "$root/baseline.stdout" 2> "$root/baseline.stderr" || return 1
+        -r "$baseline") > "$root/baseline.stdout" 2> "$root/baseline.stderr" || return 1
     cat > "$repo/runtime_check.py" <<'PY'
 import importlib.metadata
 import json
@@ -2362,28 +2373,33 @@ PY
 git -C "$repo" add "$TX_PIP_REQUIREMENTS" || exit 2
 git -C "$repo" commit -qm 'Update the selected Python pin' || exit 2
 AGENT
-    git -C "$repo" add .gitignore requirements.txt runtime_check.py || return 1
-    if [[ "$mode" == python-success ]]; then git -C "$repo" add requirements || return 1; fi
+    git -C "$repo" add .gitignore "$TX_PIP_REQUIREMENTS" runtime_check.py || return 1
+    if [[ "$mode" == python-success ]]; then git -C "$repo" add requirements.txt requirements || return 1; fi
     git -C "$repo" commit -qm 'Standalone Python transaction fixture' || return 1
     before=$(git -C "$repo" rev-parse HEAD) || return 1
     printf '%s\n' '{"results":[{"outdated":[{"name":"ru-fixture-alpha"}]}]}' > "$root/plan.json"
     printf -v command 'python %q' runtime_check.py
     CI=true RU_CHECK_UPDATES=false bash "$TX_PROJECT_DIR/ru" dep-update --repo="$repo" --manager=pip --agent=codex \
-        --timeout=90 --no-push "--test-cmd=$command" --json > "$root/cli.json" 2> "$root/cli.stderr" || rc=$?
+        --timeout="$timeout" --no-push "--test-cmd=$command" --json > "$root/cli.json" 2> "$root/cli.stderr" || rc=$?
     result=$(jq -ce '.data.results[0]' "$root/cli.json") || return 1
     printf '%s\n' "$result" > "$root/transaction.json"
     after=$(git -C "$repo" rev-parse HEAD) || return 1
     tx_json_assert "$result" '.deps_outdated_before==1 and (.dependencies|length)==1' "$mode uses actual pip discovery in the normal CLI"
-    if [[ "$mode" == python-success ]]; then
+    if [[ "$mode" == python-success || "$mode" == python-project ]]; then
         assert_equals 0 "$rc" 'Native Python discovery, install, tests and promotion complete'
         tx_json_assert "$result" '.deps_updated==1 and .dependencies[0].dependency_scope=="direct-requirements" and .dependencies[0].transitive_lock==false and .dependencies[0].lockfile_changed==false' 'Python success describes requirements evidence without inventing a lockfile'
         tx_json_assert "$result" '.dependencies[0].installed.actual_version=="1.1.0" and .dependencies[0].installed.resolved_packages["ru-fixture-leaf"].version=="1.0.0" and .dependencies[0].version_evidence=="pip-install-report-and-installed-metadata"' 'Native report and installed metadata include the requested version and transitive resolution'
-        assert_equals "$TX_PIP_REQUIREMENTS" "$(git -C "$repo" diff --name-only "$before" "$after")" 'Only the nested file declaring the selected pin enters the update commit'
+        assert_equals "$TX_PIP_REQUIREMENTS" "$(git -C "$repo" diff --name-only "$before" "$after")" 'Only the file declaring the selected pin enters the update commit'
         assert_equals "$before" "$(git -C "$repo" rev-parse HEAD^)" 'Python promotion retains exactly one validated commit'
         assert_equals "$after" "$(jq -r .head "$root/python-tested")" 'Host tests exercised the exact promoted commit'
         environment=$(jq -r '.dependencies[0].installed.environment' <<< "$result") || return 1
-        assert_success 'The native CLI streamed a requirements snapshot larger than one exec argument' test \
-            "$(wc -c < "${environment%/*}/dependency-before.json")" -gt 131072
+        if [[ "$mode" == python-project ]]; then
+            assert_file_not_exists "$repo/requirements.txt" 'A project update leaves the checkout free of generated requirements'
+            assert_file_contains "$repo/pyproject.toml" 'keep this comment' 'The selected dependency keeps its comment'
+        else
+            assert_success 'The native CLI streamed a requirements snapshot larger than one exec argument' test \
+                "$(wc -c < "${environment%/*}/dependency-before.json")" -gt 131072
+        fi
     else
         assert_not_equals 0 "$rc" "$mode returns a failed CLI result"
         assert_equals "$before" "$after" "$mode preserves the original branch"
@@ -2505,6 +2521,9 @@ test_dep_transaction_native_pip() {
     for mode in python-success python-test-failure python-test-tamper; do
         tx_native_pip_case "$mode" || ((failures+=1))
     done
+    if python3 -I -c 'import tomllib' 2>/dev/null; then
+        tx_native_pip_case python-project || ((failures+=1))
+    fi
     [[ "$failures" -eq 0 ]]
 }
 

@@ -1469,7 +1469,7 @@ dep_update_npm_lock_snapshot() {
     printf '%s\n' "$state"
 }
 
-# A requirements file owns direct pins, not a transitive lock. Share its strict
+# Read direct pins from requirements or static project metadata. Share the
 # reader with discovery and use pip reports to verify the isolated installation.
 dep_update_pip_code() {
     printf '%s\n' '
@@ -1555,12 +1555,12 @@ def requirement_lines(path, constraint, visiting, roles, stable, hashes):
             yield relative, number, raw, line, constraint
     visiting.remove(relative)
 
-def pyproject_constraints(pins, extras, limits, stable, hashes):
+def read_pyproject(hashes):
     path = included_path(repo, "pyproject.toml")
     try:
         import tomllib
     except ImportError:
-        fail("Reading pyproject.toml alongside requirements.txt needs Python 3.11 or newer")
+        fail("Reading pyproject.toml needs Python 3.11 or newer")
     content = path.read_bytes()
     data = tomllib.loads(content.decode("utf-8"))
     # Only accept tooling with no separate dependency ownership. Reject new or
@@ -1577,8 +1577,16 @@ def pyproject_constraints(pins, extras, limits, stable, hashes):
         if not SpecifierSet(project["requires-python"]).contains(".".join(map(str, sys.version_info[:3])), prereleases=True):
             fail("Current Python does not satisfy project.requires-python")
     declarations = project.get("dependencies", [])
-    if not isinstance(declarations, list):
-        fail("Expected project.dependencies to be an array")
+    if not isinstance(declarations, list) or not all(isinstance(item, str) for item in declarations):
+        fail("Expected project.dependencies to be an array of strings")
+    if mode in ("snapshot", "installed"):
+        hashes["pyproject.toml"] = subprocess.check_output(["git", "-C", str(repo), "hash-object",
+            "--path=pyproject.toml", "--stdin"], input=content).decode("ascii").strip()
+    return project, content
+
+def pyproject_constraints(pins, extras, limits, stable, hashes):
+    project, content = read_pyproject(hashes)
+    declarations = project.get("dependencies", [])
     for item in declarations:
         requirement = Requirement(item)
         if requirement.marker and not requirement.marker.evaluate({"extra": ""}):
@@ -1588,22 +1596,72 @@ def pyproject_constraints(pins, extras, limits, stable, hashes):
                 not set(map(canonicalize_name, requirement.extras)) <= extras.get(name, set())):
             fail("requirements.txt must cover the active project dependency and extras for " + name)
         limits.setdefault(name, []).append(requirement.specifier)
-    digest = hashlib.sha256(content).hexdigest()
-    stable["pyproject.toml"] = digest
-    if mode in ("snapshot", "installed"):
-        hashes["pyproject.toml"] = subprocess.check_output(["git", "-C", str(repo), "hash-object",
-            "--path=pyproject.toml", "--stdin"], input=content).decode("ascii").strip()
+    stable["pyproject.toml"] = hashlib.sha256(content).hexdigest()
+
+def mask_project_version(content, item, index, version):
+    # tomllib returns values without source spans. Probe literal occurrences
+    # in memory and reparse to prove which one belongs to this array element.
+    # A matching example in a comment or build setting must stay immutable.
+    import tomllib
+    prefix = re.match(r"\s*[A-Za-z0-9][A-Za-z0-9._-]*\s*(?:\[[^\]]*\]\s*)?==\s*", item)
+    if not prefix or not item.startswith(version, prefix.end()):
+        fail("Expected a literal project dependency pin")
+    literal = (prefix[0] + version).encode()
+    for count, match in enumerate(re.finditer(re.escape(literal), content)):
+        if count >= 32:
+            fail("Too many ambiguous project pin locations")
+        start = match.end() - len(version)
+        probe = content[:start] + b"0.0.0+ru.probe" + content[match.end():]
+        if probe == content:
+            probe = content[:start] + b"1.0.0" + content[match.end():]
+        try:
+            if tomllib.loads(probe.decode())["project"]["dependencies"][index] != item:
+                return content[:start] + b"\0" + content[match.end():]
+        except (tomllib.TOMLDecodeError, KeyError, IndexError, TypeError):
+            continue
+    fail("Cannot locate the literal project dependency pin")
+
+def project_pins(target, extras, stable, hashes, target_files):
+    project, content = read_pyproject(hashes)
+    if (not isinstance(project.get("name"), str) or not project["name"].strip()
+            or "dependencies" not in project):
+        fail("A standalone pyproject.toml needs a named project with static dependencies")
+    pins = {}
+    for index, item in enumerate(project["dependencies"]):
+        requirement = Requirement(item)
+        if requirement.marker and not requirement.marker.evaluate({"extra": ""}):
+            continue
+        name = canonicalize_name(requirement.name)
+        specs = list(requirement.specifier)
+        if (name in pins or requirement.url or len(specs) != 1 or
+                specs[0].operator != "==" or "*" in specs[0].version):
+            fail("Expected one active exact project pin for " + name)
+        pins[name] = str(Version(specs[0].version))
+        extras[name] = set(map(canonicalize_name, requirement.extras))
+        if name == target:
+            content = mask_project_version(content, item, index, specs[0].version)
+            target_files.add("pyproject.toml")
+    stable["pyproject.toml"] = hashlib.sha256(content).hexdigest()
+    return pins
 
 def manifest(target=""):
     path = repo / "requirements.txt"
-    if not path.is_file() or path.is_symlink():
-        fail("Python updates require a regular root requirements.txt")
     for filename in ("setup.py", "setup.cfg", "Pipfile", "Pipfile.lock",
-                     "poetry.lock", "uv.lock", "pylock.toml", "requirements.in"):
+                     "poetry.lock", "uv.lock", "pylock.toml", "pdm.lock", "requirements.in"):
         if os.path.lexists(repo / filename):
-            fail("Cannot establish standalone requirements.txt ownership beside " + filename)
+            fail("Cannot establish standalone Python pin ownership beside " + filename)
     direct, exact, limits, stable, extras, hashes, target_files = {}, {}, {}, {}, {}, {}, set()
-    for relative, line_number, raw, line, constraint in requirement_lines(path, False, set(), {}, stable, hashes):
+    if os.path.lexists(path):
+        if not path.is_file() or path.is_symlink():
+            fail("Python updates require a regular root requirements.txt")
+        if mode != "manifest":
+            included_path(repo, "requirements.txt")
+        declarations = requirement_lines(path, False, set(), {}, stable, hashes)
+    else:
+        exact = project_pins(target, extras, stable, hashes, target_files)
+        direct = dict.fromkeys(exact, True)
+        declarations = ()
+    for relative, line_number, raw, line, constraint in declarations:
         lines = stable[relative]
         if not line:
             lines.append(raw)
@@ -1643,7 +1701,7 @@ def manifest(target=""):
                 lines.append(raw)
         except (ValueError, TypeError):
             fail("Unsupported or conflicting requirement at {}:{}".format(relative, line_number))
-    if os.path.lexists(repo / "pyproject.toml"):
+    if "requirements.txt" in stable and os.path.lexists(repo / "pyproject.toml"):
         pyproject_constraints(direct, extras, limits, stable, hashes)
     for name in direct:
         if name not in exact or not all(spec.contains(exact[name], prereleases=True) for spec in limits.get(name, [])):
@@ -1747,6 +1805,7 @@ def inspect(command, environment, directory, extras=None):
 
 try:
     pins, stable, extras, hashes, target_files, limits = manifest(sys.argv[3] if mode == "snapshot" else "")
+    manifest_path = "requirements.txt" if "requirements.txt" in stable else "pyproject.toml"
     if mode == "manifest":
         active_project()
         print(json.dumps({name: {"version": version, "limits": [str(spec) for spec in limits.get(name, [])]}
@@ -1754,7 +1813,7 @@ try:
     elif mode == "snapshot":
         name = sys.argv[3]
         print(json.dumps({"status": "success", "manager": "pip", "name": name,
-            "manifest_path": "requirements.txt", "lockfile_path": None,
+            "manifest_path": manifest_path, "lockfile_path": None,
             "files": target_files, "file_hashes": hashes, "actual_version": pins[name], "declared_version": pins[name],
             "dependency_key": name, "target_requirements": {"pip": pins[name]},
             "stable_manifest": stable, "direct_versions": pins, "lock_metadata": None,
@@ -1801,8 +1860,17 @@ try:
                 fail("pip source configuration changed during environment creation")
             seed = inspect(command, environment, directory)
             (directory / "ru-seed.json").write_text(json.dumps(seed), encoding="utf-8")
+            requirements = repo / manifest_path
+            if manifest_path == "pyproject.toml":
+                # Materialize only parsed, active pins. Installing the project
+                # itself would also execute its build backend.
+                requirements = directory / "ru-requirements.txt"
+                with requirements.open("x", encoding="utf-8") as output:
+                    for name, version in pins.items():
+                        suffix = "[" + ",".join(sorted(extras[name])) + "]" if extras[name] else ""
+                        print(name + suffix + "==" + version, file=output)
             subprocess.run(command + ["install", "--ignore-installed", "--no-cache-dir",
-                "--report", str(directory / "ru-install-report.json"), "-r", str(repo / "requirements.txt")],
+                "--report", str(directory / "ru-install-report.json"), "-r", str(requirements)],
                 env=environment, check=True)
         else:
             snapshot = json.load(sys.stdin)
@@ -1848,7 +1916,6 @@ except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as
 
 dep_update_pip_context() {
     local repo="$1" destination="$2"
-    _dep_update_evidence_file "$repo" requirements.txt || return 3
     (cd "$repo" && python3 -I -c "$(dep_update_pip_code)" context "$repo" "$destination")
 }
 
@@ -2334,8 +2401,7 @@ dep_update_snapshot() {
             if [[ -n "${dep_update_python_context:-}" ]]; then
                 python=$(jq -er '.python' "$dep_update_python_context") || return 3
             fi
-            if ! _dep_update_evidence_file "$repo" requirements.txt ||
-               ! state=$(cd "$repo" && "$python" -I -c "$(dep_update_pip_code)" snapshot "$repo" "$name"); then
+            if ! state=$(cd "$repo" && "$python" -I -c "$(dep_update_pip_code)" snapshot "$repo" "$name"); then
                 _dep_update_evidence_error pip "$name" unsupported_update "Cannot verify the tracked Python requirements"
                 return 3
             fi
@@ -2579,7 +2645,9 @@ dep_update_verify() {
     result=$(jq -cne --slurpfile previous <(printf '%s\n' "$before") --slurpfile candidate <(printf '%s\n' "$after") --argjson dep "$request" '
         def normalized($x): if $dep.manager == "composer" then ($x | ltrimstr("v")) else $x end;
         def direct_pins($x): $dep.manager == "pip" and $x.dependency_scope == "direct-requirements" and
-            $x.transitive_lock == false and $x.lockfile_path == null and $x.manifest_path == "requirements.txt" and
+            $x.transitive_lock == false and $x.lockfile_path == null and
+            ($x.manifest_path == "requirements.txt" or
+                ($x.manifest_path == "pyproject.toml" and $x.files == ["pyproject.toml"])) and
             ($x.files | type == "array" and length > 0 and all(.[]; . as $path |
                 ($x.file_hashes[$path] | type == "string"))) and $x.version_evidence == "declared-pin";
         def maven_graph($x): $dep.manager == "maven" and $x.dependency_scope == "maven-resolved-graph" and
@@ -7446,7 +7514,6 @@ dep_update_repo_matches() {
         local python python_root
         python=$(jq -er '.python' "$dep_update_python_context") || return 1
         python_root=$(jq -er '.repo' "$dep_update_python_context") || return 1
-        _dep_update_evidence_file "$path" requirements.txt || return 1
         if [[ "$path" == "$python_root" && "${ai_session_worker_active:-false}" != true ]]; then
             # Original source inspection invokes pip. Candidate checks only
             # read manifest/interpreter identity; owned workers already have a deadline.
@@ -8066,7 +8133,9 @@ dep_update_transactions_work() {
             single_plan=$(jq -cn --argjson request "$request" \
                 '{status:"ok",failed_managers:0,total_outdated:1,results:[{manager:$request.manager,status:"ok",outdated:[$request]}]}') || return 2
             prompt=$(generate_depupdate_prompt_combined "$candidate_repo" "$single_plan" "$test_command" "--max-attempts=$max_attempts") || return 2
-            if run_with_input "$request" jq -e '.manager == "pipenv"' >/dev/null; then
+            if run_with_input "$request" jq -e '.manager == "pip"' >/dev/null; then
+                prompt+=$'\nFor pip, update only the active exact version pin of the selected package. Use requirements.txt and its local includes or constraints when present. Otherwise edit the literal version in project.dependencies in pyproject.toml. Preserve markers, extras, ranges, inactive pins, formatting and comments. Do not create a requirements file or lockfile.'
+            elif run_with_input "$request" jq -e '.manager == "pipenv"' >/dev/null; then
                 prompt+=$'\nFor Pipenv, preserve the Pipfile byte-for-byte and every other lock entry. Apply only the selected entry from the native Pipenv resolution. Leave collateral lock changes for a separate update.'
             elif run_with_input "$request" jq -e '.manager == "bundler"' >/dev/null; then
                 prompt+=$'\nFor Bundler, keep Gemfile unchanged. Run bundle lock --conservative --update NAME with the requested gem name. Preserve every other locked gem and dependency.'

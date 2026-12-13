@@ -3173,7 +3173,7 @@ A discovery preview (`--dry-run`) requires jq and the project’s package manage
 
 `ru dep-update` detects these manifests. Automatic discovery currently has
 adapters for npm, pnpm, standalone Yarn Classic, Cargo (requires `cargo-outdated`), Go modules, Composer, and
-standalone Python requirements files with exact pins, locked Pipenv projects,
+standalone Python requirements files or Python projects with exact pins, locked Pipenv projects,
 locked Ruby projects with a single gem registry, and standalone Maven projects.
 
 | Manager | Detection Files | Discovery |
@@ -3184,7 +3184,7 @@ locked Ruby projects with a single gem registry, and standalone Maven projects.
 | composer | `composer.json` | `composer outdated --direct --locked --format=json` |
 | pnpm | `packageManager`, `pnpm-lock.yaml`, `pnpm-workspace.yaml` | `pnpm outdated --format json` per project |
 | yarn | `yarn.lock` | Yarn Classic `yarn outdated --json` for standalone projects with a v1 lockfile |
-| pip | `requirements.txt`, `pyproject.toml`, `setup.py` | `pip index versions` for a root `requirements.txt` with exact package pins. |
+| pip | `requirements.txt`, `pyproject.toml`, `setup.py` | `pip index versions` for exact pins in root requirements or static project dependencies. A standalone `setup.py` requires manual review. |
 | pipenv | `Pipfile`, `Pipfile.lock` | `pipenv verify` and a fresh `pipenv lock` in a temporary project, comparing active direct runtime and development requirements. |
 | bundler | `Gemfile`, `Gemfile.lock` | Native Bundler resolution for direct registry gems, including development and test groups. |
 | maven | `pom.xml` | Native Maven Resolver inventory of direct release JARs, including locally managed versions, scopes and classifiers. |
@@ -3404,7 +3404,19 @@ tests use that environment through `PATH`, `VIRTUAL_ENV` and Python module
 execution, and RU verifies the installed distributions again after the tests.
 The original activated environment keeps its installed packages.
 
-With Python 3.11 or newer, a tracked `pyproject.toml` can accompany
+With Python 3.11 or newer, a tracked `pyproject.toml` can supply the pins
+on its own. For example, in a named project with
+`dependencies = ["requests[socks]==2.32.3"]`, run
+`ru dep-update --manager=pip --dry-run` to preview updates for the active
+interpreter. Each active entry in `project.dependencies` needs one exact
+version per package. RU evaluates environment markers, installs the active
+pins and extras in a private environment, and checks the tested commit.
+Only the selected version literal may change. Comments, inactive pins,
+other dependencies, and build settings stay intact. RU does not invoke the
+project's build backend or install the project itself. Use `--test-cmd`
+when the test suite needs a custom invocation.
+
+A tracked `pyproject.toml` can also accompany
 `requirements.txt`. Each active static `project.dependencies` declaration,
 including its extras, must be covered by the requirements pins. Discovery
 selects releases within the declared ranges and checks `requires-python`
@@ -3443,7 +3455,7 @@ Discovery support and automatic update verification are separate contracts:
 | Cargo | One direct registry dependency identified by its workspace member, kind and platform, resolved by `cargo metadata --locked --offline`. With Python 3.11 or newer, the selected member's explicit version requirement and `Cargo.lock` may change, including major-version updates; all other manifest settings and direct resolutions stay unchanged. Renamed dependencies and normal, development, build and target-specific declarations are supported. Shared workspace requirements, declarations the TOML reader cannot bind, and environments without `tomllib` retain lockfile-only support. The required resolution must already be available to the offline reader. |
 | Go | A root module with tracked `go.mod` and `go.sum`, an unambiguous native read-only module graph, and target archive/module checksums. Workspaces and replacement-based resolutions require manual handling. |
 | Composer | One direct locked package with native manifest/lock validation and the standard `vendor` layout. Installed package metadata must agree with the requested package and locked version. |
-| pip | Standalone tracked root `requirements.txt` with each active direct dependency pinned in the requirements or their local constraints. Only the selected package's exact pins can change, preserving other declarations, ranges and file content. A fresh owned virtual environment, native pip installation report, archive hashes, installed distribution metadata and dependency checks verify the requested package and its resolved dependencies. |
+| pip | Tracked root `requirements.txt` with direct pins in requirements or local constraints, or standalone `pyproject.toml` with exact static project pins. Only the selected package's exact pins can change, preserving other declarations, ranges and file content. A fresh owned virtual environment, native pip installation report, archive hashes, installed distribution metadata and dependency checks verify the requested package and its resolved dependencies. |
 
 Unrelated direct dependencies and manifest settings must remain unchanged.
 The target requirement may remain unchanged when its range already permits the

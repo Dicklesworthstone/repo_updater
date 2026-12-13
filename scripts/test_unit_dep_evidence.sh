@@ -755,6 +755,61 @@ test_dep_evidence_python_pins() {
     fi
 }
 
+test_dep_evidence_pyproject_pins() {
+    if ! python3 -I -c 'import tomllib, pip' 2>/dev/null; then
+        skip_test "Standalone project pins require Python 3.11+ with pip"
+        return 0
+    fi
+    local repo request before after change rc failures_before=$TF_ASSERTIONS_FAILED
+    repo=$(mktemp -d /tmp/ru-dep-evidence-project.XXXXXX) || return 1
+    request='{"manager":"pip","name":"demo-pkg","current":"1.0","latest":"1.1"}'
+    for change in baseline update comment marker other tool inactive; do
+        local version=1.1 comment=1.0 marker=3 other=2 tool=96 inactive=1.0
+        case "$change" in
+            baseline) version=1.0 ;;
+            comment) comment=1.1 ;;
+            marker) marker=2 ;;
+            other) other=3 ;;
+            tool) tool=88 ;;
+            inactive) inactive=1.1 ;;
+        esac
+        printf '%s\r\n' '[project]' 'name="example"' 'version="1.0"' \
+            "# Demo_Pkg[feat] == $comment" 'dependencies = [' \
+            "  'Demo_Pkg[feat] == $inactive; python_version < \"3\"'," \
+            "  'Demo_Pkg[feat] == $version; python_version >= \"$marker\"'," \
+            "  'other==$other'," ']' '[tool.ruff]' "line-length=$tool" > "$repo/pyproject.toml"
+        if [[ "$change" == baseline ]]; then
+            rc=0; dep_update_snapshot "$repo" "$request" >/dev/null 2>&1 || rc=$?
+            assert_not_equals 0 "$rc" 'A standalone untracked pyproject cannot supply update evidence'
+            evidence_git_init "$repo" || return 1
+            before=$(dep_update_snapshot "$repo" "$request") || return 1
+            evidence_json_assert "$before" '.manifest_path=="pyproject.toml" and .files==["pyproject.toml"] and
+                .direct_versions=={"demo-pkg":"1.0","other":"2"}' 'Project evidence selects the active normalized pin'
+            continue
+        fi
+        after=$(dep_update_snapshot "$repo" "$request") || return 1
+        rc=0; dep_update_verify "$before" "$after" "$request" >/dev/null || rc=$?
+        if [[ "$change" == update ]]; then
+            assert_equals 0 "$rc" 'Exactly the active version can change beside identical text and an inactive pin'
+        else
+            assert_not_equals 0 "$rc" "Reject collateral project change to $change"
+        fi
+    done
+    for change in 'dependencies=["demo-pkg>=1"]' 'dependencies=["demo-pkg==1.*"]' \
+        'dependencies=["demo-pkg==1","demo_pkg==2"]' 'dependencies=["demo-pkg @ file:///tmp/demo"]' \
+        'dynamic=["dependencies"]' 'dependencies=["demo-pkg==1"]'\\n'requires-python=">=99"' \
+        'dependencies=["demo-pkg==1"]'\\n'[project.optional-dependencies]'\\n'dev=["pytest==8"]'; do
+        printf '[project]\nname="example"\nversion="1"\n%b\n' "$change" > "$repo/pyproject.toml"
+        rc=0; python3 -I -c "$(dep_update_pip_code)" manifest "$repo" >/dev/null 2>&1 || rc=$?
+        assert_not_equals 0 "$rc" "Unsupported project fails before a registry query: $change"
+    done
+    printf '%s\n' '[project]' 'name="example"' 'dependencies=["demo-pkg==1"]' > "$repo/pyproject.toml"
+    printf 'version = 1\n' > "$repo/uv.lock"
+    rc=0; dep_update_snapshot "$repo" "$request" >/dev/null 2>&1 || rc=$?
+    assert_not_equals 0 "$rc" 'A competing project lock requires its own manager'
+    [[ "$TF_ASSERTIONS_FAILED" -eq "$failures_before" ]]
+}
+
 main() {
     log_suite_start 'Dependency update evidence'
     run_test test_dep_evidence_npm
@@ -769,6 +824,7 @@ main() {
     run_test test_dep_evidence_cargo_patched_registry
     run_test test_dep_evidence_controlled_composer_go
     run_test test_dep_evidence_python_pins
+    run_test test_dep_evidence_pyproject_pins
     print_results
 }
 
