@@ -17776,13 +17776,6 @@ process_single_repo_worker() {
             echo "FAIL:failed:$repo_label"
         fi
     else
-        if [[ "$clone_only" == "true" && "$sync_module_enabled" != true ]]; then
-            log_verbose "Skipping $repo_label (--clone-only)" >&2
-            write_result "$repo_label" "skip" "skipped" "0" "clone-only mode" "$local_path"
-            echo "SKIP:skipped:$repo_label"
-            return 0
-        fi
-
         # A .git entry can still route through core.worktree to a different
         # checkout. Verify the physical root before inspecting or fetching its
         # repository, including when .git is a linked-worktree or gitdir file.
@@ -17803,17 +17796,31 @@ process_single_repo_worker() {
             return 0
         fi
 
+        # A failed clone can leave the default branch checked out instead of
+        # the requested pin. Never retire that pending request just because
+        # the directory now exists. Check locally before inspecting children.
+        if [[ "$clone_only" == true ]]; then
+            if ! repo_matches_requested_ref "$local_path" "$branch"; then
+                local pin_error="checkout does not match requested ref '$branch'; retry this spec without --clone-only or --resume to switch refs"
+                log_warn "$repo_label: $pin_error" >&2
+                write_result "$repo_label" skip branch_error 0 "$pin_error" "$local_path"
+                echo "CONFLICT:branch_error:$repo_label"
+                return 0
+            fi
+            if [[ "$sync_module_enabled" != true ]]; then
+                log_verbose "Skipping $repo_label (--clone-only)" >&2
+                write_result "$repo_label" skip skipped 0 "clone-only mode" "$local_path"
+                echo "SKIP:skipped:$repo_label"
+                return 0
+            fi
+        fi
+
         if [[ "$sync_module_enabled" == true ]] && ! sync_submodules_begin "$local_path"; then
             sync_submodules_result_failure "$repo_label" pull "$local_path" || true
             echo "CONFLICT:submodules:$repo_label"
             return 0
         fi
         if [[ "$clone_only" == true && "$sync_module_enabled" == true ]]; then
-            if ! repo_matches_requested_ref "$local_path" "$branch"; then
-                log_warn "Clone-only submodule repair cannot change the requested parent ref: $repo_label"
-                write_result "$repo_label" pull branch_error 0 "parent does not match requested ref; run a full sync before recursive clone-only repair" "$local_path"
-                return 0
-            fi
             if [[ "$DRY_RUN" == true ]]; then
                 log_info "[DRY RUN] Would initialize/update recorded submodules: $repo_label"
                 write_result "$repo_label" pull dry_run 0 "recursive clone-only repair" "$local_path"
@@ -17948,9 +17955,6 @@ sync_completion_key() {
     if [[ ! -d "$path" ]]; then
         [[ "$PULL_ONLY" == true ]] || return 1
         printf 'absent\n'
-    elif [[ "$CLONE_ONLY" == true && "${RECURSE_SUBMODULES:-false}" != true ]]; then
-        # Clone-only deliberately skips every existing directory.
-        _prune_identity_keys "$path"
     else
         validate_configured_checkout "$path" "$url" "$branch" || return 1
         if git -C "$path" rev-parse --verify --quiet refs/worktree/ru/autostash-recovery >/dev/null; then

@@ -641,6 +641,74 @@ test_sync_missing_ref_preserves_clone_and_checkpoint() {
     e2e_cleanup
 }
 
+test_clone_only_resume_preserves_unmet_pin() {
+    sync_test_setup
+    create_test_remote pins retry 2
+    configure_ru_repos pins/retry@new-branch
+    sync_test_finalize_mock
+    local clone="$RU_PROJECTS_DIR/retry" state="$XDG_STATE_HOME/ru/sync_state.json"
+    local remote="${REMOTE_REGISTRY[pins/retry]}" expected
+    run_ru_sync --clone-only --json
+    assert_equals 1 "$RU_EXIT_CODE" "A missing pin leaves its partial clone pending"
+    assert_equals "$clone" "$(jq -r '.pending | join(",")' "$state")" "Checkpoint records the unmet pin"
+    expected=$(git -C "$remote" rev-parse HEAD^) || return 1
+    git -C "$remote" branch new-branch "$expected" || return 1
+    cp -a "$clone" "$E2E_TEMP_DIR/before-retry" || return 1
+    cp "$state" "$E2E_TEMP_DIR/before-preview" || return 1
+
+    run_ru_sync --resume --clone-only --dry-run --json
+    assert_equals 2 "$RU_EXIT_CODE" "Clone-only preview reports the unresolved pin"
+    assert_true "cmp -s '$state' '$E2E_TEMP_DIR/before-preview'" "Preview preserves the checkpoint"
+    run_ru_sync --resume --clone-only --json
+    assert_equals 2 "$RU_EXIT_CODE" "A preserved partial clone cannot fulfill a clone-only retry"
+    assert_equals branch_error "$(jq -r '.data.repos[0].status' <<< "$RU_STDOUT")" "The wrong checkout has a branch conflict"
+    assert_equals "$clone" "$(jq -r '.pending | join(",")' "$state")" "The failed retry stays pending"
+    # Check the recursive mode separately. A configured recursive run would
+    # intentionally restore clone-only on the bare resume below.
+    run_ru_sync --clone-only --recurse-submodules pins/retry@new-branch --json
+    assert_equals 2 "$RU_EXIT_CODE" "Recursive repair cannot bypass the missing parent pin"
+    assert_equals branch_error "$(jq -r '.data.repos[0].status' <<< "$RU_STDOUT")" "Recursive repair refuses the same parent"
+    assert_true "diff -r '$E2E_TEMP_DIR/before-retry' '$clone' >/dev/null" "No clone-only retry fetches, switches refs or modifies the checkout"
+
+    run_ru_sync --resume --json
+    assert_equals 0 "$RU_EXIT_CODE" "Full resume fetches and selects the newly available pin"
+    assert_equals new-branch "$(git -C "$clone" branch --show-current)" "Recovery selects the requested branch"
+    assert_equals "$expected" "$(git -C "$clone" rev-parse HEAD)" "Recovery installs the requested commit"
+    assert_file_not_exists "$state" "Only successful recovery retires the checkpoint"
+    e2e_preserve_on_failure
+    e2e_cleanup
+}
+
+test_clone_only_resume_checks_existing_destinations() {
+    sync_test_setup
+    create_test_remote identity pinned 1
+    create_test_remote identity unpinned 1
+    local pinned="$RU_PROJECTS_DIR/pinned" unpinned="$RU_PROJECTS_DIR/unpinned" occupied="$RU_PROJECTS_DIR/occupied"
+    local state="$XDG_STATE_HOME/ru/sync_state.json"
+    git -C "${REMOTE_REGISTRY[identity/pinned]}" tag fixed HEAD || return 1
+    configure_ru_repos identity/pinned@fixed identity/unpinned identity/occupied
+    sync_test_finalize_mock
+    mkdir -p "$occupied" || return 1
+    printf 'local files\n' > "$occupied/data"
+    run_ru_sync --clone-only -j2 --json
+    assert_equals 2 "$RU_EXIT_CODE" "An existing plain directory is a conflict in clone-only mode"
+    assert_equals not_git "$(jq -r '.data.repos[] | select(.name=="identity/occupied") | .status' <<< "$RU_STDOUT")" "The occupied path is not a checkout"
+    assert_equals 2 "$(jq '.completed | length' "$state")" "Both valid clones completed independently"
+    git -C "$pinned" checkout -qb personal || return 1
+    git -C "$unpinned" remote set-url origin https://github.com/another/unpinned || return 1
+    printf 'dirty work\n' > "$pinned/local"
+    run_ru_sync --resume --clone-only -j2 --json
+    assert_equals 2 "$RU_EXIT_CODE" "Replaced identity and pin cannot reuse directory-only receipts"
+    assert_equals branch_error "$(jq -r '.data.repos[] | select(.name=="identity/pinned") | .status' <<< "$RU_STDOUT")" "A branch at the same commit cannot replace a pinned tag"
+    assert_equals mismatch "$(jq -r '.data.repos[] | select(.name=="identity/unpinned") | .status' <<< "$RU_STDOUT")" "Unpinned completion requires the original repository"
+    assert_equals 3 "$(jq '.pending | length' "$state")" "All unresolved destinations remain pending"
+    assert_equals personal "$(git -C "$pinned" branch --show-current)" "The user's branch is preserved"
+    assert_file_contains "$pinned/local" 'dirty work' "The user's local edits survive"
+    assert_file_contains "$occupied/data" 'local files' "The non-repository directory survives"
+    e2e_preserve_on_failure
+    e2e_cleanup
+}
+
 test_sync_missing_pin_named_like_tracked_file() {
     sync_test_setup
     create_test_remote pins path-pin 1
@@ -2895,6 +2963,8 @@ run_test test_sync_rebase_allows_safe_ignored_neighbors_and_rewritten_upstream
 # Clone Driver Tests (bd-mlgr)
 run_test test_sync_clone_with_branch
 run_test test_sync_missing_ref_preserves_clone_and_checkpoint
+run_test test_clone_only_resume_preserves_unmet_pin
+run_test test_clone_only_resume_checks_existing_destinations
 run_test test_sync_missing_pin_named_like_tracked_file
 run_test test_sync_protects_checkout_before_switching_pins
 run_test test_sync_pinned_tag_is_stable

@@ -559,6 +559,11 @@ incoming child commit would replace also stop the update. Git's configured
 transport policy remains in effect. Custom submodule update commands are never
 executed, and `submodule.recurse=true` cannot bypass these checks.
 
+When a clone cannot select a requested branch or tag, `--clone-only` retries
+leave that checkout pending. They check the existing checkout, origin and pin
+without fetching or switching the parent. Once the ref is available, run
+`ru sync` without `--clone-only` or `--resume` to let the parent switch.
+
 If a child fetch fails after the parent advances, the repository remains pending.
 An identity-bound record in the parent's Git directory lets `ru sync --resume`
 continue with the approved old child commits. Resume restores recursion and an
