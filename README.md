@@ -3435,7 +3435,10 @@ and options that disable dependency validation require manual handling.
 Receipts identify `dependency_scope: "direct-requirements"` and
 `transitive_lock: false`. A requirements edit is verified separately from pip's
 version-1 installation report, archive digests, resolved transitive packages,
-`pip inspect` metadata and `pip check`. The resolution report describes the
+`pip inspect` metadata and `pip check`. RU also compares a SHA-256 digest
+of the private environment before and after testing. Changes to installed
+code, launchers, import paths or metadata block promotion even when the
+reported versions stay the same. The resolution report describes the
 packages installed for that attempt.
 
 An actual update requires a successfully detected, nonempty test command or

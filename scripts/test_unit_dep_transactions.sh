@@ -2351,6 +2351,9 @@ head = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
 (root / "python-tested").write_text(json.dumps({"head": head, "python": sys.executable, "environment": sys.prefix}))
 if os.environ["TX_MODE"] == "python-test-failure":
     raise SystemExit(17)
+if os.environ["TX_MODE"] == "python-file-tamper":
+    # Leave both pip inspect metadata and the report completely intact.
+    Path(ru_fixture_leaf.__file__).write_text("__version__ = \"0.0.1\"\n")
 if os.environ["TX_MODE"] == "python-test-tamper":
     distribution = importlib.metadata.distribution("ru-fixture-alpha")
     metadata = next(path for path in distribution.files if str(path).endswith(".dist-info/METADATA"))
@@ -2387,6 +2390,8 @@ AGENT
     tx_json_assert "$result" '.deps_outdated_before==1 and (.dependencies|length)==1' "$mode uses actual pip discovery in the normal CLI"
     if [[ "$mode" == python-success || "$mode" == python-project ]]; then
         assert_equals 0 "$rc" 'Native Python discovery, install, tests and promotion complete'
+        tx_json_assert "$result" '.dependencies[0] | (.installed.environment_sha256 | test("^[0-9a-f]{64}$")) and
+            .installed.environment_sha256 == .installed_after_tests.environment_sha256' 'The entire installed Python environment survives project tests'
         tx_json_assert "$result" '.deps_updated==1 and .dependencies[0].dependency_scope=="direct-requirements" and .dependencies[0].transitive_lock==false and .dependencies[0].lockfile_changed==false' 'Python success describes requirements evidence without inventing a lockfile'
         tx_json_assert "$result" '.dependencies[0].installed.actual_version=="1.1.0" and .dependencies[0].installed.resolved_packages["ru-fixture-leaf"].version=="1.0.0" and .dependencies[0].version_evidence=="pip-install-report-and-installed-metadata"' 'Native report and installed metadata include the requested version and transitive resolution'
         assert_equals "$TX_PIP_REQUIREMENTS" "$(git -C "$repo" diff --name-only "$before" "$after")" 'Only the file declaring the selected pin enters the update commit'
@@ -2404,8 +2409,9 @@ AGENT
         assert_not_equals 0 "$rc" "$mode returns a failed CLI result"
         assert_equals "$before" "$after" "$mode preserves the original branch"
         tx_json_assert "$result" '.deps_updated==0' "$mode cannot count an unverified Python update"
-        if [[ "$mode" == python-test-tamper ]]; then
-            tx_json_assert "$result" '.dependencies[0].error_code=="post_test_dependency_changed"' 'Post-test Python metadata drift is detected independently'
+        if [[ "$mode" == python-test-tamper || "$mode" == python-file-tamper ]]; then
+            assert_file_exists "$root/python-tested" 'The test reached the installed package before changing it'
+            tx_json_assert "$result" '.dependencies[0].error_code=="post_test_dependency_changed"' 'Post-test package or metadata drift is detected independently'
         fi
     fi
     assert_equals 1.0.0 "$(python3 -I -c 'import ru_fixture_alpha; print(ru_fixture_alpha.__version__)')" 'The original activated project environment keeps its baseline package'
@@ -2521,6 +2527,7 @@ test_dep_transaction_native_pip() {
     for mode in python-success python-test-failure python-test-tamper; do
         tx_native_pip_case "$mode" || ((failures+=1))
     done
+    tx_native_pip_case python-file-tamper || ((failures+=1))
     if python3 -I -c 'import tomllib' 2>/dev/null; then
         tx_native_pip_case python-project || ((failures+=1))
     fi

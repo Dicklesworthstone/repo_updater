@@ -1469,9 +1469,47 @@ dep_update_npm_lock_snapshot() {
     printf '%s\n' "$state"
 }
 
+# Use the bound host interpreter to inspect private installations before
+# running any tools from an environment that has been through project tests.
+dep_update_python_environment_code() {
+    printf '%s\n' '
+def environment_digest(directory):
+    import stat
+    result = hashlib.sha256()
+    def fail(error):
+        raise error
+    for parent, children, files in os.walk(directory, onerror=fail):
+        children.sort()
+        for filename in sorted(children + files):
+            path = Path(parent) / filename
+            mode = path.lstat().st_mode
+            if stat.S_ISREG(mode):
+                with path.open("rb") as content:
+                    if hasattr(hashlib, "file_digest"):
+                        value = hashlib.file_digest(content, "sha256").hexdigest()
+                    else:
+                        digest = hashlib.sha256()
+                        for block in iter(lambda: content.read(262144), b""):
+                            digest.update(block)
+                        value = digest.hexdigest()
+            elif stat.S_ISLNK(mode):
+                resolved = path.resolve()
+                if directory.resolve() not in (resolved, *resolved.parents):
+                    raise ValueError("Private Python environment links outside its root: " + str(path))
+                value = os.readlink(path)
+            elif stat.S_ISDIR(mode):
+                value = None
+            else:
+                raise ValueError("Unsupported file in private Python environment: " + str(path))
+            result.update(json.dumps([str(path.relative_to(directory)), mode, value]).encode() + b"\n")
+    return result.hexdigest()
+'
+}
+
 # Read direct pins from requirements or static project metadata. Share the
 # reader with discovery and use pip reports to verify the isolated installation.
 dep_update_pip_code() {
+    dep_update_python_environment_code
     printf '%s\n' '
 import ast
 import configparser
@@ -1776,7 +1814,7 @@ def pip_environment(context, directory):
     environment.update(context["environment"])
     environment.update(PIP_CONFIG_FILE=str(directory / "ru-pip.conf"),
                        PIP_REQUIRE_VIRTUALENV="true", VIRTUAL_ENV=str(directory),
-                       PYTHONNOUSERSITE="1")
+                       PYTHONNOUSERSITE="1", PYTHONDONTWRITEBYTECODE="1")
     environment.pop("PYTHONHOME", None)
     environment.pop("PYTHONPATH", None)
     environment["PATH"] = str(directory / "bin") + os.pathsep + environment.get("PATH", "")
@@ -1876,6 +1914,9 @@ try:
             snapshot = json.load(sys.stdin)
             if directory.is_symlink() or not (directory / "pyvenv.cfg").is_file():
                 fail("The Python verification environment is unavailable")
+            expected_digest = sys.argv[6] if len(sys.argv) > 6 else ""
+            if expected_digest and environment_digest(directory) != expected_digest:
+                fail("Private installed files changed during project tests")
             subprocess.run(command + ["check"], env=environment, check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
             report = json.loads((directory / "ru-install-report.json").read_text(encoding="utf-8"))
             if report["version"] != "1":
@@ -1903,6 +1944,7 @@ try:
             print(json.dumps({"status": "success", "manager": "pip", "name": name, "actual_version": pins[name],
                 "installed": True, "dependency_scope": "direct-requirements", "transitive_lock": False,
                 "version_evidence": "pip-install-report-and-installed-metadata", "pip_report_version": "1",
+                "environment_sha256": expected_digest or environment_digest(directory),
                 "source_configuration_sha256": context["source_configuration_sha256"],
                 "environment": str(directory), "python_executable": str(directory / "bin" / "python"),
                 "resolved_packages": resolved}))
@@ -2820,7 +2862,7 @@ dep_update_verify_installed() {
             fi
             python=$(jq -er '.python' "$dep_update_python_context") || return 3
             if ! installed=$(cd "$repo" && run_with_input "$snapshot" "$python" -I -c "$(dep_update_pip_code)" installed "$repo" \
-                    "$dep_update_python_context" "$dependency_python_env" "$name"); then
+                    "$dep_update_python_context" "$dependency_python_env" "$name" "${4:-}"); then
                 _dep_update_evidence_error pip "$name" installed_validation_failed "pip rejected the installed requirements or their native installation report"
                 return 3
             fi
@@ -3252,10 +3294,10 @@ print(json.dumps({"manager": "pip", "status": "ok", "outdated": rows}))
 }
 
 dep_update_pipenv_code() {
+    dep_update_python_environment_code
     printf '%s\n' 'import hashlib
 import json
 import shutil
-import stat
 import os
 from pathlib import Path
 import re
@@ -3429,31 +3471,6 @@ def resolve(manifest, locked, write):
         if (project / "Pipfile").read_bytes() != manifest:
             reject("Pipenv changed the copied manifest during resolution")
         return read_lock(lock.read_bytes())
-
-def environment_digest(directory):
-    # Include new import paths, launchers, pyvenv.cfg and package contents.
-    # mtimes and directory iteration order are not part of the installation.
-    result = hashlib.sha256()
-    def fail(error):
-        raise error
-    for parent, children, files in os.walk(directory, onerror=fail):
-        children.sort()
-        for filename in sorted(children + files):
-            path = Path(parent) / filename
-            mode = path.lstat().st_mode
-            if stat.S_ISREG(mode):
-                with path.open("rb") as content:
-                    value = hashlib.file_digest(content, "sha256").hexdigest()
-            elif stat.S_ISLNK(mode):
-                if not path.resolve().is_relative_to(directory.resolve()):
-                    reject("Private Python environment links outside its root: " + str(path))
-                value = os.readlink(path)
-            elif stat.S_ISDIR(mode):
-                value = None
-            else:
-                reject("Unsupported file in private Python environment: " + str(path))
-            result.update(json.dumps([str(path.relative_to(directory)), mode, value]).encode() + b"\n")
-    return result.hexdigest()
 
 def install_or_inspect(mode, settings, graph, directory, name, binding, expected_digest):
     if directory.is_symlink():
@@ -6251,7 +6268,7 @@ run_ai_session_workflow() {
     local transport=failed transport_exit=2 status=failed result_exit=2 error='spawn failed' cleanup_status=not_started cleanup_exit=0
     local dependency_request="${session_dependency_request:-null}" dependency_before=null dependency_json=null dependency_exit=0
     local dep_update_python_context="${dep_update_python_context:-}" dependency_python_env=""
-    local dep_update_pipenv_context="${dep_update_pipenv_context:-}" pipenv_baseline_install=null pipenv_installed_digest=""
+    local dep_update_pipenv_context="${dep_update_pipenv_context:-}" pipenv_baseline_install=null python_installed_digest=""
     local dep_update_bundler_context="${dep_update_bundler_context:-}" bundler_installed_digest=""
     local dep_update_maven_context="${dep_update_maven_context:-}"
     local selected_head ownership_common ownership_common_id ownership_json ownership_worker_pid="${BASHPID:-$}"
@@ -6474,14 +6491,14 @@ run_ai_session_workflow() {
         if [[ "$dependency_exit" -eq 0 && "$session_tests_requested" == true ]]; then
             if [[ -n "$dependency_python_env" ]]; then
                 local PATH="$dependency_python_env/bin:$PATH" VIRTUAL_ENV="$dependency_python_env"
-                local PYTHONNOUSERSITE=1 PYTHONHOME="" PYTHONPATH=""
-                export PATH VIRTUAL_ENV PYTHONNOUSERSITE PYTHONHOME PYTHONPATH
+                local PYTHONNOUSERSITE=1 PYTHONHOME="" PYTHONPATH="" PYTHONDONTWRITEBYTECODE=1
+                export PATH VIRTUAL_ENV PYTHONNOUSERSITE PYTHONHOME PYTHONPATH PYTHONDONTWRITEBYTECODE
+                if run_with_input "$dependency_request" jq -e '.manager == "pip" or .manager == "pipenv"' >/dev/null; then
+                    python_installed_digest=$(run_with_input "$installed_result" jq -er '.environment_sha256 | select(test("^[0-9a-f]{64}$"))') || return 2
+                fi
                 if [[ -n "$dep_update_pipenv_context" ]]; then
                     # Pipenv normally ignores VIRTUAL_ENV when invoked inside
                     # another pipenv shell or with IGNORE_VIRTUALENVS enabled.
-                    pipenv_installed_digest=$(run_with_input "$installed_result" jq -er '.environment_sha256 | select(test("^[0-9a-f]{64}$"))') || return 2
-                    local PYTHONDONTWRITEBYTECODE=1
-                    export PYTHONDONTWRITEBYTECODE
                     local PIPENV_ACTIVE PIPENV_CUSTOM_VENV_NAME PIPENV_PYTHON="$dependency_python_env/bin/python"
                     local PIPENV_PIPFILE="$repo_path/Pipfile" PIPENV_IGNORE_VIRTUALENVS=0 PIPENV_VENV_IN_PROJECT=0 PIPENV_DONT_LOAD_ENV=1
                     unset PIPENV_ACTIVE PIPENV_CUSTOM_VENV_NAME
@@ -6505,7 +6522,7 @@ run_ai_session_workflow() {
         fi
         if [[ "$dependency_request" != null && "$dependency_exit" -eq 0 && "$tests_exit" -eq 0 ]]; then
             installed_exit=0
-            installed_result=$(dep_update_verify_installed "$repo_path" "$dependency_request" "$(cat "$artifact_dir/dependency-after.json")" "$pipenv_installed_digest" true) || installed_exit=$?
+            installed_result=$(dep_update_verify_installed "$repo_path" "$dependency_request" "$(cat "$artifact_dir/dependency-after.json")" "$python_installed_digest" true) || installed_exit=$?
             if [[ "$installed_exit" -ne 0 ]] || ! run_with_input "$installed_result" jq -e '.status == "success"' >/dev/null ||
                ! dep_update_repo_matches "$repo_path" "$(run_with_input "$work_json" jq -r '.after_head')" "$before_ref"; then
                 dependency_exit=1

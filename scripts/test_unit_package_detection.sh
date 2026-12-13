@@ -63,7 +63,7 @@ for scan_function in _resolve_node_manager _dep_scan_pnpm _dep_scan_yarn_classic
     _is_safe_path_segment _set_out_var _set_out_array _is_valid_var_name \
     cmd_dep_update _dep_update_skipped_json _dep_update_timeout_json _dep_update_interrupted_json run_dep_update_deadline run_interruptible_ai_deadline supervise_ai_deadline _filter_outdated_deps _filter_major_updates \
     validate_ai_session_result detect_test_command detect_dep_update_test_command run_test_gate \
-    dep_update_pip_code _dep_update_evidence_file dep_update_go_workspace_safe; do
+    dep_update_python_environment_code dep_update_pip_code _dep_update_evidence_file dep_update_go_workspace_safe; do
     source_ru_function "$scan_function"
 done
 # Match the function's complete closing line, not the literal JSON's }'.
