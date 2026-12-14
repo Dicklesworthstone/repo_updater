@@ -2659,7 +2659,10 @@ dep_update_snapshot() {
                     if ($r | length) != 1 or ($r[0].Version | type) != "string" then error("Missing direct resolution")
                     else .[$key] = {version:$r[0].Version,replace:$r[0].Replace} end)) as $versions |
                 {actual_version:$version,dependency_key:$name,target_requirements:{go:$requirements[0].Version},
-                 stable_manifest:($m | .Require = [.Require[] | select(.Indirect != true) | if .Path == $name then del(.Version) else . end]),
+                 dependency_scope:"go-modules",transitive_lock:false,version_evidence:"go-mvs-checksums",
+                 checksum_files:["go.sum"],
+                 stable_manifest:($m | .Require = ([.Require[] | select(.Indirect != true) |
+                     if .Path == $name then del(.Version) else . end] | sort_by(.Path))),
                  direct_versions:$versions,lock_metadata:null,target_source:{path:$name},resolution:{modules:$modules,sums:$sums}}'); then
                 _dep_update_evidence_error "$manager" "$name" unsupported_update "Go target must be a direct unreplaced module with locked checksums"
                 return 3
@@ -2697,9 +2700,20 @@ dep_update_verify() {
             $x.files == ["pom.xml"] and $x.version_evidence == "maven-resolver-artifacts" and
             ($x.resolution.artifacts | type == "object" and length > 0) and
             all($x.resolution.artifacts[]; (.sha256 | type == "string" and test("^[0-9a-f]{64}$")));
+        def go_graph($x): $dep.manager == "go" and $x.dependency_scope == "go-modules" and
+            $x.transitive_lock == false and $x.version_evidence == "go-mvs-checksums" and
+            $x.manifest_path == "go.mod" and $x.lockfile_path == "go.sum" and
+            ($x.file_hashes["go.sum"] | type) == "string" and
+            ($x.resolution.modules | type) == "array" and ($x.resolution.sums | type) == "array" and
+            ([$x.resolution.modules[] | select(.Path == $dep.name and .Main != true and .Replace == null)] |
+                length == 1 and .[0].Version == $x.actual_version) and
+            all([$x.actual_version, ($x.actual_version + "/go.mod")][]; . as $version |
+                [$x.resolution.sums[] | select(.path == $dep.name and .version == $version)] |
+                length == 1 and (.[0].sum | test("^h1:[A-Za-z0-9+/]{43}=$")));
         def valid($x): $x.status == "success" and ($x.file_hashes | type) == "object" and
             ($x.manifest_path | type) == "string" and ($x.file_hashes[$x.manifest_path] | type) == "string" and
-            (if $dep.manager == "pip" then direct_pins($x) elif $dep.manager == "maven" then maven_graph($x) else
+            (if $dep.manager == "pip" then direct_pins($x) elif $dep.manager == "maven" then maven_graph($x)
+             elif $dep.manager == "go" then go_graph($x) else
                 ($x.lockfile_path | type) == "string" and ($x.file_hashes[$x.lockfile_path] | type) == "string" end) and
             ($x.files | type) == "array" and ($x.direct_versions | type) == "object" and
             ($x.target_requirements | type) == "object" and ($x.dependency_key | type) == "string";
@@ -2738,6 +2752,17 @@ dep_update_verify() {
                 version_evidence:"declared-pin",manifest_changed:true,lockfile_changed:false,
                 before_files:$before.file_hashes,after_files:$after.file_hashes,
                 requirements_before:$before.target_requirements,requirements_after:$after.target_requirements}
+        elif go_graph($after) then
+            if $before.file_hashes["go.mod"] == $after.file_hashes["go.mod"] or
+                $before.target_requirements == $after.target_requirements or
+                any($after.target_requirements[]; . != $dep.latest)
+            then result("failed";"requirement_not_updated";"The direct Go requirement must declare the requested version")
+            else result("success";null;null) + {dependency_scope:"go-modules",transitive_lock:false,
+                version_evidence:"go-mvs-checksums",manifest_changed:true,lockfile_changed:false,
+                checksum_files_changed:($before.file_hashes["go.sum"] != $after.file_hashes["go.sum"]),
+                before_files:$before.file_hashes,after_files:$after.file_hashes,
+                requirements_before:$before.target_requirements,requirements_after:$after.target_requirements,
+                resolution_before:$before.resolution,resolution_after:$after.resolution} end
         elif $before.file_hashes[$before.lockfile_path] == $after.file_hashes[$after.lockfile_path]
         then result("failed";"lockfile_unchanged";"The requested version changed without a changed lockfile")
         else result("success";null;null) + {manifest_changed:($before.file_hashes[$before.manifest_path] != $after.file_hashes[$after.manifest_path]),

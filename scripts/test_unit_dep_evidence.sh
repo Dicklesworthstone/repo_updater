@@ -614,8 +614,8 @@ test_dep_evidence_controlled_composer_go() {
     rc=0; after=$(dep_update_snapshot "$repo" "$request") || rc=$?
     assert_equals 0 "$rc" 'Controlled Go graph and checksums establish the new direct version'
     rc=0; result=$(dep_update_verify "$before" "$after" "$request") || rc=$?
-    assert_equals 0 "$rc" 'Go evidence verifies actual manifest and lock changes'
-    evidence_json_assert "$result" '.actual_version == "v1.1.0" and .manifest_changed == true and .lockfile_changed == true' 'Go receipt records actual updated version and both file changes'
+    assert_equals 0 "$rc" 'Go evidence verifies actual manifest and checksum changes'
+    evidence_json_assert "$result" '.actual_version == "v1.1.0" and .manifest_changed == true and .lockfile_changed == false and .checksum_files_changed == true and .transitive_lock == false' 'Go receipt records the updated version and checksum evidence without inventing a lockfile'
     printf 'example.test/lib %s h1:%s=\n' "$version" "$sum" > "$repo/go.sum"
     rc=0; result=$(dep_update_snapshot "$repo" "$request") || rc=$?
     assert_not_equals 0 "$rc" 'Missing target go.mod checksum is not accepted'

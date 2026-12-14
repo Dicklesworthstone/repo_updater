@@ -3272,7 +3272,14 @@ adapters still require live project and test validation before a release.
 
 Go discovery excludes main modules, indirect dependencies, and replacement-based
 resolutions from the update plan. Errors anywhere in the returned module graph
-still fail discovery. Composer reads the root `composer.json` and its lockfile
+still fail discovery. Go updates verify the direct requirement, the version
+selected by Go, and the module archive and `go.mod` checksums. `go.sum` is a
+checksum inventory, not a transitive lockfile: an upgrade can legitimately leave
+it unchanged when the required checksums are already present. Results report
+`transitive_lock: false`, `version_evidence: "go-mvs-checksums"`, and a separate
+`checksum_files_changed` field.
+
+Composer reads the root `composer.json` and its lockfile
 with plugins and scripts disabled, so an inherited `COMPOSER` override or stale
 `vendor` installation cannot select different update candidates. Runtime and
 development requirements are included; indirect-only updates do not start an

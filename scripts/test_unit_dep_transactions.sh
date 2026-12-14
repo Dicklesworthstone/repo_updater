@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Real local Git and npm resolution around controlled AI responses. These tests
+# Real local Git and native dependency resolution around controlled AI responses. These tests
 # prove transaction boundaries; they do not qualify a live AI provider.
 # shellcheck disable=SC1091,SC2034,SC2317
 set -uo pipefail
@@ -1529,6 +1529,117 @@ test_dep_transaction_native_npm() {
     [[ "$failures" -eq 0 ]]
 }
 
+tx_go_build_cache() {
+    local cache="${RU_TEST_GO_BUILD_CACHE:-${1:-}}"
+    if [[ -z "$cache" ]]; then
+        cache=$(mktemp -d "${TMPDIR:-/tmp}/ru-go-workspace-build-cache.XXXXXX") || return 1
+    fi
+    mkdir -p -- "$cache" || return 1
+    [[ -d "$cache" && -w "$cache" ]] || return 1
+    (cd -P -- "$cache" && pwd -P)
+}
+
+tx_go_registry_fixture() {
+    python3 - "$1/proxy" <<'PY'
+import json
+import pathlib
+import sys
+import zipfile
+
+root = pathlib.Path(sys.argv[1])
+for package in ("dep", "stable"):
+    module = "example.test/" + package
+    destination = root / module / "@v"
+    destination.mkdir(parents=True)
+    versions = ("v1.0.0", "v1.1.0")
+    (destination / "list").write_text("\n".join(versions) + "\n")
+    manifest = "module " + module + "\n\ngo 1.20\n"
+    for version in versions:
+        (destination / (version + ".mod")).write_text(manifest)
+        (destination / (version + ".info")).write_text(json.dumps({"Version": version, "Time": "2024-01-01T00:00:00Z"}))
+        with zipfile.ZipFile(destination / (version + ".zip"), "w", zipfile.ZIP_DEFLATED) as archive:
+            prefix = module + "@" + version + "/"
+            archive.writestr(prefix + "go.mod", manifest)
+            archive.writestr(prefix + package + ".go", "package " + package + '\n\nfunc Version() string { return "' + version + '" }\n')
+PY
+}
+
+tx_native_go_checksum_case() {
+    local root repo request before after result rc=0 original_sum
+    local failures_before=$TF_ASSERTIONS_FAILED
+    root=$(mktemp -d "${TMPDIR:-/tmp}/ru-go-checksum-evidence.XXXXXX") || return 1
+    repo="$root/project"
+    mkdir "$repo" || return 1
+    printf 'Retained native Go checksum fixture: %s\n' "$root" >&2
+    tx_go_registry_fixture "$root" || return 1
+    local GOPROXY="file://$root/proxy" GOSUMDB=off GOMODCACHE="$root/modules" GOCACHE
+    GOCACHE=$(tx_go_build_cache "$root/build-cache") || return 1
+    local GOWORK=off GOENV=off GOTOOLCHAIN=local GOFLAGS='' GO111MODULE=on GONOPROXY='' GOPRIVATE='' GOMAXPROCS=2
+    export GOPROXY GOSUMDB GOMODCACHE GOCACHE GOWORK GOENV GOTOOLCHAIN GOFLAGS GO111MODULE GONOPROXY GOPRIVATE GOMAXPROCS
+    printf 'module example.test/checksums\n\ngo 1.20\n\nrequire (\n\texample.test/dep v1.0.0\n\texample.test/stable v1.0.0\n)\n' > "$repo/go.mod"
+    cat > "$repo/versions_test.go" <<'GO'
+package checksums
+
+import (
+    "os"
+    "testing"
+    "example.test/dep"
+    "example.test/stable"
+)
+
+func TestNativeDependencyVersions(t *testing.T) {
+    if dep.Version() != os.Getenv("TX_GO_EXPECTED") {
+        t.Fatalf("actual dependency %s, expected %s", dep.Version(), os.Getenv("TX_GO_EXPECTED"))
+    }
+    if stable.Version() != "v1.0.0" { t.Fatalf("unselected direct dependency changed: %s", stable.Version()) }
+}
+GO
+    # A real checksum set can retain both versions from earlier native builds.
+    # Download all required archives at each version; explicit unused downloads
+    # need not add their archive checksums to go.sum on current Go releases.
+    (cd "$repo" && go mod download all &&
+        go mod edit -require=example.test/dep@v1.1.0 -require=example.test/stable@v1.1.0 && go mod download all &&
+        go mod edit -require=example.test/dep@v1.0.0 -require=example.test/stable@v1.0.0 && go mod download all) \
+        > "$root/download.stdout" 2> "$root/download.stderr" || { cat "$root/download.stderr" >&2; return 1; }
+    git -C "$repo" init -qb main && git -C "$repo" config user.name 'RU native Go fixture' &&
+        git -C "$repo" config user.email fixture@example.invalid && git -C "$repo" add --all &&
+        git -C "$repo" commit -qm 'Native Go baseline with retained checksums' || return 1
+    assert_success 'The native baseline loads the original direct module' \
+        env TX_GO_EXPECTED=v1.0.0 go -C "$repo" test -count=1 ./...
+    request='{"manager":"go","name":"example.test/dep","current":"v1.0.0","latest":"v1.1.0"}'
+    before=$(dep_update_snapshot "$repo" "$request") || return 1
+    printf '%s\n' "$before" > "$root/before.json"
+    original_sum=$(git -C "$repo" hash-object go.sum) || return 1
+    (cd "$repo" && go mod edit -require=example.test/dep@v1.1.0) || return 1
+    after=$(dep_update_snapshot "$repo" "$request") || return 1
+    printf '%s\n' "$after" > "$root/after.json"
+    assert_equals "$original_sum" "$(git -C "$repo" hash-object go.sum)" 'A legitimate Go upgrade can leave the checksum file byte-identical'
+    assert_success 'Native Go tests actually load the newly requested module' \
+        env TX_GO_EXPECTED=v1.1.0 go -C "$repo" test -count=1 ./...
+    result=$(dep_update_verify "$before" "$after" "$request") || rc=$?
+    printf '%s\n' "$result" > "$root/result.json"
+    assert_equals 0 "$rc" 'The verifier accepts a native upgrade with already-present checksums'
+    tx_json_assert "$result" '.status=="success" and .actual_version=="v1.1.0" and .manifest_changed and
+        .dependency_scope=="go-modules" and .transitive_lock==false and .version_evidence=="go-mvs-checksums" and
+        .lockfile_changed==false and .checksum_files_changed==false' 'Go evidence describes the changed native graph without inventing a changed lockfile'
+    rc=0; result=$(dep_update_verify_installed "$repo" "$request" "$after") || rc=$?
+    assert_equals 0 "$rc" 'Native installed Go evidence agrees with the requested module graph'
+    (cd "$repo" && go mod edit -require=example.test/stable@v1.1.0) || return 1
+    after=$(dep_update_snapshot "$repo" "$request") || return 1
+    rc=0; result=$(dep_update_verify "$before" "$after" "$request") || rc=$?
+    assert_not_equals 0 "$rc" 'Unchanged checksums do not authorize another direct dependency change'
+    tx_json_assert "$result" '.error_code=="unexpected_dependency_change"' 'The unrelated direct dependency change remains an explicit refusal'
+    [[ "$TF_ASSERTIONS_FAILED" -eq "$failures_before" ]]
+}
+
+test_dep_evidence_native_go_checksums() {
+    if ! go version 2>/dev/null | grep -q '^go version go1\.' || ! command -v python3 >/dev/null; then
+        skip_test 'Native Go checksum evidence requires the Go toolchain and Python 3'
+        return
+    fi
+    tx_native_go_checksum_case
+}
+
 tx_native_npm_workspace_case() (
     local mode="$1" root repo server_pid port before after plan command result rc=0 member lock_version=3
     local failures_before=$TF_ASSERTIONS_FAILED
@@ -2555,6 +2666,7 @@ if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
         run_test test_dep_cli_selected_checkout_promotion_and_recovery
         run_test test_dep_transaction_native_npm
         run_test test_dep_transaction_native_maven
+        run_test test_dep_evidence_native_go_checksums
         run_test test_dep_transaction_native_npm_workspaces
         run_test test_dep_transaction_native_yarn
         run_test test_dep_transaction_native_pip
