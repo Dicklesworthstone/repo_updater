@@ -1,13 +1,14 @@
 #!/usr/bin/env bash
 # Real local Git and native dependency resolution around controlled AI responses. These tests
 # prove transaction boundaries; they do not qualify a live AI provider.
-# shellcheck disable=SC1091,SC2034,SC2317
+# shellcheck disable=SC1090,SC1091,SC2034,SC2317
 set -uo pipefail
 
 TX_SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 TX_PROJECT_DIR="$(cd "$TX_SCRIPT_DIR/.." && pwd)"
 source "$TX_SCRIPT_DIR/test_framework.sh"
 source "$TX_PROJECT_DIR/ru"
+source <(sed -n '/^# Native shared Cargo fixture helpers\./,/^# End native shared Cargo fixture helpers\./p' "$TX_SCRIPT_DIR/test_unit_dep_evidence.sh")
 TX_ORIGINAL_PATH="$PATH"
 TX_REAL_NPM="$(command -v npm || true)"
 
@@ -1835,6 +1836,123 @@ AGENT
     [[ "$TF_ASSERTIONS_FAILED" -eq "$failures_before" ]]
 }
 
+tx_native_cargo_workspace_case() {
+    local mode="$1" root repo layout=virtual plan discovered command before after index_before result rc=0 evidence expected=0 no_push=false manifest
+    local failures_before=$TF_ASSERTIONS_FAILED TX_ROOT TX_MODE="$mode" TX_CARGO_LAYOUT PATH="$TX_ORIGINAL_PATH"
+    local CARGO_HOME CARGO_TARGET_DIR CARGO_BUILD_JOBS=2 CARGO_NET_OFFLINE=true RU_CARGO_EXPECTED=2.0.0 RU_CARGO_RECORD=true
+    local CI=true RU_CHECK_UPDATES=false AGENT_SWEEP_SECRET_SCAN=block
+    root=$(tx_create_fixture "$mode" '["alpha"]') || return 1
+    repo="$root/project"; TX_ROOT="$root"; PATH="$root/bin:$TX_ORIGINAL_PATH"
+    [[ "$mode" != cargo-workspace-no-push ]] || layout=rooted
+    TX_CARGO_LAYOUT="$layout"; CARGO_HOME="$root/cargo-home"; CARGO_TARGET_DIR="$root/build"
+    export TX_ROOT TX_MODE TX_CARGO_LAYOUT PATH CARGO_HOME CARGO_TARGET_DIR CARGO_BUILD_JOBS CARGO_NET_OFFLINE
+    export RU_CARGO_EXPECTED RU_CARGO_RECORD CI RU_CHECK_UPDATES AGENT_SWEEP_SECRET_SCAN
+    printf 'Retained native Cargo workspace transaction %s: %s\n' "$mode" "$root" >&2
+    mv "$repo/package.json" "$root/synthetic-manifest.json" || return 1
+    mv "$repo/package-lock.json" "$root/synthetic-lock.json" || return 1
+    evidence_cargo_shared_files "$repo" "$layout" || return 1
+    (cd "$repo" && RU_CARGO_EXPECTED=1.0.0 RU_CARGO_RECORD=false cargo test --workspace --locked --offline) \
+        > "$root/baseline.stdout" 2> "$root/baseline.stderr" || { cat "$root/baseline.stderr" >&2; return 1; }
+    git -C "$repo" add --all && git -C "$repo" commit -qm 'Native shared Cargo workspace baseline' || return 1
+    git -C "$root/receiver.git" fetch -q "$repo" refs/heads/main:refs/heads/main || return 1
+    before=$(git -C "$repo" rev-parse HEAD) || return 1
+    index_before=$(git -C "$repo" hash-object .git/index) || return 1
+    discovered=$(check_outdated_deps "$repo" cargo) || return 1
+    printf '%s\n' "$discovered" > "$root/discovery.json"
+    tx_json_assert "$discovered" '.status=="ok" and ([.results[].outdated[] | select(.workspace==true and .workspace_key=="shared")]|length)==1' \
+        'Real cargo-outdated discovery produces one request for the shared root declaration'
+    plan=$(jq -ce '[.results[].outdated[] | select(.workspace==true and .workspace_key=="shared")] as $selected |
+        if ($selected|length)!=1 then error("one shared owner required") else
+        {status:"ok",failed_managers:0,total_outdated:1,results:[{manager:"cargo",status:"ok",outdated:$selected}]} end' <<< "$discovered") || return 1
+    manifest=$(evidence_cargo_shared_request "$layout" | jq -Sc .workspace_members) || return 1
+    assert_equals "$manifest" "$(jq -Sc '.results[0].outdated[0].workspace_members' <<< "$plan")" \
+        'Discovery expands collapsed native rows into every member, alias, kind and platform consumer'
+    assert_equals "$index_before" "$(git -C "$repo" hash-object .git/index)" 'Native Cargo discovery preserves the original index bytes'
+    assert_equals '' "$(git -C "$repo" status --porcelain)" 'Native Cargo discovery preserves tracked inputs and the original lock'
+    printf '%s\n' "$plan" > "$root/plan.json"
+    command=$(detect_dep_update_test_command "$repo" "$plan") || return 1
+    assert_equals 'cargo test --workspace' "$command" 'Automatic Cargo test selection includes every native workspace member'
+    {
+        printf '#!/usr/bin/env bash\nset -uo pipefail\n'
+        declare -f evidence_cargo_shared_manifest
+        cat <<'AGENT'
+repo=$(cat "$TX_ROOT/ntm.repo") || exit 2
+variation=''
+case "$TX_MODE" in
+    cargo-workspace-other-root) variation=other-root ;;
+    cargo-workspace-source) variation=source ;;
+esac
+evidence_cargo_shared_manifest "$repo" "$TX_CARGO_LAYOUT" 2.0.0 "$variation" || exit 2
+if [[ "$TX_MODE" == cargo-workspace-member-identity ]]; then
+    manifest=$(cat "$repo/b/Cargo.toml") || exit 2
+    printf '%s\n' "${manifest/name = \"b\"/name = \"changed-b\"}" > "$repo/b/Cargo.toml"
+fi
+(cd "$repo" && cargo update -p alpha@1.0.0 --precise 2.0.0 --offline) || exit 2
+if [[ "$TX_MODE" == cargo-workspace-independent-resolution ]]; then
+    (cd "$repo" && cargo update -p alpha@0.9.0 --precise 0.9.1 --offline) || exit 2
+fi
+git -C "$repo" add --all && git -C "$repo" commit -qm 'Provider proposes one inherited Cargo requirement update' || exit 2
+AGENT
+    } > "$root/agent.sh"
+    case "$mode" in cargo-workspace-success) expected=1 ;; cargo-workspace-no-push) expected=1; no_push=true ;; esac
+    result=$(run_dep_update_transactions "$repo" "$plan" "$command" 180 codex "$no_push" 1) 2> "$root/transaction.stderr" || rc=$?
+    printf '%s\n' "$result" > "$root/result.json"
+    after=$(git -C "$repo" rev-parse HEAD) || return 1
+    tx_json_assert "$result" '.deps_outdated_before==1 and (.dependencies|length)==1 and .dependencies[0].name=="alpha"' \
+        'One shared root declaration produces exactly one transaction receipt'
+    assert_equals 1 "$(cat "$root/agent.count")" 'The coordinated Cargo update needs only one provider attempt'
+    assert_equals "$expected" "$(jq -r .deps_updated <<< "$result")" "$mode counts exactly the verified shared update"
+    assert_equals "$expected" "$(git -C "$repo" rev-list --count "$before..$after")" "$mode retains exactly the permitted commit"
+    assert_equals '' "$(git -C "$repo" status --porcelain)" "$mode leaves the original workspace clean"
+    evidence=$(jq -er .evidence_dir <<< "$result") || return 1
+    if [[ "$expected" -eq 1 ]]; then
+        assert_equals 0 "$rc" "$mode verifies native resolution, every member test and exact candidate promotion" || cat "$root/transaction.stderr" >&2
+        tx_json_assert "$result" '.dependencies[0] | .status=="updated" and .actual_version=="2.0.0" and
+            .tests.ran==true and .tests.ok==true and .installed.actual_version=="2.0.0" and
+            .installed_after_tests.actual_version=="2.0.0"' 'The promoted receipt retains native installed and host-test evidence'
+        assert_file_contains "$root/workspace-tests" 'a 2.0.0' 'Native host tests execute the first inherited consumer'
+        assert_file_contains "$root/workspace-tests" 'b 2.0.0' 'Native host tests execute the development, build and platform consumer'
+        assert_file_contains "$root/workspace-tests" 'independent 0.9.0' 'The independent declaration of the same package retains its original version'
+        [[ "$layout" != rooted ]] || assert_file_contains "$root/workspace-tests" 'workspace-root 2.0.0' 'A rooted workspace also executes its root package tests'
+        assert_success 'The exact promoted commit and tree were exercised by native host tests' \
+            grep -F "$after $(git -C "$repo" rev-parse 'HEAD^{tree}')" "$root/tested"
+        assert_equals $'Cargo.lock\nCargo.toml' "$(git -C "$repo" diff --name-only "$before" "$after" | sort)" 'Promotion changes only the shared root declaration and Cargo lock'
+        assert_file_contains "$repo/Cargo.toml" 'version = "=2.0.0"' 'The tracked root declaration reaches the requested major version'
+    else
+        assert_not_equals 0 "$rc" "$mode fails the transaction"
+        assert_equals "$before" "$after" "$mode preserves the original branch"
+        assert_equals "$index_before" "$(git -C "$repo" hash-object .git/index)" "$mode preserves the original index bytes"
+        assert_file_not_exists "$evidence/publication-recovery.json" "$mode grants no publication authorization"
+        assert_file_contains "$repo/Cargo.toml" 'version = "=1.0.0"' "$mode preserves the original shared requirement"
+        if [[ "$mode" == cargo-workspace-sibling-failure ]]; then
+            assert_file_contains "$root/workspace-tests" 'b 2.0.0' 'A real compiled sibling test executes and rejects the candidate'
+            tx_json_assert "$result" '.dependencies[0].tests.ran==true and .dependencies[0].tests.ok==false' 'The failed native sibling remains visible in the refusal receipt'
+        fi
+    fi
+    if [[ "$no_push" == true || "$expected" -eq 0 ]]; then
+        assert_equals "$before" "$(git -C "$root/receiver.git" rev-parse refs/heads/main)" "$mode preserves the real receiver branch"
+        assert_file_not_exists "$root/received-updates" "$mode sends no receiver update"
+        assert_file_not_exists "$evidence/publication-recovery.json" "$mode creates no later publication authorization"
+    else
+        assert_equals "$after" "$(git -C "$root/receiver.git" rev-parse refs/heads/main)" 'The real receiver contains exactly the tested Cargo workspace commit'
+        assert_file_exists "$root/received-updates" 'The real receiver hook accepted the host-tested commit and tree'
+    fi
+    [[ "$TF_ASSERTIONS_FAILED" -eq "$failures_before" ]]
+}
+
+test_dep_transaction_native_cargo_workspaces() {
+    local mode failures=0
+    if ! command -v cargo >/dev/null || ! command -v cargo-outdated >/dev/null || ! command -v rustc >/dev/null || ! python3 -I -c 'import tomllib' 2>/dev/null; then
+        skip_test 'Native shared Cargo transactions require Cargo, cargo-outdated and Python 3.11+'
+        return
+    fi
+    for mode in cargo-workspace-success cargo-workspace-no-push cargo-workspace-sibling-failure cargo-workspace-other-root \
+        cargo-workspace-member-identity cargo-workspace-source cargo-workspace-independent-resolution; do
+        tx_native_cargo_workspace_case "$mode" || ((failures+=1))
+    done
+    [[ "$failures" -eq 0 ]]
+}
+
 test_dep_transaction_native_go_workspaces() {
     local mode failures=0 TX_GO_BUILD_CACHE
     if ! go version 2>/dev/null | grep -q '^go version go1\.' || ! command -v python3 >/dev/null; then
@@ -2878,6 +2996,7 @@ if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
         run_test test_dep_transaction_native_maven
         run_test test_dep_evidence_native_go_checksums
         run_test test_dep_transaction_native_go_workspaces
+        run_test test_dep_transaction_native_cargo_workspaces
         run_test test_dep_transaction_native_npm_workspaces
         run_test test_dep_transaction_native_yarn
         run_test test_dep_transaction_native_pip

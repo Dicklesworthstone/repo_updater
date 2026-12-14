@@ -3342,14 +3342,23 @@ with plugins and scripts disabled, so an inherited `COMPOSER` override or stale
 development requirements are included; indirect-only updates do not start an
 agent transaction.
 
-Cargo discovery includes direct dependencies across workspace members. Each
-emitted update retains its `crate_name`, `compat`, `kind`, and `platform` in JSON;
-the same dependency in two members counts as two update records. Transitive
+Cargo discovery includes direct dependencies across workspace members. Individual
+declarations retain their `crate_name`, `compat`, `kind`, and `platform` in JSON.
+A shared root `[workspace.dependencies]` requirement produces one coordinated
+update with a `workspace_key` and a complete `workspace_members` inventory.
+The tracked TOML declarations and native locked metadata identify every member,
+alias, dependency kind, and platform that inherits that requirement, including
+consumers that `cargo-outdated` combines into one report. Both its ordinary
+`dependencies` and newer `workspace_dependencies` output are accepted. Independent
+declarations of the same package remain separate update records.
+
+Shared requirement updates require Python 3.11 or newer and a complete native
+binding. Inactive optional consumers, ambiguous declarations, conflicting
+reports, and incomplete workspace inventories fail explicitly. Transitive
 dependencies are outside this manifest-update preview. Cargo's `---` and
 `Removed` latest-version status markers require manual review and fail the scan
-rather than entering an update session as versions. This adapter preserves the
-records cargo-outdated emits; it cannot recover distinctions that tool omits or
-independently establish that its successful output lists every expected member.
+rather than entering an update session as versions. Nonshared records preserve
+the individual dependency distinctions emitted by `cargo-outdated`.
 
 Automatic Rust test detection selects `cargo test --workspace`, so a root
 package or a restricted `workspace.default-members` list does not silently omit
@@ -3526,7 +3535,7 @@ Discovery support and automatic update verification are separate contracts:
 | npm | A root project or workspace with tracked manifests, configuration and one shared v2/v3 root lock. A root `npm-shrinkwrap.json` takes precedence over `package-lock.json`; any inactive lockfile stays unchanged. Workspace filesystem and lock inventories must agree. Only the selected importer's manifest and root lock may change, preserving all other direct resolutions and internal workspace identities. Native lock validation, physical installed package metadata and host tests must agree on the requested name and version. Competing managers, nested locks, aliases and external linked dependencies are unsupported. |
 | pnpm | A root project or workspace with tracked manifests, configuration and one shared root lockfile. Only the target importer's manifest and the root lock may change. All other direct importer resolutions must remain unchanged. Standard isolated and hoisted installation layouts are supported; separate or branch lockfiles, custom module/lock directories, aliases and linked target dependencies are refused. |
 | Yarn Classic | One standalone project with a tracked manifest, v1 lockfile and root configuration. The native offline resolver, frozen installation and physical installed package metadata must agree. The target keeps its package identity and registry origin; every other direct lock entry stays unchanged. Grouped selectors retain resolutions still needed by transitive dependencies. Workspaces, modern Yarn, PnP, aliases, linked direct dependencies and custom installation routing are unsupported. |
-| Cargo | One direct registry dependency identified by its workspace member, kind and platform, resolved by `cargo metadata --locked --offline`. With Python 3.11 or newer, the selected member's explicit version requirement and `Cargo.lock` may change, including major-version updates; all other manifest settings and direct resolutions stay unchanged. Renamed dependencies and normal, development, build and target-specific declarations are supported. Shared workspace requirements, declarations the TOML reader cannot bind, and environments without `tomllib` retain lockfile-only support. The required resolution must already be available to the offline reader. |
+| Cargo | One direct registry declaration or one shared root workspace requirement, resolved by `cargo metadata --locked --offline`. With Python 3.11 or newer, only that declaration's version requirement and `Cargo.lock` may change, including major-version updates. A shared update binds every inheriting member, alias, kind and platform to the requested version; independent declarations of the same package keep their own resolutions. All other manifest settings and direct resolutions stay unchanged. Nonshared declarations the TOML reader cannot bind, and environments without `tomllib`, retain lockfile-only support. The required resolution must already be available to the offline reader. |
 | Go | A root module with tracked `go.mod` and `go.sum`, or a tracked root `go.work` whose members are all owned by this repository. The native graph and target archive/module checksums must agree; every direct workspace owner must declare the requested version. Other direct requirements, module identities and workspace configuration stay unchanged. Replacements, vendoring and external workspace inputs require manual handling. |
 | Composer | One direct locked package with native manifest/lock validation and the standard `vendor` layout. Installed package metadata must agree with the requested package and locked version. |
 | pip | Tracked root `requirements.txt` with direct pins in requirements or local constraints, or standalone `pyproject.toml` with exact static project pins. Only the selected package's exact pins can change, preserving other declarations, ranges and file content. A fresh owned virtual environment, native pip installation report, archive hashes, installed distribution metadata and dependency checks verify the requested package and its resolved dependencies. |
@@ -3539,7 +3548,8 @@ native selected version to advance; its checksum files need not change.
 Necessary transitive lock changes are recorded but do not inflate the
 count of requested updates. Changes to source files, test commands, file types
 or unsupported manifest layouts are refused. A Cargo update that must advance
-another direct member/kind/platform edge is also refused.
+a direct edge outside the selected declaration or validated shared workspace
+group is also refused.
 
 RU runs `npm ci`, `pnpm install --frozen-lockfile` or
 `yarn install --frozen-lockfile` with lifecycle scripts

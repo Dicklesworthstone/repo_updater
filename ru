@@ -2410,6 +2410,174 @@ except (KeyError, TypeError, ValueError, OSError) as error:
 ' "$repo"
 }
 
+# Bind one root Cargo workspace key to every native inherited consumer. The
+# empty request form supplies discovery with exactly the same complete binding.
+dep_update_cargo_workspace_state() {
+    local repo="$1" native="$2" manifests="$3" request="${4:-null}"
+    printf '%s\n' "$native" "$manifests" "$request" | python3 -I -c '
+import copy
+import datetime
+import json
+from pathlib import Path
+import sys
+import tomllib
+
+def canonical(value):
+    if isinstance(value, dict):
+        return ["table", [[key, canonical(item)] for key, item in sorted(value.items())]]
+    if isinstance(value, list):
+        return ["array", [canonical(item) for item in value]]
+    if isinstance(value, bool):
+        return ["bool", value]
+    if isinstance(value, int):
+        return ["integer", str(value)]
+    if isinstance(value, float):
+        return ["float", value.hex()]
+    if isinstance(value, (datetime.datetime, datetime.date, datetime.time)):
+        return [type(value).__name__, value.isoformat()]
+    if isinstance(value, str):
+        return ["string", value]
+    raise ValueError("Unsupported TOML value")
+
+def member_order(member):
+    return (member["crate_name"], member["key"], member["kind"] or "normal", member["platform"] or "")
+
+try:
+    native, hashes, request = [json.loads(line) for line in sys.stdin if line.strip()]
+    root = Path(sys.argv[1])
+    if native["version"] != 1 or Path(native["workspace_root"]).resolve() != root:
+        raise ValueError("Cargo workspace must belong to the repository root")
+    packages = {package["id"]: package for package in native["packages"]}
+    nodes = {node["id"]: node for node in native["resolve"]["nodes"]}
+    members = [packages[identity] for identity in native["workspace_members"]]
+    if len({member["name"] for member in members}) != len(members):
+        raise ValueError("Cargo workspace member names must be unique")
+
+    def read_manifest(path):
+        path = Path(path)
+        relative = path.relative_to(root).as_posix()
+        if relative not in hashes or path.resolve() != path:
+            raise ValueError("Cargo workspace manifests must be tracked local files")
+        with path.open("rb") as source:
+            return relative, tomllib.load(source)
+
+    _, document = read_manifest(root / "Cargo.toml")
+    declarations = document.get("workspace", {}).get("dependencies", {})
+    if not isinstance(declarations, dict):
+        raise ValueError("Invalid workspace dependency table")
+    groups = {}
+    for key, declaration in declarations.items():
+        if isinstance(declaration, str):
+            declaration = {"version": declaration}
+        if not isinstance(declaration, dict):
+            raise ValueError("Invalid workspace dependency declaration")
+        groups[key] = {"workspace_key": key, "name": declaration.get("package", key),
+                       "declaration": declaration, "workspace_members": [], "dependency_keys": [],
+                       "bindable": True, "supported": True, "reason": ""}
+    edges = {}
+    for member in members:
+        relative, manifest = read_manifest(member["manifest_path"])
+        member_edges = {}
+        for dependency in member["dependencies"]:
+            alias = dependency.get("rename") or dependency["name"]
+            kind, platform = dependency["kind"], dependency["target"]
+            key = json.dumps([member["name"], dependency["name"], alias, kind or "normal", platform or ""],
+                             ensure_ascii=False, separators=(",", ":"))
+            if key in edges or (alias, kind, platform) in member_edges:
+                raise ValueError("Cargo metadata contains duplicate direct edges")
+            identities = {edge["pkg"] for edge in nodes[member["id"]]["deps"]
+                          if edge["name"] == alias.replace("-", "_") and
+                          any(item["kind"] == kind and item["target"] == platform for item in edge["dep_kinds"])}
+            resolved = [{"name": package["name"], "version": package["version"], "source": package["source"]}
+                        for package in native["packages"] if package["id"] in identities]
+            descriptor = {"crate_name": member["name"], "manifest_path": relative,
+                          "key": alias, "kind": kind, "platform": platform}
+            edges[key] = {"dependency_key": key, "member": descriptor,
+                          "requirement": dependency, "resolved": resolved}
+            member_edges[(alias, kind, platform)] = key
+        scopes = [(None, manifest)] + list(manifest.get("target", {}).items())
+        for platform, scope in scopes:
+            for table, kind in [("dependencies", None), ("dev-dependencies", "dev"),
+                                ("dev_dependencies", "dev"), ("build-dependencies", "build"),
+                                ("build_dependencies", "build")]:
+                for alias, declaration in scope.get(table, {}).items():
+                    if not isinstance(declaration, dict) or declaration.get("workspace") is not True:
+                        continue
+                    if alias not in groups:
+                        raise ValueError("Inherited dependency has no root workspace declaration")
+                    group = groups[alias]
+                    descriptor = {"crate_name": member["name"], "manifest_path": relative,
+                                  "key": alias, "kind": kind, "platform": platform}
+                    if descriptor in group["workspace_members"]:
+                        raise ValueError("Inherited declaration has ambiguous dependency tables")
+                    group["workspace_members"].append(descriptor)
+                    key = member_edges.get((alias, kind, platform))
+                    if key is None:
+                        group.update(bindable=False, supported=False,
+                                     reason="Native Cargo scope cannot bind every inherited TOML declaration")
+                        continue
+                    if edges[key]["requirement"]["name"] != group["name"]:
+                        raise ValueError("Inherited package identity differs from Cargo metadata")
+                    group["dependency_keys"].append(key)
+    for key, group in groups.items():
+        group["workspace_members"].sort(key=member_order)
+        group["dependency_keys"].sort()
+        selected = [edges[identity] for identity in group["dependency_keys"]]
+        declaration = group.pop("declaration")
+        if not group["workspace_members"]:
+            group.update(supported=False, reason="Workspace requirement has no direct consumers")
+        if not isinstance(declaration.get("version"), str) or not declaration["version"].strip():
+            group.update(supported=False, reason="Workspace requirement needs an explicit version")
+        requirements, resolutions, sources = set(), set(), set()
+        for edge in selected:
+            dependency, resolved = edge["requirement"], edge["resolved"]
+            source = dependency["source"]
+            if not isinstance(source, str) or not source.startswith("registry+") or len(resolved) != 1 or \
+                    resolved[0]["source"] != source or resolved[0]["name"] != group["name"]:
+                group.update(supported=False, reason="Every inherited consumer needs one active registry resolution")
+                continue
+            requirements.add(dependency["req"])
+            resolutions.add(resolved[0]["version"])
+            sources.add(source)
+        if len(requirements) != 1 or len(resolutions) != 1 or len(sources) != 1:
+            group.update(supported=False, reason="Inherited consumers must share one requirement, source and resolved version")
+        if group["supported"]:
+            group.update(workspace=True, dependency_scope="cargo-workspace", manifest_path="Cargo.toml",
+                         files=["Cargo.toml", "Cargo.lock"], actual_version=next(iter(resolutions)),
+                         target_requirements={"cargo": next(iter(requirements))}, target_source=next(iter(sources)))
+            if request is not None and request.get("workspace_key") == key:
+                stable_document = copy.deepcopy(document)
+                stable_document["workspace"]["dependencies"][key] = {
+                    field: value for field, value in declaration.items() if field != "version"}
+                group["stable_manifest"] = {
+                    "manifests": {path: digest for path, digest in hashes.items() if path != "Cargo.toml"},
+                    "selected_manifest": canonical(stable_document)}
+    if request is None:
+        result = {"members": sorted(member["name"] for member in members), "groups": groups, "edges": edges}
+    else:
+        if request.get("workspace") is not True:
+            raise ValueError("Shared manifest changes require an explicit workspace request")
+        group = groups.get(request.get("workspace_key"))
+        if group is None or not group["supported"] or group["name"] != request["name"]:
+            raise ValueError("Selected workspace requirement cannot bind every inherited consumer")
+        if request.get("workspace_members") != group["workspace_members"]:
+            raise ValueError("Workspace request must identify every inherited member, kind and platform")
+        kind = {None: None, "Normal": None, "Development": "dev", "Build": "build"}[request.get("kind")]
+        representative = [edge for edge in group["dependency_keys"] if
+                          edges[edge]["member"]["crate_name"] == request.get("crate_name") and
+                          edges[edge]["member"]["kind"] == kind and
+                          edges[edge]["member"]["platform"] == request.get("platform")]
+        if len(representative) != 1:
+            raise ValueError("Workspace representative must identify one inherited edge")
+        result = {field: value for field, value in group.items() if field not in ("bindable", "supported", "reason")}
+        result["dependency_key"] = representative[0]
+    print(json.dumps(result, allow_nan=False, ensure_ascii=False, separators=(",", ":")))
+except (KeyError, TypeError, ValueError, OSError) as error:
+    print("Cannot bind Cargo workspace requirement: " + str(error), file=sys.stderr)
+    sys.exit(3)
+' "$repo"
+}
+
 # Bind one selected workspace module to every direct owner and its native graph.
 dep_update_go_workspace_state() {
     local inputs="$1" modules="$2" sums="$3" request="$4"
@@ -2734,7 +2902,8 @@ dep_update_snapshot() {
                     {key:([$member.name,$dep.name,($dep.rename // $dep.name),($dep.kind // "normal"),($dep.target // "")] | tojson),
                      member:$member.name,manifest_path:$member.manifest_path,dependency:$dep,resolved:$resolved}] as $edges |
                 [$edges[] | select(.member == $request.crate_name and .dependency.name == $request.name and
-                    .dependency.kind == kind($request.kind) and .dependency.target == $request.platform)] as $target |
+                    .dependency.kind == kind($request.kind) and .dependency.target == $request.platform and
+                    ($request.workspace != true or (.dependency.rename // .dependency.name) == $request.workspace_key))] as $target |
                 if ($target | length) != 1 or ($target[0].resolved | length) != 1 or
                     ($target[0].dependency.source | type) != "string" or ($target[0].dependency.source | startswith("registry+") | not) or
                     $target[0].resolved[0].source != $target[0].dependency.source or
@@ -2765,7 +2934,17 @@ dep_update_snapshot() {
             # the dependency graph. If the parser cannot bind the declaration
             # (for example a normalized cfg expression), retain lock-only
             # behavior with every manifest still protected by its full hash.
-            if command -v python3 >/dev/null 2>&1 && python3 -I -c 'import tomllib' 2>/dev/null &&
+            if run_with_input "$request" jq -e '.workspace == true' >/dev/null; then
+                if ! command -v python3 >/dev/null 2>&1 || ! python3 -I -c 'import tomllib' 2>/dev/null ||
+                   ! cargo_manifest_state=$(dep_update_cargo_workspace_state "$repo" "$native" "$manifests" "$request"); then
+                    _dep_update_evidence_error cargo "$name" unsupported_update "Cargo workspace request must bind every inherited consumer of one tracked root requirement"
+                    return 3
+                fi
+                manifest_path='Cargo.toml'
+                files='["Cargo.toml","Cargo.lock"]'
+                state=$(printf '%s\n' "$state" "$cargo_manifest_state" | jq -cn 'input as $state | $state + input') || return 3
+                initial_hashes=$(printf '%s\n' "$initial_hashes" "$manifests" | jq -cn 'input as $initial | $initial + input') || return 3
+            elif command -v python3 >/dev/null 2>&1 && python3 -I -c 'import tomllib' 2>/dev/null &&
                cargo_manifest_state=$(dep_update_cargo_manifest_state "$repo" "$state" "$manifests"); then
                 manifest_path=$(run_with_input "$cargo_manifest_state" jq -er '.manifest_path') || return 3
                 files=$(run_with_input "$cargo_manifest_state" jq -ce '.files') || return 3
@@ -2861,6 +3040,50 @@ dep_update_verify() {
             $x.files == ["pom.xml"] and $x.version_evidence == "maven-resolver-artifacts" and
             ($x.resolution.artifacts | type == "object" and length > 0) and
             all($x.resolution.artifacts[]; (.sha256 | type == "string" and test("^[0-9a-f]{64}$")));
+        def cargo_members($members): $members | sort_by([.crate_name,.manifest_path,.key,(.kind // "normal"),(.platform // "")]);
+        def cargo_keys($members): [$members[] |
+            [.crate_name,$dep.name,.key,(.kind // "normal"),(.platform // "")] | tojson] | sort;
+        def cargo_workspace($x):
+            if $dep.manager != "cargo" or $x.dependency_scope != "cargo-workspace" then false else
+                $dep.workspace == true and $x.workspace == true and
+                ($dep.workspace_key | type == "string" and length > 0) and $x.workspace_key == $dep.workspace_key and
+                $x.manifest_path == "Cargo.toml" and $x.lockfile_path == "Cargo.lock" and
+                $x.files == ["Cargo.toml","Cargo.lock"] and
+                ($x.target_source | type == "string" and startswith("registry+")) and
+                ($x.target_requirements | keys) == ["cargo"] and
+                ($x.target_requirements.cargo | type == "string" and length > 0) and
+                ($dep.workspace_members | type == "array" and length > 0) and
+                ($x.workspace_members | type == "array" and length > 0) and
+                cargo_members($x.workspace_members) == cargo_members($dep.workspace_members) and
+                all($x.workspace_members[];
+                    type == "object" and (.crate_name | type == "string" and length > 0) and
+                    (.manifest_path | type == "string" and length > 0) and .key == $dep.workspace_key and
+                    (.kind == null or .kind == "dev" or .kind == "build") and
+                    (.platform == null or (.platform | type == "string" and length > 0))) and
+                ($x.dependency_keys | type == "array" and length > 0) and
+                ($x.dependency_keys | sort) == cargo_keys($x.workspace_members) and
+                ($x.dependency_keys | unique | length) == ($x.workspace_members | length) and
+                $x.dependency_key == ([$dep.crate_name,$dep.name,$dep.workspace_key,
+                    (if $dep.kind == null or $dep.kind == "Normal" then "normal"
+                     elif $dep.kind == "Development" then "dev" elif $dep.kind == "Build" then "build"
+                     else "unsupported" end),($dep.platform // "")] | tojson) and
+                ($x.dependency_keys | index($x.dependency_key)) != null and
+                all($x.workspace_members[]; . as $member |
+                    ([$member.crate_name,$dep.name,$member.key,($member.kind // "normal"),($member.platform // "")] | tojson) as $key |
+                    $x.direct_versions[$key] as $edge |
+                    $edge.requirement.name == $dep.name and
+                    ($edge.requirement.rename // $edge.requirement.name) == $member.key and
+                    $edge.requirement.kind == $member.kind and $edge.requirement.target == $member.platform and
+                    $edge.requirement.source == $x.target_source and
+                    $edge.requirement.req == $x.target_requirements.cargo and
+                    ($edge.resolved | type == "array" and length == 1) and
+                    $edge.resolved[0].name == $dep.name and $edge.resolved[0].source == $x.target_source and
+                    $edge.resolved[0].version == $x.actual_version)
+            end;
+        def other_direct($x):
+            if cargo_workspace($x) then $x.direct_versions |
+                with_entries(select(.key as $key | ($x.dependency_keys | index($key)) == null))
+            else $x.direct_versions | del(.[$x.dependency_key]) end;
         def go_graph($x): $dep.manager == "go" and
             $x.transitive_lock == false and $x.version_evidence == "go-mvs-checksums" and
             (if $x.dependency_scope == "go-workspace" then
@@ -2884,6 +3107,8 @@ dep_update_verify() {
             (if $dep.manager == "pip" then direct_pins($x) elif $dep.manager == "maven" then maven_graph($x)
              elif $dep.manager == "go" then go_graph($x) else
                 ($x.lockfile_path | type) == "string" and ($x.file_hashes[$x.lockfile_path] | type) == "string" end) and
+            (if $dep.manager == "cargo" and ($dep.workspace == true or $x.workspace == true or $x.dependency_scope == "cargo-workspace")
+             then cargo_workspace($x) else true end) and
             ($x.files | type) == "array" and ($x.direct_versions | type) == "object" and
             ($x.target_requirements | type) == "object" and ($x.dependency_key | type) == "string";
         if ($previous|length) != 1 or ($candidate|length) != 1 then error("Expected one snapshot per input") else . end |
@@ -2897,7 +3122,7 @@ dep_update_verify() {
         then result("unverified";"invalid_snapshot";"Snapshots must describe the same dependency and supported scope")
         elif $before.stable_manifest != $after.stable_manifest or ($before.target_requirements | keys) != ($after.target_requirements | keys) or
             $before.lock_metadata != $after.lock_metadata or $before.target_source != $after.target_source or
-            ($before.direct_versions | del(.[$before.dependency_key])) != ($after.direct_versions | del(.[$after.dependency_key]))
+            other_direct($before) != other_direct($after)
         then result("failed";"unexpected_dependency_change";"Another direct dependency, manifest setting or identity changed")
         elif $dep.manager == "bundler" and ($before.native_target == null or $before.native_target != $after.resolution.entry)
         then result("failed";"native_resolution_mismatch";"Gemfile.lock differs from the independently resolved native lock")
@@ -2940,7 +3165,10 @@ dep_update_verify() {
         else result("success";null;null) + {manifest_changed:($before.file_hashes[$before.manifest_path] != $after.file_hashes[$after.manifest_path]),
             lockfile_changed:true,before_files:$before.file_hashes,after_files:$after.file_hashes,
             requirements_before:$before.target_requirements,requirements_after:$after.target_requirements,
-            resolution_before:$before.resolution,resolution_after:$after.resolution} end
+            resolution_before:$before.resolution,resolution_after:$after.resolution} +
+            (if cargo_workspace($after) then {dependency_scope:"cargo-workspace",workspace:true,
+                workspace_key:$after.workspace_key,workspace_members:$after.workspace_members,dependency_keys:$after.dependency_keys}
+             else {} end) end
     ') || { _dep_update_evidence_error "" "" invalid_snapshot "Dependency snapshots must be single well-formed JSON objects"; return 3; }
     printf '%s\n' "$result"
     printf '%s\n' "$result" | jq -e '.status == "success"' >/dev/null
@@ -5070,6 +5298,133 @@ except (OSError, ValueError, ET.ParseError) as error:
     esac
 }
 
+# cargo-outdated deduplicates kinds by package name. One consistent observation
+# per owning member is required; the native graph supplies every omitted scope.
+_dep_scan_cargo_workspace_rows() {
+    printf '%s\n' "$1" "$2" "$3" | python3 -I -c '
+import json
+import sys
+
+try:
+    inventory, reports, rows = [json.loads(line) for line in sys.stdin if line.strip()]
+    if sorted(report["crate_name"] for report in reports) != inventory["members"]:
+        raise ValueError("Cargo report must include every workspace member exactly once")
+    groups, edges = inventory["groups"], inventory["edges"]
+    owners = {edge: key for key, group in groups.items() for edge in group["dependency_keys"]}
+    observations, result = {}, []
+    kinds = {None: None, "Normal": None, "Development": "dev", "Build": "build"}
+    for row in rows:
+        candidates = [edge for edge in edges.values() if
+                      edge["member"]["crate_name"] == row["crate_name"] and
+                      edge["requirement"]["name"] == row["name"] and
+                      edge["member"]["kind"] == kinds[row["kind"]] and
+                      edge["member"]["platform"] == row["platform"]]
+        if not candidates or any(len(edge["resolved"]) != 1 or
+                                 edge["resolved"][0]["version"] != row["current"] for edge in candidates):
+            raise ValueError("Cargo report does not match the installed direct dependency resolution")
+        shared = {owners[edge["dependency_key"]] for edge in candidates if edge["dependency_key"] in owners}
+        if not shared:
+            result.append(row)
+            continue
+        if len({edge["requirement"]["source"] for edge in candidates}) != 1 or any(
+                edge["resolved"][0]["source"] != edge["requirement"]["source"] for edge in candidates):
+            raise ValueError("Cargo report cannot distinguish shared declarations from different sources")
+        if any(edge["dependency_key"] not in owners for edge in candidates):
+            raise ValueError("Cargo report cannot distinguish independent and shared declarations")
+        if any(not groups[key]["bindable"] for key in shared):
+            # Preserve legacy lock-only requests for normalized TOML scopes.
+            result.append(row)
+            continue
+        for key in shared:
+            if not groups[key]["supported"]:
+                raise ValueError(groups[key]["reason"])
+            observations.setdefault(key, []).append(row)
+    for key, observed in sorted(observations.items()):
+        group = groups[key]
+        expected = {member["crate_name"] for member in group["workspace_members"]}
+        if {row["crate_name"] for row in observed} != expected:
+            raise ValueError("Cargo report omitted an inherited workspace owner")
+        if len({row["latest"] for row in observed}) != 1 or \
+                {row["current"] for row in observed} != {group["actual_version"]}:
+            raise ValueError("Inherited Cargo reports disagree on current or requested versions")
+        first = group["workspace_members"][0]
+        row = dict(observed[0], workspace=True, workspace_key=key,
+                   workspace_members=group["workspace_members"], crate_name=first["crate_name"],
+                   kind={None: "Normal", "dev": "Development", "build": "Build"}[first["kind"]],
+                   platform=first["platform"])
+        result.append(row)
+    print(json.dumps(result, separators=(",", ":")))
+except (KeyError, TypeError, ValueError) as error:
+    print("Incomplete Cargo workspace discovery: " + str(error), file=sys.stderr)
+    sys.exit(3)
+'
+}
+
+# Expand collapsed Cargo reports using the complete native shared-owner binding.
+_dep_scan_cargo_workspace() {
+    local repo="$1" output="$2" rows="$3" native inventory manifests='{}' relative hash lock_hash result rc=0
+    if [[ ! -f "$repo/Cargo.toml" ]] || ! command -v python3 >/dev/null 2>&1 ||
+       ! python3 -I -c 'import tomllib' 2>/dev/null; then
+        printf '%s\n' "$rows"
+        return 0
+    fi
+    python3 -I -c 'import pathlib,sys,tomllib
+try:
+    value = tomllib.loads(pathlib.Path(sys.argv[1]).read_text()).get("workspace", {}).get("dependencies", {})
+    sys.exit(0 if isinstance(value, dict) and value else 1)
+except (ValueError, OSError, TypeError, AttributeError):
+    sys.exit(3)
+' "$repo/Cargo.toml" || rc=$?
+    if [[ "$rc" -eq 1 ]]; then
+        printf '%s\n' "$rows"
+        return 0
+    elif [[ "$rc" -ne 0 ]]; then
+        _dep_scan_error cargo unsupported_scan "Cannot read the Cargo workspace dependency table"
+        return 3
+    fi
+    repo=$(cd "$repo" && pwd -P) || return 3
+    if ! _dep_update_evidence_file "$repo" Cargo.lock >/dev/null ||
+       ! lock_hash=$(git -C "$repo" hash-object -- Cargo.lock); then
+        _dep_scan_error cargo unsupported_scan "Shared Cargo discovery requires a tracked Cargo.lock"
+        return 3
+    fi
+    while IFS= read -r -d '' relative; do
+        if ! _dep_update_evidence_file "$repo" "$relative" >/dev/null ||
+           ! hash=$(git -C "$repo" hash-object -- "$relative"); then
+            _dep_scan_error cargo unsupported_scan "Cargo workspace manifests must be tracked local files"
+            return 3
+        fi
+        manifests=$(printf '%s\n' "$manifests" | jq -c --arg path "$relative" --arg hash "$hash" '. + {($path):$hash}') || return 3
+    done < <(git -C "$repo" ls-files -z -- Cargo.toml '*/Cargo.toml')
+    if ! native=$(cd "$repo" && cargo metadata --format-version=1 --locked --offline) ||
+       ! native=$(printf '%s\n' "$native" | jq -cse 'if length==1 and .[0].version==1 then .[0] else error("Invalid native metadata") end'); then
+        _dep_scan_error cargo command_failed "Cargo could not read the locked offline workspace resolution"
+        return 3
+    fi
+    if ! inventory=$(dep_update_cargo_workspace_state "$repo" "$native" "$manifests"); then
+        _dep_scan_error cargo unsupported_scan "Cannot bind the complete Cargo workspace manifest and dependency inventory"
+        return 3
+    fi
+    while IFS= read -r relative; do
+        if ! _dep_update_evidence_file "$repo" "$relative" >/dev/null ||
+           ! hash=$(git -C "$repo" hash-object -- "$relative") ||
+           ! printf '%s\n' "$manifests" | jq -e --arg path "$relative" --arg hash "$hash" '.[$path]==$hash' >/dev/null; then
+            _dep_scan_error cargo validation_mutated_files "Cargo discovery changed a tracked manifest"
+            return 3
+        fi
+    done < <(printf '%s\n' "$manifests" | jq -r 'keys[]')
+    if [[ "$(git -C "$repo" hash-object -- Cargo.lock)" != "$lock_hash" ]]; then
+        _dep_scan_error cargo validation_mutated_files "Cargo discovery changed the tracked lockfile"
+        return 3
+    fi
+    output=$(printf '%s\n' "$output" | jq -cs '.') || return 3
+    if ! result=$(_dep_scan_cargo_workspace_rows "$inventory" "$output" "$rows"); then
+        _dep_scan_error cargo invalid_output "Cargo reports could not establish a complete consistent shared dependency update"
+        return 3
+    fi
+    printf '%s\n' "$result"
+}
+
 # Internal function to check outdated deps for a specific manager.
 # Usage: _check_outdated_for_manager <repo_path> <manager>
 _check_outdated_for_manager() {
@@ -5143,9 +5498,10 @@ _check_outdated_for_manager() {
                 def cargo_version:
                 type == "string" and test("\\A(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)(?:-((?:0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)(?:\\.(?:0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*))*))?(?:\\+([0-9A-Za-z-]+(?:\\.[0-9A-Za-z-]+)*))?\\z");
                 if length > 0 and all(.[]; type == "object" and .error == null
-                    and (.crate_name | cargo_name) and (.dependencies | type == "array"))
+                    and (.crate_name | cargo_name) and (.dependencies | type == "array")
+                    and (.workspace_dependencies == null or (.workspace_dependencies | type == "array")))
                     and ((map(.crate_name) | unique | length) == length)
-                then [.[] | .crate_name as $crate_name | .dependencies[] |
+                then [.[] | .crate_name as $crate_name | (.dependencies + (.workspace_dependencies // []))[] |
                     if type == "object" and (.name | cargo_name)
                         and (.project | cargo_version) and (.latest | cargo_version)
                         and (.compat == "---" or .compat == "Removed" or (.compat | cargo_version))
@@ -5250,6 +5606,12 @@ _check_outdated_for_manager() {
     '); then
         _dep_scan_error "$manager" invalid_output "$tool returned invalid or incomplete dependency data"
         return 3
+    fi
+    if [[ "$manager" == cargo ]]; then
+        if ! json_array=$(_dep_scan_cargo_workspace "$repo_path" "$output" "$json_array"); then
+            printf '%s\n' "$json_array"
+            return 3
+        fi
     fi
     printf '%s\n' "$json_array" | jq -ce --arg manager "$manager" \
         '{manager:$manager,status:"ok",outdated:.}'
@@ -8636,6 +8998,8 @@ dep_update_transactions_work() {
                 prompt+=$'\nFor Bundler, keep Gemfile unchanged. Run bundle lock --conservative --update NAME with the requested gem name. Preserve every other locked gem and dependency.'
             elif run_with_input "$request" jq -e '.manager == "maven"' >/dev/null; then
                 prompt+=$'\nFor Maven, change only the selected direct dependency version or its uniquely used local property or dependency-management binding. Preserve every other POM setting, repository, plugin and direct dependency. Do not create a lockfile; ru independently resolves and verifies the requested artifact graph.'
+            elif run_with_input "$request" jq -e '.manager == "cargo" and .workspace == true' >/dev/null; then
+                prompt+=$'\nFor this Cargo workspace, change only the version requirement at the selected workspace_key in root Cargo.toml workspace.dependencies and the necessary Cargo.lock entries. Keep every member manifest and all other root settings unchanged. The workspace_members list identifies all inheriting members, aliases, dependency kinds and platforms that must resolve the requested version together. Preserve independent declarations and other workspace keys, including aliases of the same package, at their existing resolutions. Use native Cargo resolution and run the required tests across all workspace members.'
             elif run_with_input "$request" jq -e '.manager == "go" and .workspace == true' >/dev/null; then
                 prompt+=$'\nFor this Go workspace, update the selected dependency to the requested version in every direct owner listed in projects. Preserve go.work byte-for-byte, every module identity, all other direct requirements and all source files. Retain checksums for the resolved module archive and go.mod in the member go.sum files or go.work.sum. Run the required tests across all workspace members.'
             fi

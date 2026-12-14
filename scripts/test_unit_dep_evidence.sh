@@ -360,6 +360,266 @@ evidence_cargo_requirement_fixture() {
     evidence_git_init "$repo"
 }
 
+# Native shared Cargo fixture helpers. Imported by discovery and transaction tests.
+evidence_cargo_shared_crate() {
+    local repo="$1" name="$2" version="$3"
+    mkdir -p "$repo/vendor/$name-$version/src" || return 1
+    printf '[package]\nname = "%s"\nversion = "%s"\nedition = "2021"\n[features]\nbase = []\nextra = []\nbuild = []\n' "$name" "$version" > "$repo/vendor/$name-$version/Cargo.toml"
+    printf 'pub fn version() -> &\x27static str { "%s" }\n' "$version" > "$repo/vendor/$name-$version/src/lib.rs"
+    printf '%s\n' '#[cfg(feature = "base")] pub fn base() -> bool { true }' '#[cfg(feature = "extra")] pub fn extra() -> bool { true }' '#[cfg(feature = "build")] pub fn build_feature() -> bool { true }' >> "$repo/vendor/$name-$version/src/lib.rs"
+    printf '%s\n' '{"files":{},"package":null}' > "$repo/vendor/$name-$version/.cargo-checksum.json"
+}
+
+evidence_cargo_shared_manifest() {
+    local repo="$1" layout="$2" version="$3" variation="${4:-}" stable='=1.0.0' features='["base"]' source='' metadata=retained root_name=workspace-root
+    [[ "$variation" != other-root ]] || stable='^1.0.0'
+    [[ "$variation" != features ]] || features='["base", "extra"]'
+    [[ "$variation" != source ]] || source=", path = \"vendor/alpha-$version\""
+    [[ "$variation" != metadata ]] || metadata=changed
+    [[ "$variation" != root-identity ]] || root_name=changed-root
+    {
+        printf '[workspace]\nresolver = "2"\nmembers = ["a", "b", "independent"]\n'
+        printf '[workspace.dependencies]\nshared = { package = "alpha", version = "=%s", default-features = false, features = %s%s }\n' "$version" "$features" "$source"
+        printf 'stable = { package = "beta", version = "%s" }\n' "$stable"
+        printf '[workspace.metadata.ru]\nretained = "%s"\n' "$metadata"
+        if [[ "$layout" == rooted ]]; then
+            printf '[package]\nname = "%s"\nversion = "0.1.0"\nedition = "2021"\n[dependencies]\nshared.workspace = true\nstable.workspace = true\n' "$root_name"
+        fi
+    } > "$repo/Cargo.toml"
+}
+
+evidence_cargo_shared_files() {
+    local repo="$1" layout="${2:-virtual}" member name version code_path
+    mkdir -p "$repo/.cargo" "$repo/a/src" "$repo/b/src" "$repo/independent/src" || return 1
+    # cargo-outdated evaluates copied manifests, so its vendored source is absolute.
+    printf '[source.crates-io]\nreplace-with = "vendored-sources"\n[source.vendored-sources]\ndirectory = "%s/vendor"\n' "$repo" > "$repo/.cargo/config.toml"
+    printf '/target/\n' > "$repo/.gitignore"
+    for version in 0.9.0 1.0.0 2.0.0; do
+        evidence_cargo_shared_crate "$repo" alpha "$version" || return 1
+    done
+    evidence_cargo_shared_crate "$repo" beta 1.0.0 || return 1
+    printf '[package]\nname = "a"\nversion = "0.1.0"\nedition = "2021"\n[dependencies]\nshared.workspace = true\nstable.workspace = true\n' > "$repo/a/Cargo.toml"
+    printf '[package]\nname = "b"\nversion = "0.1.0"\nedition = "2021"\n[dependencies]\nstable.workspace = true\n[dev-dependencies]\nshared = { workspace = true, features = ["extra"] }\n[build-dependencies]\nshared = { workspace = true, features = ["build"] }\n[target."cfg(unix)".dependencies]\nshared.workspace = true\n' > "$repo/b/Cargo.toml"
+    printf '[package]\nname = "independent"\nversion = "0.1.0"\nedition = "2021"\n[dependencies]\nprivate_alpha = { package = "alpha", version = "^0.9" }\nstable.workspace = true\n' > "$repo/independent/Cargo.toml"
+    for member in a b independent workspace-root; do
+        [[ "$member" != workspace-root || "$layout" == rooted ]] || continue
+        if [[ "$member" == workspace-root ]]; then
+            mkdir -p "$repo/src" || return 1
+            code_path="$repo/src/lib.rs"
+        else
+            code_path="$repo/$member/src/lib.rs"
+        fi
+        if [[ "$member" == independent ]]; then
+            printf 'use private_alpha as selected;\nconst INHERITED: bool = false;\n' > "$code_path"
+        else
+            printf 'use shared as selected;\nconst INHERITED: bool = true;\n' > "$code_path"
+        fi
+        printf 'const MEMBER: &str = "%s";\n' "$member" >> "$code_path"
+        cat >> "$code_path" <<'RUST'
+    #[test]
+    fn workspace_dependency_is_installed_and_tested() {
+        use std::io::Write;
+        use std::process::Command;
+        let expected = if INHERITED {
+            std::env::var("RU_CARGO_EXPECTED").unwrap_or_else(|_| "2.0.0".into())
+        } else { std::env::var("RU_CARGO_INDEPENDENT_EXPECTED").unwrap_or_else(|_| "0.9.0".into()) };
+        assert_eq!(selected::version(), expected);
+        assert_eq!(stable::version(), "1.0.0");
+        if std::env::var("RU_CARGO_RECORD").unwrap_or_default() != "true" { return; }
+        let root = std::env::var("TX_ROOT").expect("transaction evidence root");
+        let started = std::fs::read_to_string(format!("{root}/ntm.state")).unwrap();
+        let stopped = std::fs::read_to_string(format!("{root}/ntm.stopped")).unwrap();
+        assert_eq!(started, stopped, "host tests run after the owned provider stops");
+        let git = |revision| {
+            let output = Command::new("git").args(["rev-parse", revision]).output().unwrap();
+            assert!(output.status.success());
+            String::from_utf8(output.stdout).unwrap().trim().to_string()
+        };
+        let head = git("HEAD");
+        let tree = git("HEAD^{tree}");
+        let mut trace = std::fs::OpenOptions::new().create(true).append(true)
+            .open(format!("{root}/workspace-tests")).unwrap();
+        writeln!(trace, "{MEMBER} {} {head} {tree}", selected::version()).unwrap();
+        assert!(!(MEMBER == "b" && std::env::var("TX_MODE").unwrap_or_default() == "cargo-workspace-sibling-failure"),
+            "a failing sibling must prevent publication");
+        let mut tested = std::fs::OpenOptions::new().create(true).append(true)
+            .open(format!("{root}/tested")).unwrap();
+        writeln!(tested, "{head} {tree}").unwrap();
+    }
+RUST
+        if [[ "$member" == b ]]; then
+            printf '%s\n' '#[test] fn inherited_development_features() { assert!(shared::base()); assert!(shared::extra()); }' >> "$code_path"
+        elif [[ "$member" != independent ]]; then
+            printf '%s\n' '#[test] fn inherited_normal_features() { assert!(shared::base()); }' >> "$code_path"
+        fi
+    done
+    cat > "$repo/b/build.rs" <<'RUST'
+    fn main() {
+        println!("cargo:rerun-if-env-changed=RU_CARGO_EXPECTED");
+        let expected = std::env::var("RU_CARGO_EXPECTED").unwrap_or_else(|_| "2.0.0".into());
+        assert_eq!(shared::version(), expected);
+        assert!(shared::base());
+        assert!(shared::build_feature());
+    }
+RUST
+    evidence_cargo_shared_manifest "$repo" "$layout" 1.0.0
+    (cd "$repo" && cargo generate-lockfile --offline) || return 1
+    # Keep the independent alias locked to 0.9.0 while a native patch update is available.
+    evidence_cargo_shared_crate "$repo" alpha 0.9.1 || return 1
+}
+
+evidence_cargo_shared_secondary_owner() {
+    local repo="$1"
+    printf '\n[workspace.dependencies.private_alpha]\npackage = "alpha"\nversion = "=1.0.0"\n' >> "$repo/Cargo.toml"
+    printf '[package]\nname = "independent"\nversion = "0.1.0"\nedition = "2021"\n[dependencies]\nprivate_alpha.workspace = true\nstable.workspace = true\n' > "$repo/independent/Cargo.toml"
+}
+
+evidence_cargo_shared_request() {
+    local layout="${1:-virtual}"
+    jq -cn --arg layout "$layout" '{manager:"cargo",name:"alpha",current:"1.0.0",latest:"2.0.0",crate_name:"a",kind:"Normal",platform:null,workspace:true,workspace_key:"shared",workspace_members:(
+      [{crate_name:"a",manifest_path:"a/Cargo.toml",key:"shared",kind:null,platform:null},
+       {crate_name:"b",manifest_path:"b/Cargo.toml",key:"shared",kind:"build",platform:null},
+       {crate_name:"b",manifest_path:"b/Cargo.toml",key:"shared",kind:"dev",platform:null},
+       {crate_name:"b",manifest_path:"b/Cargo.toml",key:"shared",kind:null,platform:"cfg(unix)"}] +
+      (if $layout=="rooted" then [{crate_name:"workspace-root",manifest_path:"Cargo.toml",key:"shared",kind:null,platform:null}] else [] end)
+      | sort_by([.crate_name,.key,(.kind//"normal"),(.platform//"")]))}'
+}
+# End native shared Cargo fixture helpers.
+
+test_dep_evidence_cargo_shared_workspaces() {
+    if ! command -v cargo >/dev/null || ! command -v rustc >/dev/null || ! python3 -I -c 'import tomllib' 2>/dev/null; then
+        skip_test 'Native Cargo and Python 3.11+ are required for shared workspace evidence'
+        return 0
+    fi
+    local root repo layout request before after result rc before_head work candidate tests expected
+    local failures_before=$TF_ASSERTIONS_FAILED CARGO_HOME CARGO_TARGET_DIR CARGO_BUILD_JOBS=2 CARGO_NET_OFFLINE=true RU_CARGO_RECORD=false RU_CARGO_INDEPENDENT_EXPECTED
+    root=$(mktemp -d "${TMPDIR:-/tmp}/ru-cargo-shared-evidence.XXXXXX") || return 1
+    export CARGO_HOME CARGO_TARGET_DIR CARGO_BUILD_JOBS CARGO_NET_OFFLINE RU_CARGO_RECORD RU_CARGO_INDEPENDENT_EXPECTED
+    printf 'Retained native shared Cargo evidence fixtures: %s\n' "$root" >&2
+    for layout in virtual rooted split; do
+        repo="$root/$layout"; CARGO_HOME="$root/$layout-home"; CARGO_TARGET_DIR="$root/$layout-build"
+        RU_CARGO_INDEPENDENT_EXPECTED=0.9.0
+        evidence_cargo_shared_files "$repo" "$layout" || return 1
+        if [[ "$layout" == split ]]; then
+            RU_CARGO_INDEPENDENT_EXPECTED=1.0.0
+            evidence_cargo_shared_secondary_owner "$repo" || return 1
+            (cd "$repo" && cargo generate-lockfile --offline) || return 1
+        fi
+        evidence_git_init "$repo" || return 1
+        request=$(evidence_cargo_shared_request "$layout") || return 1
+        before=$(dep_update_snapshot "$repo" "$request") || return 1
+        expected=4; [[ "$layout" != rooted ]] || expected=5
+        evidence_json_assert "$before" '.dependency_scope=="cargo-workspace" and .workspace==true and .workspace_key=="shared" and .files==["Cargo.toml","Cargo.lock"] and .target_requirements=={cargo:"=1.0.0"}' \
+            "$layout binds one tracked root requirement to the shared Cargo scope"
+        assert_equals "$expected" "$(jq '.dependency_keys|length' <<< "$before")" "$layout freezes every inherited member, alias, kind and platform edge"
+        assert_success 'An independent declaration of the same package keeps separate locked-version evidence' \
+            jq -e --arg expected "$RU_CARGO_INDEPENDENT_EXPECTED" '([.direct_versions[] | select(.requirement.rename=="private_alpha") | .resolved[0].version])==[$expected]' <<< "$before"
+        before_head=$(git -C "$repo" rev-parse HEAD) || return 1
+        evidence_cargo_shared_manifest "$repo" "$layout" 2.0.0
+        if [[ "$layout" == split ]]; then
+            evidence_cargo_shared_secondary_owner "$repo" || return 1
+            (cd "$repo" && cargo update --offline) || return 1
+        else
+            (cd "$repo" && cargo update -p alpha@1.0.0 --precise 2.0.0 --offline) || return 1
+        fi
+        after=$(dep_update_snapshot "$repo" "$request") || return 1
+        rc=0; result=$(dep_update_verify "$before" "$after" "$request") || rc=$?
+        assert_equals 0 "$rc" "$layout accepts one native requirement update across every inherited consumer"
+        evidence_json_assert "$result" '.actual_version=="2.0.0" and .manifest_changed and .lockfile_changed and .requirements_before.cargo=="=1.0.0" and .requirements_after.cargo=="=2.0.0"' \
+            'The shared receipt records the real requirement and locked major-version transition'
+        evidence_json_assert "$after" '. as $s | all(.dependency_keys[]; $s.direct_versions[.].resolved | length==1 and .[0].version=="2.0.0")' \
+            'Every bound native consumer resolves the requested package version'
+        assert_success 'A different direct declaration or shared root key cannot move with the selected root key' \
+            jq -e --arg expected "$RU_CARGO_INDEPENDENT_EXPECTED" '([.direct_versions[] | select(.requirement.rename=="private_alpha") | .resolved[0].version])==[$expected]' <<< "$after"
+        assert_equals $'Cargo.lock\nCargo.toml' "$(git -C "$repo" diff --name-only | sort)" 'The coordinated update changes only its root declaration and native lock'
+        git -C "$repo" add Cargo.toml Cargo.lock && git -C "$repo" commit -qm 'Proposed shared Cargo requirement update' || return 1
+        work=$(jq -cn --arg before "$before_head" --arg after "$(git -C "$repo" rev-parse HEAD)" --arg tree "$(git -C "$repo" rev-parse 'HEAD^{tree}')" \
+            '{before_head:$before,after_head:$after,after_tree:$tree,before_ref:"refs/heads/main",after_ref:"refs/heads/main",requested_content:[],requested_content_policy:"edit",requested_tree:null}') || return 1
+        mkdir -p "$root/$layout-verification" "$root/$layout-tests" || return 1
+        candidate=$(prepare_dep_update_candidate "$repo" "$request" "$before" "$work" "$root/$layout-verification") || return 1
+        assert_equals "$before_head" "$(git -C "$repo" rev-parse HEAD^)" 'The retained candidate has exactly the pre-update baseline parent'
+        assert_equals "$(git -C "$repo" rev-parse HEAD)" "$(jq -r '.verified_head' <<< "$candidate")" 'Shared graph evidence identifies the normalized candidate commit'
+        (cd "$repo" && cargo fetch --locked --offline) || return 1
+        result=$(dep_update_verify_installed "$repo" "$request" "$after") || return 1
+        evidence_json_assert "$result" '.installed and .actual_version=="2.0.0"' 'Native materialized Cargo resolution matches the coordinated request'
+        work=$(jq -c --arg head "$(git -C "$repo" rev-parse HEAD)" '.after_head=$head' <<< "$work") || return 1
+        rc=0; tests=$(verify_ai_session_tests "$repo" 'cargo test --workspace --locked --offline' 120 "$root/$layout-tests" "$work") || rc=$?
+        assert_equals 0 "$rc" "$layout compiles and runs every actual workspace member against the retained candidate"
+        evidence_json_assert "$tests" '.status=="success" and .ran and .ok and .work_unchanged and .verified_head!=null' \
+            'The native whole-workspace test receipt binds the exact unchanged commit'
+        printf '%s\n' "$before" > "$root/$layout-before.json"
+        printf '%s\n' "$candidate" > "$root/$layout-candidate.json"
+        printf '%s\n' "$tests" > "$root/$layout-tests.json"
+    done
+    [[ "$TF_ASSERTIONS_FAILED" -eq "$failures_before" ]]
+}
+
+test_dep_evidence_cargo_shared_boundaries() {
+    if ! command -v cargo >/dev/null || ! command -v rustc >/dev/null || ! python3 -I -c 'import tomllib' 2>/dev/null; then
+        skip_test 'Native Cargo and Python 3.11+ are required for shared workspace refusals'
+        return 0
+    fi
+    local root repo variation layout request before after result rc manifest bad_request
+    local failures_before=$TF_ASSERTIONS_FAILED CARGO_HOME CARGO_TARGET_DIR CARGO_BUILD_JOBS=2 CARGO_NET_OFFLINE=true
+    root=$(mktemp -d "${TMPDIR:-/tmp}/ru-cargo-shared-boundaries.XXXXXX") || return 1
+    CARGO_HOME="$root/cargo-home"; CARGO_TARGET_DIR="$root/build"
+    export CARGO_HOME CARGO_TARGET_DIR CARGO_BUILD_JOBS CARGO_NET_OFFLINE
+    printf 'Retained native shared Cargo refusal fixtures: %s\n' "$root" >&2
+    request=$(evidence_cargo_shared_request virtual) || return 1
+    for variation in metadata features other-root root-identity member-bytes member-identity source independent-declaration independent-resolution; do
+        repo="$root/$variation"
+        layout=virtual; [[ "$variation" != root-identity ]] || layout=rooted
+        request=$(evidence_cargo_shared_request "$layout") || return 1
+        evidence_cargo_shared_files "$repo" "$layout" || return 1
+        evidence_git_init "$repo" || return 1
+        before=$(dep_update_snapshot "$repo" "$request") || return 1
+        evidence_cargo_shared_manifest "$repo" "$layout" 2.0.0 "$variation"
+        case "$variation" in
+            member-bytes) printf '\n# Unrelated member text remains protected\n' >> "$repo/b/Cargo.toml" ;;
+            member-identity)
+                manifest=$(cat "$repo/b/Cargo.toml") || return 1
+                printf '%s\n' "${manifest/name = \"b\"/name = \"changed-b\"}" > "$repo/b/Cargo.toml" ;;
+            independent-declaration)
+                manifest=$(cat "$repo/independent/Cargo.toml") || return 1
+                printf '%s\n' "${manifest/\"^0.9\"/\"=0.9.0\"}" > "$repo/independent/Cargo.toml" ;;
+        esac
+        (cd "$repo" && cargo update -p alpha@1.0.0 --precise 2.0.0 --offline) || return 1
+        if [[ "$variation" == independent-resolution ]]; then
+            (cd "$repo" && cargo update -p alpha@0.9.0 --precise 0.9.1 --offline) || return 1
+        fi
+        rc=0; after=$(dep_update_snapshot "$repo" "$request") || rc=$?
+        if [[ "$rc" -eq 0 ]]; then
+            result=$(dep_update_verify "$before" "$after" "$request") || rc=$?
+        else
+            result=$after
+        fi
+        assert_not_equals 0 "$rc" "$variation cannot accompany an otherwise valid shared requirement update"
+        evidence_json_assert "$result" '(.status=="failed" and .error_code=="unexpected_dependency_change") or (.status=="unverified" and .error_code=="unsupported_update")' \
+            "$variation retains an explicit scope or unrelated-change refusal"
+        printf '%s\n' "$result" > "$root/$variation-refusal.json"
+    done
+    repo="$root/bindings"
+    request=$(evidence_cargo_shared_request virtual) || return 1
+    evidence_cargo_shared_files "$repo" virtual || return 1
+    evidence_git_init "$repo" || return 1
+    for variation in omitted-owner wrong-alias wrong-member duplicate-owner inactive-optional; do
+        bad_request=$request
+        case "$variation" in
+            omitted-owner) bad_request=$(jq -c '.workspace_members |= map(select(.kind!="dev"))' <<< "$request") ;;
+            wrong-alias) bad_request=$(jq -c '.workspace_members[0].key="alpha"' <<< "$request") ;;
+            wrong-member) bad_request=$(jq -c '.workspace_members[0].manifest_path="b/Cargo.toml"' <<< "$request") ;;
+            duplicate-owner) bad_request=$(jq -c '.workspace_members += [.workspace_members[0]]' <<< "$request") ;;
+            inactive-optional)
+                printf '[package]\nname = "a"\nversion = "0.1.0"\nedition = "2021"\n[dependencies]\nshared = { workspace = true, optional = true }\nstable.workspace = true\n' > "$repo/a/Cargo.toml" ;;
+        esac
+        rc=0; result=$(dep_update_snapshot "$repo" "$bad_request") || rc=$?
+        assert_not_equals 0 "$rc" "$variation cannot supply a complete native owner binding"
+        evidence_json_assert "$result" '.status=="unverified" and .error_code=="unsupported_update"' \
+            "$variation is rejected before a partial shared update can be authorized"
+    done
+    [[ "$TF_ASSERTIONS_FAILED" -eq "$failures_before" ]]
+}
+
 test_dep_evidence_cargo_requirement_updates() {
     if ! command -v cargo >/dev/null || ! command -v rustc >/dev/null || ! python3 -I -c 'import tomllib' 2>/dev/null; then
         skip_test 'Native Cargo and Python 3.11+ are required for manifest requirement updates'
@@ -902,6 +1162,8 @@ main() {
     run_test test_dep_evidence_native_cargo
     run_test test_dep_evidence_cargo_requirement_updates
     run_test test_dep_evidence_cargo_requirement_boundaries
+    run_test test_dep_evidence_cargo_shared_workspaces
+    run_test test_dep_evidence_cargo_shared_boundaries
     run_test test_dep_evidence_cargo_alias_edges
     run_test test_dep_evidence_cargo_normalized_cfg
     run_test test_dep_evidence_cargo_patched_registry

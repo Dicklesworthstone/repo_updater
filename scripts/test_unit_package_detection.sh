@@ -64,7 +64,8 @@ for scan_function in _resolve_node_manager _dep_scan_pnpm _dep_scan_yarn_classic
     cmd_dep_update _dep_update_skipped_json _dep_update_timeout_json _dep_update_interrupted_json run_dep_update_deadline run_interruptible_ai_deadline supervise_ai_deadline _filter_outdated_deps _filter_major_updates \
     validate_ai_session_result detect_test_command detect_dep_update_test_command run_test_gate \
     dep_update_python_environment_code dep_update_pip_code _dep_update_evidence_file dep_update_go_workspace_safe \
-    dep_update_go_workspace_file_hash dep_update_go_workspace_inputs dep_update_go_workspace_copy _dep_scan_go_workspace; do
+    dep_update_go_workspace_file_hash dep_update_go_workspace_inputs dep_update_go_workspace_copy _dep_scan_go_workspace \
+    dep_update_cargo_workspace_state _dep_scan_cargo_workspace _dep_scan_cargo_workspace_rows; do
     source_ru_function "$scan_function"
 done
 # Match the function's complete closing line, not the literal JSON's }'.
@@ -1529,6 +1530,122 @@ test_dep_scan_cargo_workspace_contract() {
 
 # Real manifest reads, caller selection and host gate execution; Cargo and AI
 # remain controlled boundaries. A supplied root retains every generated file.
+test_dep_scan_cargo_shared_native() {
+    if ! command -v cargo >/dev/null || ! command -v cargo-outdated >/dev/null || ! command -v rustc >/dev/null || ! python3 -I -c 'import tomllib' 2>/dev/null; then
+        skip_test 'Native shared Cargo discovery requires Cargo, cargo-outdated and Python 3.11+'
+        return 0
+    fi
+    (
+        source "$PROJECT_DIR/ru"
+        source <(sed -n '/^# Native shared Cargo fixture helpers\./,/^# End native shared Cargo fixture helpers\./p' "$PROJECT_DIR/scripts/test_unit_dep_evidence.sh")
+        local root repo layout fixture_layout key file content result request expected raw rc variation original_path="$PATH" index_before
+        local native inventory manifests='{}' reports rows duplicate_inventory conflicting_inventory relative hash
+        local failures_before=$TF_ASSERTIONS_FAILED CARGO_HOME CARGO_TARGET_DIR CARGO_BUILD_JOBS=2 CARGO_NET_OFFLINE=true CARGO_SHARED_SCAN_INPUT
+        root=$(mktemp -d "${TMPDIR:-/tmp}/ru-cargo-shared-discovery.XXXXXX") || return 1
+        CARGO_HOME="$root/cargo-home"; CARGO_TARGET_DIR="$root/build"
+        export CARGO_HOME CARGO_TARGET_DIR CARGO_BUILD_JOBS CARGO_NET_OFFLINE CARGO_SHARED_SCAN_INPUT
+        printf 'Retained native shared Cargo discovery fixtures: %s\n' "$root" >&2
+        for layout in virtual rooted unaliased; do
+            repo="$root/$layout"; fixture_layout="$layout"; key=shared
+            [[ "$layout" != unaliased ]] || fixture_layout=virtual
+            evidence_cargo_shared_files "$repo" "$fixture_layout" || return 1
+            if [[ "$layout" == unaliased ]]; then
+                key=alpha
+                for file in Cargo.toml a/Cargo.toml b/Cargo.toml a/src/lib.rs b/src/lib.rs b/build.rs; do
+                    content=$(cat "$repo/$file") || return 1
+                    printf '%s\n' "${content//shared/alpha}" > "$repo/$file"
+                done
+            fi
+            git -C "$repo" init -q -b main && git -C "$repo" config user.name 'RU Cargo discovery fixture' &&
+                git -C "$repo" config user.email 'cargo-discovery@example.invalid' &&
+                git -C "$repo" add . && git -C "$repo" commit -qm 'Native Cargo discovery baseline' || return 1
+            index_before=$(git -C "$repo" hash-object .git/index) || return 1
+            raw=$(cd "$repo" && cargo outdated --workspace --root-deps-only --format json) || return 1
+            printf '%s\n' "$raw" > "$root/$layout-native.json"
+            if [[ "$layout" == unaliased ]]; then
+                assert_success 'Real cargo-outdated exposes inherited root keys in workspace_dependencies' \
+                    jq -se 'any(.[]; (.workspace_dependencies//[]|length)>0)' <<< "$raw"
+            fi
+            result=$(check_outdated_deps "$repo" cargo) || return 1
+            printf '%s\n' "$result" > "$root/$layout-discovery.json"
+            assert_success "$layout produces one group and preserves the independent same-package declaration" \
+                jq -e --arg key "$key" '.status=="ok" and .total_outdated==2 and
+                ([.results[].outdated[] | select(.workspace==true and .workspace_key==$key)]|length)==1 and
+                ([.results[].outdated[] | select(.crate_name=="independent" and .name=="alpha" and .current=="0.9.0")]|length)==1' <<< "$result"
+            request=$(jq -ce --arg key "$key" '.results[].outdated[] | select(.workspace==true and .workspace_key==$key)' <<< "$result") || return 1
+            expected=$(evidence_cargo_shared_request "$fixture_layout" | jq -Sc --arg key "$key" '.workspace_members | map(.key=$key)') || return 1
+            assert_equals "$expected" "$(jq -Sc '.workspace_members' <<< "$request")" \
+                "$layout expands every inherited kind and platform despite native row collapsing"
+            assert_success 'The grouped request carries the actual installed and requested native package versions' \
+                jq -e '.name=="alpha" and .current=="1.0.0" and .latest=="2.0.0"' <<< "$request"
+            assert_equals "$index_before" "$(git -C "$repo" hash-object .git/index)" 'Native shared discovery preserves the original index'
+            assert_equals '' "$(git -C "$repo" status --porcelain)" 'Native shared discovery leaves source and lock files unchanged'
+        done
+        # Start with a real inventory, then exercise the scanner schema boundary
+        # with a second alias matching one report. No alternate registry is used.
+        native=$(cd "$repo" && cargo metadata --format-version=1 --locked --offline) || return 1
+        while IFS= read -r -d '' relative; do
+            hash=$(git -C "$repo" hash-object -- "$relative") || return 1
+            manifests=$(jq -c --arg path "$relative" --arg hash "$hash" '. + {($path):$hash}' <<< "$manifests") || return 1
+        done < <(git -C "$repo" ls-files -z -- Cargo.toml '*/Cargo.toml')
+        inventory=$(dep_update_cargo_workspace_state "$repo" "$native" "$manifests") || return 1
+        reports=$(jq -cs '.' <<< "$raw") || return 1
+        rows=$(jq -c '[.[] | .crate_name as $member | (.dependencies+(.workspace_dependencies//[]))[] |
+            {name,current:.project,latest,compat,kind,platform,crate_name:$member}]' <<< "$reports") || return 1
+        result=$(_dep_scan_cargo_workspace_rows "$inventory" "$reports" "$rows") || return 1
+        assert_success 'The actual native inventory remains an accepted scanner control' \
+            jq -e 'length==2 and ([.[] | select(.workspace==true) | .workspace_key])==["alpha"]' <<< "$result"
+        duplicate_inventory=$(jq -c '.groups.alpha as $group |
+            ($group.dependency_keys | map(select((fromjson)[0]=="a")) | .[0]) as $key |
+            (.edges[$key] | .member.key="mirror_alpha" | .requirement.rename="mirror_alpha" |
+                .dependency_key=([.member.crate_name,.requirement.name,.member.key,(.member.kind//"normal"),(.member.platform//"")] | tojson)) as $copy |
+            .edges[$copy.dependency_key]=$copy |
+            .groups.mirror_alpha=($group | .workspace_key="mirror_alpha" |
+                .workspace_members=[$copy.member] | .dependency_keys=[$copy.dependency_key])' <<< "$inventory") || return 1
+        result=$(_dep_scan_cargo_workspace_rows "$duplicate_inventory" "$reports" "$rows") || return 1
+        assert_success 'Same-source schema candidates preserve their two distinct shared root keys' \
+            jq -e '([.[] | select(.workspace==true) | .workspace_key] | sort)==["alpha","mirror_alpha"]' <<< "$result"
+        for variation in conflicting-registry mismatched-resolution-source; do
+            conflicting_inventory=$(jq -c --arg variation "$variation" '
+                .groups.mirror_alpha.dependency_keys[0] as $key |
+                .edges[$key].resolved[0].source="registry+https://other.invalid/index" |
+                if $variation=="conflicting-registry" then
+                    .edges[$key].requirement.source="registry+https://other.invalid/index"
+                else . end' <<< "$duplicate_inventory") || return 1
+            rc=0; result=$(_dep_scan_cargo_workspace_rows "$conflicting_inventory" "$reports" "$rows" 2> "$root/$variation.stderr") || rc=$?
+            assert_equals 3 "$rc" "$variation cannot authorize shared updates from an ambiguous package report"
+            assert_equals '' "$result" "$variation emits no partially authorized shared update array"
+            assert_file_contains "$root/$variation.stderr" 'cannot distinguish shared declarations from different sources' \
+                "$variation reports the specific registry-source ambiguity"
+        done
+        # Exercise legacy rows and malformed partial reports with real native
+        # metadata and manifests; only cargo-outdated's report varies.
+        mkdir "$root/bin" || return 1
+        printf '#!/usr/bin/env bash\n[[ "$*" == "outdated --workspace --root-deps-only --format json" ]] || exit 2\ncat "$CARGO_SHARED_SCAN_INPUT"\n' > "$root/bin/cargo-outdated"
+        chmod +x "$root/bin/cargo-outdated" || return 1
+        PATH="$root/bin:$original_path"; export PATH
+        jq -cs '.[] | {crate_name,dependencies:((.dependencies//[])+(.workspace_dependencies//[]))}' "$root/unaliased-native.json" > "$root/legacy.json" || return 1
+        CARGO_SHARED_SCAN_INPUT="$root/legacy.json"
+        result=$(check_outdated_deps "$repo" cargo) || return 1
+        assert_success 'Legacy dependency rows retain the same complete native shared-owner binding' \
+            jq -e '([.results[].outdated[] | select(.workspace==true and .workspace_key=="alpha") | .workspace_members|length])==[4]' <<< "$result"
+        for variation in missing-member missing-row conflicting-latest stale-current; do
+            CARGO_SHARED_SCAN_INPUT="$root/$variation.json"
+            case "$variation" in
+                missing-member) jq -c 'select(.crate_name!="b")' "$root/legacy.json" > "$CARGO_SHARED_SCAN_INPUT" ;;
+                missing-row) jq -c 'if .crate_name=="b" then .dependencies=[] else . end' "$root/legacy.json" > "$CARGO_SHARED_SCAN_INPUT" ;;
+                conflicting-latest) jq -c 'if .crate_name=="b" then .dependencies |= map(.latest="3.0.0") else . end' "$root/legacy.json" > "$CARGO_SHARED_SCAN_INPUT" ;;
+                stale-current) jq -c 'if .crate_name=="a" then .dependencies |= map(.project="0.5.0") else . end' "$root/legacy.json" > "$CARGO_SHARED_SCAN_INPUT" ;;
+            esac
+            rc=0; result=$(check_outdated_deps "$repo" cargo) || rc=$?
+            assert_not_equals 0 "$rc" "$variation cannot be mistaken for a complete shared update plan"
+            assert_success "$variation has a typed discovery failure and no partially authorized update" \
+                jq -e '.status=="error" and .failed_managers==1 and .total_outdated==0 and .results[0].status=="error" and (.results[0].error_code|length)>0' <<< "$result"
+        done
+        [[ "$TF_ASSERTIONS_FAILED" -eq "$failures_before" ]]
+    )
+}
+
 test_cargo_workspace_test_command() {
     local retained_root="${1:-}" fixture_root created_fixture=false
     if [[ -n "$retained_root" ]]; then
@@ -2415,6 +2532,7 @@ main() {
     run_test test_dep_scan_pip_pins
     run_test test_node_manager_selection
     run_test test_dep_scan_cargo_workspace_contract
+    run_test test_dep_scan_cargo_shared_native
     run_test test_cargo_workspace_test_command
     run_test test_dep_update_npm_workspace_test_scope
     run_test test_dep_update_manager_test_selection
