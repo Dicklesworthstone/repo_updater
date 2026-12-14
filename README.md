@@ -2395,6 +2395,8 @@ shared state stops new work until it can be inspected.
 
 Before applying changes, ru runs automated quality gates to catch issues early:
 
+Test commands enforce their allotted duration even when `timeout` or `gtimeout` is unavailable. When the limit expires, ru stops the test process group before reporting failure, including children that ignore normal termination. A test runner that exits successfully also has its remaining background workers stopped before application continues. Tests inside AI sync and dependency transactions stay under the enclosing operation's deadline.
+
 ```
 ┌─────────────────────────────────────────────────────────────────┐
 │                      Quality Gates                               │

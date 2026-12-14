@@ -1018,6 +1018,149 @@ test_run_test_gate_real_timeout_and_missing_command() {
     assert_equals false "$(jq -r '.ok' <<< "$result")" "Missing executable did not pass"
 }
 
+_gate_assert_owned_processes_stopped() {
+    local project_dir="$1" pid state count=0
+    assert_file_exists "$project_dir/owned-pids" "The real test processes recorded their identities"
+    [[ -f "$project_dir/owned-pids" ]] || return 1
+    while IFS= read -r pid; do
+        [[ "$pid" =~ ^[1-9][0-9]*$ ]] || continue
+        count=$((count + 1))
+        state=$(ps -o stat= -p "$pid" 2>/dev/null) || state=""
+        state="${state//[[:space:]]/}"
+        assert_true "[[ -z '$state' || '$state' == Z* ]]" "Owned process $pid cannot act after the gate returns"
+    done < "$project_dir/owned-pids"
+    assert_equals 2 "$count" "Both the runner and its ordinary child were observed"
+    assert_file_not_exists "$project_dir/late-write" "No delayed test mutation escaped the deadline"
+}
+
+test_run_test_gate_stops_term_resistant_descendants() {
+    local env_root project_dir mode monitor result rc started elapsed marker_pid tools_dir tool
+    env_root=$(create_test_env)
+    tools_dir="$env_root/without-timeout"
+    mkdir -p "$tools_dir"
+    # A real PATH without either optional timeout implementation exercises the
+    # same supported behavior on hosts that do not install GNU coreutils.
+    for tool in bash jq date tail tr cut mktemp rm rmdir sleep ps; do
+        ln -s "$(type -P "$tool")" "$tools_dir/$tool" || return 1
+    done
+    assert_fails "The fallback environment has no timeout" env PATH="$tools_dir" bash -c 'command -v timeout'
+    assert_fails "The fallback environment has no gtimeout" env PATH="$tools_dir" bash -c 'command -v gtimeout'
+    for mode in available absent; do
+        for monitor in off on; do
+            project_dir="$env_root/$mode-$monitor"
+            mkdir -p "$project_dir"
+            cat > "$project_dir/test.sh" <<'EOF'
+#!/usr/bin/env bash
+trap '' TERM
+printf '%s\n' "$BASHPID" > owned-pids
+(
+    trap '' TERM
+    printf '%s\n' "$BASHPID" >> owned-pids
+    sleep 6
+    printf 'unowned late mutation\n' > late-write
+) &
+wait
+EOF
+            # This process belongs to the caller, outside the gate's group.
+            sleep 30 &
+            marker_pid=$!
+            started=$SECONDS
+            rc=0
+            result=$(
+                [[ "$monitor" != on ]] || set -m
+                [[ "$mode" != absent ]] || PATH="$tools_dir"
+                run_test_gate "$project_dir" 'bash test.sh' 1
+            ) || rc=$?
+            elapsed=$((SECONDS - started))
+            assert_equals 124 "$rc" "$mode/$monitor timeout remains a typed failure"
+            assert_success "$mode/$monitor returns truthful timeout JSON" jq -e '.ran == true and .ok == false and .exit_code == 124' <<< "$result"
+            assert_true "[[ $elapsed -le 4 ]]" "$mode/$monitor enforces the budget plus bounded termination grace"
+            _gate_assert_owned_processes_stopped "$project_dir"
+            assert_success "$mode/$monitor leaves the caller's unrelated process alive" kill -0 "$marker_pid"
+            kill -TERM "$marker_pid" 2>/dev/null || true
+            wait "$marker_pid" 2>/dev/null || true
+        done
+    done
+}
+
+test_run_test_gate_drains_background_workers_after_success() {
+    local env_root result rc=0
+    env_root=$(create_test_env)
+    cat > "$env_root/test.sh" <<'EOF'
+#!/usr/bin/env bash
+printf '%s\n' "$BASHPID" > owned-pids
+(
+    exec >/dev/null 2>&1
+    trap '' TERM
+    printf '%s\n' "$BASHPID" >> owned-pids
+    : > child-ready
+    sleep 6
+    printf 'late mutation after success\n' > late-write
+) &
+while [[ ! -f child-ready ]]; do sleep 0.01; done
+printf 'Tests passed\n'
+exit 0
+EOF
+    result=$(run_test_gate "$env_root" 'bash test.sh' 10) || rc=$?
+    assert_equals 0 "$rc" "An early successful runner retains its actual status"
+    assert_success "The passing report includes its captured output" jq -e '.ran and .ok and .exit_code == 0 and (.output_summary | contains("Tests passed"))' <<< "$result"
+    _gate_assert_owned_processes_stopped "$env_root"
+}
+
+test_run_test_gate_inherits_outer_ai_deadline() {
+    source_ru_function supervise_ai_deadline
+    local env_root project_dir mode retained rc started elapsed
+    env_root=$(create_test_env)
+    for mode in retained ordinary; do
+        project_dir="$env_root/$mode"
+        mkdir -p "$project_dir"
+        retained=""
+        if [[ "$mode" == retained ]]; then
+            retained="$project_dir/evidence"
+            mkdir -p "$retained"
+        fi
+        cat > "$project_dir/test.sh" <<'EOF'
+#!/usr/bin/env bash
+trap '' TERM
+printf '%s\n' "$BASHPID" > owned-pids
+(
+    trap '' TERM
+    printf '%s\n' "$BASHPID" >> owned-pids
+    sleep 6
+    printf 'escaped outer AI deadline\n' > late-write
+) &
+wait
+EOF
+        started=$SECONDS
+        rc=0
+        # The real AI supervisor gives its worker two seconds. The gate's
+        # nominal budget is longer and may not detach from that owned group.
+        (supervise_ai_deadline "$((SECONDS + 2))" "$project_dir/outer.stdout" "$project_dir/outer.stderr" \
+            run_test_gate "$project_dir" 'bash test.sh' 20 "$retained") || rc=$?
+        elapsed=$((SECONDS - started))
+        assert_equals 124 "$rc" "$mode gate preserves the enclosing operation's deadline"
+        assert_true "[[ $elapsed -le 4 ]]" "$mode gate cannot outlive its outer budget"
+        _gate_assert_owned_processes_stopped "$project_dir"
+        if [[ "$mode" == retained ]]; then
+            assert_file_exists "$retained/test.started" "Inherited mode keeps its original start evidence"
+            assert_file_exists "$retained/test.stdout" "Inherited mode keeps its stdout evidence"
+            assert_file_exists "$retained/test.stderr" "Inherited mode keeps its stderr evidence"
+        fi
+    done
+}
+
+test_run_test_gate_rejects_unbounded_timeout() {
+    local env_root timeout result rc
+    env_root=$(create_test_env)
+    for timeout in 0 -1 invalid 1s 1000000000; do
+        rc=0
+        result=$(run_test_gate "$env_root" ': > launched' "$timeout") || rc=$?
+        assert_equals 2 "$rc" "Invalid timeout $timeout refuses execution"
+        assert_success "Invalid timeout $timeout has an explicit refusal" jq -e '.ran == false and .ok == false and .reason == "invalid_test_timeout"' <<< "$result"
+    done
+    assert_file_not_exists "$env_root/launched" "Invalid budgets never execute the test command"
+}
+
 test_run_quality_gates_required_runner() {
     local env_root wt_path plan_file result rc gate
     env_root=$(create_test_env)
@@ -1117,6 +1260,10 @@ run_all_tests() {
     run_test test_run_quality_gates_uses_policy_commands
     run_test test_run_quality_gates_execution_status_matrix
     run_test test_run_test_gate_real_timeout_and_missing_command
+    run_test test_run_test_gate_stops_term_resistant_descendants
+    run_test test_run_test_gate_drains_background_workers_after_success
+    run_test test_run_test_gate_inherits_outer_ai_deadline
+    run_test test_run_test_gate_rejects_unbounded_timeout
     run_test test_run_quality_gates_required_runner
     run_test test_run_quality_gates_invalid_result
 

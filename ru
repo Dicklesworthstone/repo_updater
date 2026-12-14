@@ -38925,30 +38925,120 @@ run_test_gate() {
         fi
         output=$(cat "$retained_dir/test.stdout" "$retained_dir/test.stderr" | tail -n 10 | cut -c1-200) || return 2
     else
-        # Run standalone tests with timeout when available.
-        local timeout_cmd="timeout"
-        if ! command -v timeout &>/dev/null; then
-            if command -v gtimeout &>/dev/null; then
-                timeout_cmd="gtimeout"
-            else
-                timeout_cmd=""
-                log_verbose "No timeout command available; running tests without timeout"
-            fi
+        if [[ ! "$timeout" =~ ^[1-9][0-9]{0,8}$ ]]; then
+            jq -n '{ran:false,ok:false,reason:"invalid_test_timeout",exit_code:2}'
+            return 2
         fi
-
-        if [[ -n "$timeout_cmd" ]]; then
-            if output=$(cd "$project_dir" && "$timeout_cmd" "$timeout" bash -c "$test_cmd" 2>&1); then
+        local test_artifacts test_output
+        test_artifacts=$(mktemp -d "${TMPDIR:-/tmp}/ru-test-gate.XXXXXX") || {
+            jq -n '{ran:false,ok:false,reason:"test_artifact_write_failed",exit_code:2}'
+            return 2
+        }
+        test_artifacts=$(cd -- "$test_artifacts" && pwd -P) || return 2
+        test_output="$test_artifacts/output"
+        if [[ "${ai_session_worker_active:-false}" == true ]]; then
+            # The enclosing operation already owns every descendant. Starting
+            # another process group here would let tests escape its watchdog.
+            if (cd -- "$project_dir" && bash -c "$test_cmd") > "$test_output" 2>&1; then
                 exit_code=0
             else
                 exit_code=$?
             fi
         else
-            if output=$(cd "$project_dir" && bash -c "$test_cmd" 2>&1); then
+            # GNU timeout without a kill-after limit waits forever when a test
+            # ignores TERM. Own the group directly, including on hosts without
+            # timeout/gtimeout, and drain children before returning any result.
+            # The relative watchdog signals the group itself, so expensive
+            # tests cannot postpone termination by delaying the polling shell.
+            if (
+                local test_pid="" timer_pid="" stop_exit=0 test_exit=0 job active=false
+                trap 'stop_exit=130' INT
+                trap 'stop_exit=143' TERM
+                trap 'stop_exit=129' HUP
+                set -m
+                (
+                    set +m
+                    # Keep the group leader alive after the command exits and
+                    # through TERM. Its PID cannot be reused while the owned
+                    # watchdog still has permission to signal this group.
+                    trap ':' INT TERM HUP
+                    local command_exit=0
+                    if cd -- "$project_dir"; then
+                        bash -c "$test_cmd" || command_exit=$?
+                    else
+                        command_exit=$?
+                    fi
+                    printf '%s\n' "$command_exit" > "$test_artifacts/completed" || exit 3
+                    exec >/dev/null 2>&1
+                    while :; do command sleep 1; done
+                ) > "$test_output" 2>&1 &
+                test_pid=${!:-}
+                [[ "$test_pid" =~ ^[1-9][0-9]*$ ]] || exit 3
+                (
+                    set +m
+                    trap - INT TERM HUP
+                    command sleep "$timeout" || exit 3
+                    if [[ ! -s "$test_artifacts/completed" ]]; then
+                        printf '124\n' > "$test_artifacts/expired" || exit 3
+                    fi
+                    kill -TERM -- "-$test_pid" 2>/dev/null || true
+                    command sleep 1
+                    kill -KILL -- "-$test_pid" 2>/dev/null || true
+                    # No more worker signals follow the final KILL. Keep this
+                    # watchdog's own group identity reserved until it is joined.
+                    while :; do command sleep 1; done
+                ) &
+                timer_pid=$!
+                set +m
+                while [[ ! -s "$test_artifacts/completed" && ! -s "$test_artifacts/expired" ]]; do
+                    [[ "$stop_exit" -eq 0 ]] || break
+                    if ! kill -0 "$test_pid" 2>/dev/null || ! kill -0 "$timer_pid" 2>/dev/null; then
+                        stop_exit=3
+                        break
+                    fi
+                    command sleep 0.05
+                done
+                # Stop and join the watchdog before reaping or signaling the
+                # worker again. Bash's job table, unlike kill -0 alone, cannot
+                # mistake a reused PID for an invocation we still own.
+                for job in $(jobs -pr; jobs -ps); do
+                    if [[ "$job" == "$timer_pid" ]]; then active=true; break; fi
+                done
+                [[ "$active" != true ]] || kill -TERM -- "-$timer_pid" 2>/dev/null || true
+                wait "$timer_pid" 2>/dev/null || true
+                if [[ "$stop_exit" -eq 0 && -s "$test_artifacts/expired" ]]; then stop_exit=124; fi
+                if [[ "$stop_exit" -eq 0 ]]; then
+                    if ! IFS= read -r test_exit < "$test_artifacts/completed" ||
+                       [[ ! "$test_exit" =~ ^[0-9]{1,3}$ || "$test_exit" -gt 255 ]]; then
+                        stop_exit=3
+                    fi
+                fi
+                # Drain leftover workers after success too; a background test
+                # server must not alter the candidate after the gate returns.
+                active=false
+                for job in $(jobs -pr; jobs -ps); do
+                    if [[ "$job" == "$test_pid" ]]; then active=true; break; fi
+                done
+                if [[ "$active" == true ]]; then
+                    kill -TERM -- "-$test_pid" 2>/dev/null || true
+                    command sleep 1
+                    kill -KILL -- "-$test_pid" 2>/dev/null || true
+                fi
+                wait "$test_pid" 2>/dev/null || true
+                [[ "$stop_exit" -eq 0 ]] || exit "$stop_exit"
+                exit "$test_exit"
+            ); then
                 exit_code=0
             else
                 exit_code=$?
             fi
         fi
+        output=$(tail -n 10 "$test_output" | cut -c1-200) || {
+            jq -n '{ran:true,ok:false,reason:"test_artifact_read_failed",exit_code:2}'
+            return 2
+        }
+        rm -f -- "$test_output" "$test_artifacts/completed" "$test_artifacts/expired"
+        rmdir "$test_artifacts"
     fi
 
     local end_time duration
