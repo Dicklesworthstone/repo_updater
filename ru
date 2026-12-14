@@ -23475,7 +23475,25 @@ local_driver_publish_turn() {
         > "$attempt/current.tmp" && mv -- "$attempt/current.tmp" "$attempt/current.json"
 }
 
-# Runs inside the detached tmux session. This function and its two helpers
+# Bind the terminal result to the attempt and the last provider turn. The
+# shared session.exit is useful for diagnostics, but cannot identify its writer.
+local_driver_publish_exit() {
+    local attempt="$1" recorded_rc="$2" current=null
+    if [[ -e "$attempt/current.json" || -L "$attempt/current.json" ]]; then
+        [[ -f "$attempt/current.json" && ! -L "$attempt/current.json" ]] || return 1
+        current=$(jq -ces --arg attempt_id "${attempt##*/}" '
+            select(length == 1) | .[0] |
+            select(type == "object" and .attempt_id == $attempt_id and
+                (.turn | type == "number" and . >= 1 and . == floor) and
+                (.state == "generating" or .state == "waiting" or .state == "complete"))
+        ' "$attempt/current.json") || return 1
+    fi
+    jq -nc --arg attempt_id "${attempt##*/}" --argjson exit_code "$recorded_rc" --argjson current "$current" '
+        {attempt_id:$attempt_id,exit_code:$exit_code,turn:($current.turn // 0),state:($current.state // "starting")}
+    ' > "$attempt/exit.tmp" && mv -- "$attempt/exit.tmp" "$attempt/exit.json"
+}
+
+# Runs inside the detached tmux session. This function and its three helpers
 # are copied into the private runner, so resumption never sources repo code.
 local_driver_run_turns() {
     local wt_path="$1" attempt="$2"
@@ -23640,7 +23658,8 @@ local_driver_start_session() {
     printf -v q_attempt '%q' "$attempt"
 
     # Write direct log runner so stdout/stderr stream to session.log without FIFO deadlock
-    # and provider exit status is durably captured in session.exit.
+    # and provider exit status is durably bound to this attempt before the
+    # shared diagnostic exit file becomes visible.
     local script_header
     script_header="#""!/usr/bin/env bash"
     { printf '%s\n' \
@@ -23649,10 +23668,11 @@ local_driver_start_session() {
         'umask 077' \
         "until [[ -f $q_ready ]]; do (( SECONDS < 60 )) || exit 1; sleep 0.1; done" \
         "export PATH=${q_path}"
-      declare -f local_driver_question_prompt local_driver_publish_turn local_driver_run_turns
+      declare -f local_driver_question_prompt local_driver_publish_turn local_driver_publish_exit local_driver_run_turns
       printf '%s\n' \
         'rc=0' \
         "local_driver_run_turns $q_wt $q_attempt || rc=\$?" \
+        "local_driver_publish_exit $q_attempt \"\$rc\" || { [[ \"\$rc\" -ne 0 ]] || rc=1; }" \
         "printf '%d\n' \"\$rc\" > ${q_exit}.tmp && mv -f -- ${q_exit}.tmp ${q_exit}" \
         'exit "$rc"'
     } > "$runner_script" || return 1
@@ -23745,90 +23765,94 @@ local_driver_send_to_session() {
     return 1
 }
 
+# Validate the shared exit marker against the owned attempt's terminal receipt.
+# Returns the real exit code, 1 for unbound evidence, or 2 for a malformed code.
+local_driver_exit_receipt() {
+    local record="$1" wt_path attempt recorded_rc receipt turn phase
+    [[ -n "$record" ]] || return 1
+    wt_path=$(printf '%s' "$record" | jq -r .worktree) || return 1
+    attempt=$(printf '%s' "$record" | jq -r .attempt_dir) || return 1
+    [[ -f "$wt_path/.ru/session.exit" && ! -L "$wt_path/.ru/session.exit" &&
+       -d "$attempt" && ! -L "$attempt" ]] || return 1
+    recorded_rc=$(cat "$wt_path/.ru/session.exit" 2>/dev/null) || return 1
+    [[ "$recorded_rc" =~ ^(0|[1-9][0-9]{0,2})$ ]] && (( recorded_rc <= 255 )) || return 2
+    [[ -f "$attempt/exit.json" && ! -L "$attempt/exit.json" ]] || return 1
+    receipt=$(jq -ces --arg attempt_id "${attempt##*/}" --argjson exit_code "$recorded_rc" '
+        select(length == 1) | .[0] |
+        select(type == "object" and .attempt_id == $attempt_id and .exit_code == $exit_code and
+            (.turn | type == "number" and . >= 0 and . == floor) and
+            (.state == "starting" or .state == "generating" or .state == "waiting" or .state == "complete"))
+    ' "$attempt/exit.json" 2>/dev/null) || return 1
+    turn=$(printf '%s' "$receipt" | jq -r .turn) || return 1
+    phase=$(printf '%s' "$receipt" | jq -r .state) || return 1
+    if [[ "$turn" -eq 0 ]]; then
+        # Startup can fail before a provider turn is published.
+        [[ "$recorded_rc" -ne 0 && "$phase" == starting &&
+           ! -e "$attempt/current.json" && ! -L "$attempt/current.json" ]] || return 1
+    else
+        [[ "$phase" != starting && ( "$recorded_rc" -ne 0 || "$phase" == complete ) &&
+           -f "$attempt/current.json" && ! -L "$attempt/current.json" ]] || return 1
+        jq -es --arg attempt_id "${attempt##*/}" --argjson turn "$turn" --arg state "$phase" '
+            length == 1 and (.[0] | type == "object" and .attempt_id == $attempt_id and
+                .turn == $turn and .state == $state)
+        ' "$attempt/current.json" >/dev/null 2>&1 || return 1
+    fi
+    printf '%s\n' "$recorded_rc"
+}
+
 # Local driver: Get current session state
 local_driver_get_session_state() {
     local session_id="$1"
 
-    # Observe liveness before reading the receipt: the provider can publish
-    # its exit code and disappear between those two observations.
-    local alive=false
+    # Observe ownership before checking the receipt. A runner that finishes
+    # during this observation can still supply its attempt-bound result.
+    local alive=false owned_changed=false wt_path="" record="" attempt current turn
     tmux has-session -t "=$session_id" 2>/dev/null && alive=true
     if declare -f get_worktree_for_session &>/dev/null; then
-        local wt_path=""
         wt_path=$(get_worktree_for_session "$session_id" 2>/dev/null || echo "")
-        if [[ -n "$wt_path" && -f "$wt_path/.ru/session.exit" ]]; then
-            local recorded_rc=""
-            recorded_rc=$(cat "$wt_path/.ru/session.exit" 2>/dev/null) || recorded_rc=""
-            if [[ "$recorded_rc" =~ ^(0|[1-9][0-9]{0,2})$ ]] && (( recorded_rc <= 255 )); then
-                if [[ "$recorded_rc" -ne 0 ]]; then
-                    printf '{\n  "driver": "local",\n  "session_id": "%s",\n  "state": "error",\n  "exit_code": %s,\n  "reason": "session command exited with code %s"\n}\n' \
-                        "$session_id" "$recorded_rc" "$recorded_rc"
-                    return 0
-                fi
-                printf '{\n  "driver": "local",\n  "session_id": "%s",\n  "state": "complete",\n  "exit_code": 0\n}\n' "$session_id"
-                return 0
-            fi
+        record=$(local_driver_session_record "$session_id" 2>/dev/null) || record=""
+    fi
+    if [[ "$alive" == true && -n "$record" ]] && ! local_driver_owned_pane "$record"; then
+        owned_changed=true
+    fi
+    if [[ -n "$wt_path" && ( -e "$wt_path/.ru/session.exit" || -L "$wt_path/.ru/session.exit" ) ]]; then
+        local recorded_rc="" receipt_status=0
+        recorded_rc=$(local_driver_exit_receipt "$record") || receipt_status=$?
+        if [[ "$receipt_status" -eq 2 ]]; then
             printf '{"driver":"local","session_id":"%s","state":"error","reason":"invalid provider exit code"}\n' "$session_id"
             return 0
         fi
+        # Accept the result before or after the original pane exits, but
+        # never while a same-name replacement owns the terminal. Recheck
+        # the immutable record after the observation as well as the receipt.
+        if [[ "$receipt_status" -eq 0 &&
+              "$(local_driver_session_record "$session_id" 2>/dev/null)" == "$record" ]] &&
+           { local_driver_owned_pane "$record" || ! tmux has-session -t "=$session_id" 2>/dev/null; } &&
+           [[ "$(local_driver_session_record "$session_id" 2>/dev/null)" == "$record" ]]; then
+            if [[ "$recorded_rc" -ne 0 ]]; then
+                printf '{"driver":"local","session_id":"%s","state":"error","exit_code":%s,"reason":"session command exited with code %s"}\n' \
+                    "$session_id" "$recorded_rc" "$recorded_rc"
+            else
+                printf '{"driver":"local","session_id":"%s","state":"complete","exit_code":0}\n' "$session_id"
+            fi
+            return 0
+        fi
+        owned_changed=true
     fi
-
-    # Check if tmux session exists
+    if [[ "$owned_changed" == true ]]; then
+        printf '{"driver":"local","session_id":"%s","state":"error","reason":"owned session changed"}\n' "$session_id"
+        return 0
+    fi
     if [[ "$alive" == false ]]; then
-        printf '{
-  "driver": "local",
-  "session_id": "%s",
-  "state": "dead",
-  "reason": "tmux session not found"
-}
-' "$session_id"
+        printf '{"driver":"local","session_id":"%s","state":"dead","reason":"tmux session not found"}\n' "$session_id"
         return 0
     fi
 
     # Only a successful question turn can enter waiting. A persisted reply
     # already belongs to the runner, even before the next turn is visible.
-    local record attempt current turn
-    record=$(local_driver_session_record "$session_id" 2>/dev/null) || record=""
     if [[ -n "$record" ]]; then
-        if ! local_driver_owned_pane "$record"; then
-            # The runner can publish its receipt and exit after the first
-            # receipt check but before this pane query. Reconcile only a
-            # departed session whose immutable attempt is still current.
-            # A stale success from a waiting/generating turn is not terminal.
-            if ! tmux has-session -t "=$session_id" 2>/dev/null &&
-               [[ -f "$wt_path/.ru/session.exit" && ! -L "$wt_path/.ru/session.exit" &&
-                  "$(local_driver_session_record "$session_id" 2>/dev/null)" == "$record" ]]; then
-                local recorded_rc=""
-                recorded_rc=$(cat "$wt_path/.ru/session.exit" 2>/dev/null) || recorded_rc=""
-                if [[ "$recorded_rc" =~ ^(0|[1-9][0-9]{0,2})$ ]] && (( recorded_rc <= 255 )); then
-                    attempt=$(printf '%s' "$record" | jq -r .attempt_dir)
-                    if { [[ "$recorded_rc" -ne 0 ]] || {
-                        [[ -d "$attempt" && ! -L "$attempt" &&
-                           -f "$attempt/current.json" && ! -L "$attempt/current.json" ]] &&
-                        jq -es --arg attempt_id "${attempt##*/}" '
-                            length == 1 and (.[0] | .attempt_id == $attempt_id and .state == "complete" and
-                                (.turn | type == "number" and . >= 1 and . == floor))
-                        ' "$attempt/current.json" >/dev/null 2>&1
-                    }; } && ! tmux has-session -t "=$session_id" 2>/dev/null &&
-                       [[ "$(local_driver_session_record "$session_id" 2>/dev/null)" == "$record" ]]; then
-                        if [[ "$recorded_rc" -ne 0 ]]; then
-                            printf '{"driver":"local","session_id":"%s","state":"error","exit_code":%s,"reason":"session command exited with code %s"}\n' \
-                                "$session_id" "$recorded_rc" "$recorded_rc"
-                        else
-                            printf '{"driver":"local","session_id":"%s","state":"complete","exit_code":0}\n' "$session_id"
-                        fi
-                        return 0
-                    fi
-                else
-                    printf '{"driver":"local","session_id":"%s","state":"error","reason":"invalid provider exit code"}\n' "$session_id"
-                    return 0
-                fi
-            fi
-            printf '{"driver":"local","session_id":"%s","state":"error","reason":"owned session changed"}\n' "$session_id"
-            return 0
-        fi
         attempt=$(printf '%s' "$record" | jq -r .attempt_dir)
-        if [[ -f "$attempt/current.json" && ! -L "$attempt/current.json" ]]; then
+        if [[ -d "$attempt" && ! -L "$attempt" && -f "$attempt/current.json" && ! -L "$attempt/current.json" ]]; then
             current=$(jq -ces --arg attempt_id "${attempt##*/}" 'select(length == 1) | .[0] | select(.attempt_id == $attempt_id)' "$attempt/current.json" 2>/dev/null) || current=""
             turn=$(printf '%s' "$current" | jq -r '.turn // empty' 2>/dev/null)
             if [[ "$turn" =~ ^[1-9][0-9]*$ ]] &&

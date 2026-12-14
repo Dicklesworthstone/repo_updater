@@ -14,6 +14,8 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 # Source the E2E framework (test isolation + assertions)
 source "$SCRIPT_DIR/test_e2e_framework.sh"
+source_ru_function "local_driver_publish_turn"
+source_ru_function "local_driver_publish_exit"
 
 #------------------------------------------------------------------------------
 # Helpers
@@ -151,7 +153,7 @@ inject_plan_files() {
     local run_id="$1"
     local result_mode="${2:-complete}"
     local mapping_file="$RU_STATE_DIR/worktrees/$run_id/mapping.json"
-    local repo_id wt_path
+    local repo_id wt_path attempt
 
     case "$result_mode" in
         complete|empty|incomplete) ;;
@@ -179,8 +181,11 @@ inject_plan_files() {
                  metadata:{started_at:"2026-10-13T10:00:00Z",completed_at:"2026-10-13T10:01:00Z",model:"controlled",driver:"local"}}
             ' > "$wt_path/.ru/review-plan.json" || return 1
             printf '{"type":"result","status":"success"}\n' > "$wt_path/.ru/session.log"
-            # Match the real runner: readers must never observe a present
-            # exit receipt before its complete numeric status is available.
+            # Match the real runner's attempt-bound completion before
+            # atomically publishing the shared diagnostic exit marker.
+            attempt=$(jq -r .attempt_dir "$wt_path/.ru/session.state") || return 1
+            local_driver_publish_turn "$attempt" 1 complete "" &&
+                local_driver_publish_exit "$attempt" 0 || return 1
             printf '0\n' > "$wt_path/.ru/session.exit.tmp" &&
                 mv -- "$wt_path/.ru/session.exit.tmp" "$wt_path/.ru/session.exit" || return 1
         fi

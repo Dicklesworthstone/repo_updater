@@ -34,11 +34,13 @@ source_ru_function "local_driver_send_to_session"
 source_ru_function "local_driver_interrupt_session"
 
 source_ru_function "local_driver_get_session_state"
+source_ru_function "local_driver_exit_receipt"
 source_ru_function "local_driver_session_record"
 source_ru_function "local_driver_owned_pane"
 source_ru_function "local_driver_question_event"
 source_ru_function "local_driver_question_prompt"
 source_ru_function "local_driver_publish_turn"
+source_ru_function "local_driver_publish_exit"
 source_ru_function "local_driver_run_turns"
 source_ru_function "local_driver_start_session"
 source_ru_function "get_session_recent_output"
@@ -424,7 +426,9 @@ local_fixture_tmux() {
             # Job control gives this fixture its own process group, including
             # the actual provider and tee children, without requiring setsid.
             set -m
-            (cd "$cwd" && bash -c "$command"; printf 'ended\n' > "$LOCAL_TEST_ROOT/ended") \
+            (cd "$cwd" && bash -c "$command"
+                [[ "$LOCAL_TEST_MODE" != receipt_before_exit ]] || sleep 300
+                printf 'ended\n' > "$LOCAL_TEST_ROOT/ended") \
                 </dev/null > "$LOCAL_TEST_ROOT/terminal.log" 2>&1 &
             local pid=$!
             printf '%s\n' "$pid" > "$LOCAL_TEST_ROOT/pid"
@@ -635,6 +639,82 @@ test_local_multiple_results_preserve_dialogue() {
     local_fixture_stop
 }
 
+test_local_terminal_receipt_binds_current_attempt() {
+    local scenario mode attempt observed deadline expected_state expected_code
+    for scenario in complete complete_live failed stale_waiting stale_generating missing_receipt mismatched_exit wrong_attempt wrong_turn wrong_phase wrong_current_attempt invalid symlink_receipt symlink_current symlink_exit; do
+        mode=multiple_results
+        [[ "$scenario" != failed ]] || mode=resumed_exit42
+        [[ "$scenario" != complete_live ]] || mode=receipt_before_exit
+        setup_local_protocol_fixture "$mode"
+        local_driver_start_session "$LOCAL_WORKTREE" "$LOCAL_SESSION_NAME" "Review" > "$LOCAL_TEST_ROOT/start.json" || return 1
+        wait_local_state waiting || return 1
+        attempt=$(jq -r .attempt_dir "$LOCAL_WORKTREE/.ru/session.state")
+        case "$scenario" in
+            stale_waiting|stale_generating)
+                [[ "$scenario" != stale_generating ]] ||
+                    local_driver_publish_turn "$attempt" 2 generating 11111111-1111-4111-8111-111111111111 || return 1
+                printf '0\n' > "$LOCAL_WORKTREE/.ru/session.exit"
+                ;;
+            *)
+                local_driver_send_to_session "$LOCAL_SESSION_NAME" Fix || return 1
+                deadline=$((SECONDS + 10))
+                while [[ ! -f "$LOCAL_WORKTREE/.ru/session.exit" ]] ||
+                      { [[ "$scenario" != complete_live ]] && local_fixture_alive; }; do
+                    (( SECONDS <= deadline )) || return 1
+                    sleep 0.05
+                done
+                assert_file_exists "$attempt/exit.json" "$scenario publishes an attempt-bound terminal receipt"
+                case "$scenario" in
+                    missing_receipt)
+                        mv -- "$attempt/exit.json" "$LOCAL_TEST_ROOT/displaced-exit.json" || return 1
+                        ;;
+                    mismatched_exit) printf '42\n' > "$LOCAL_WORKTREE/.ru/session.exit" ;;
+                    wrong_attempt)
+                        jq '.attempt_id = "local-attempt.Other001"' "$attempt/exit.json" > "$attempt/changed.json" &&
+                            mv -- "$attempt/changed.json" "$attempt/exit.json" || return 1
+                        ;;
+                    wrong_turn)
+                        jq '.turn = 1' "$attempt/exit.json" > "$attempt/changed.json" &&
+                            mv -- "$attempt/changed.json" "$attempt/exit.json" || return 1
+                        ;;
+                    wrong_phase)
+                        local_driver_publish_turn "$attempt" 2 generating 11111111-1111-4111-8111-111111111111 || return 1
+                        ;;
+                    wrong_current_attempt)
+                        jq '.attempt_id = "local-attempt.Other001"' "$attempt/current.json" > "$attempt/changed.json" &&
+                            mv -- "$attempt/changed.json" "$attempt/current.json" || return 1
+                        ;;
+                    invalid) printf 'not-an-exit-code\n' > "$LOCAL_WORKTREE/.ru/session.exit" ;;
+                    symlink_receipt)
+                        mv -- "$attempt/exit.json" "$LOCAL_TEST_ROOT/displaced-exit.json" &&
+                            ln -s "$LOCAL_TEST_ROOT/displaced-exit.json" "$attempt/exit.json" || return 1
+                        ;;
+                    symlink_current)
+                        mv -- "$attempt/current.json" "$LOCAL_TEST_ROOT/displaced-current.json" &&
+                            ln -s "$LOCAL_TEST_ROOT/displaced-current.json" "$attempt/current.json" || return 1
+                        ;;
+                    symlink_exit)
+                        mv -- "$LOCAL_WORKTREE/.ru/session.exit" "$LOCAL_TEST_ROOT/displaced.exit" &&
+                            ln -s "$LOCAL_TEST_ROOT/displaced.exit" "$LOCAL_WORKTREE/.ru/session.exit" || return 1
+                        ;;
+                esac
+                ;;
+        esac
+        observed=$(local_driver_get_session_state "$LOCAL_SESSION_NAME") || return 1
+        expected_state=error expected_code=null
+        case "$scenario" in
+            complete|complete_live) expected_state=complete expected_code=0 ;;
+            failed) expected_code=42 ;;
+        esac
+        assert_equals "$expected_state" "$(printf '%s' "$observed" | jq -r .state)" "$scenario only accepts a result for the current attempt and phase"
+        assert_equals "$expected_code" "$(printf '%s' "$observed" | jq -r .exit_code)" "$scenario never adopts an unbound exit code"
+        if [[ "$scenario" == complete_live ]]; then
+            assert_true local_fixture_alive "an owned pane may still be alive after publishing its valid terminal receipt"
+        fi
+        local_fixture_stop
+    done
+}
+
 test_local_completion_during_ownership_observation() {
     local scenario observed race_attempt expected_state expected_reason mode
     for scenario in complete failed invalid stale_waiting stale_generating wrong_attempt changed_attempt replacement missing symlink symlink_attempt; do
@@ -647,7 +727,7 @@ test_local_completion_during_ownership_observation() {
         : > "$LOCAL_TEST_ROOT/finish-on-observation"
         tmux() {
             if [[ "$1" == display-message && -f "$LOCAL_TEST_ROOT/finish-on-observation" ]]; then
-                # Hold the outer state query after its first receipt read.
+                # Hold the outer state query during its ownership observation.
                 # The real runner then consumes an answer and exits before
                 # that query can finish observing the original pane.
                 mv -- "$LOCAL_TEST_ROOT/finish-on-observation" "$LOCAL_TEST_ROOT/finish-observed" || return 1
@@ -702,7 +782,7 @@ test_local_completion_during_ownership_observation() {
             local_fixture_tmux "$@"
         }
         observed=$(local_driver_get_session_state "$LOCAL_SESSION_NAME") || return 1
-        assert_file_exists "$LOCAL_TEST_ROOT/finish-observed" "$scenario changes after the initial receipt check"
+        assert_file_exists "$LOCAL_TEST_ROOT/finish-observed" "$scenario changes during the ownership observation"
         assert_file_exists "$LOCAL_TEST_ROOT/finish-applied" "$scenario completes the controlled observation boundary"
         expected_state=error
         [[ "$scenario" != complete ]] || expected_state=complete
@@ -884,6 +964,7 @@ run_native_tmux_test test_interrupt_session_sends_ctrl_c
 run_test test_local_dialogue_resumes_exact_provider
 run_test test_local_turn_failures_preserve_real_exit
 run_test test_local_multiple_results_preserve_dialogue
+run_test test_local_terminal_receipt_binds_current_attempt
 run_test test_local_completion_during_ownership_observation
 run_test test_local_partial_launch_clears_prior_ownership
 run_test test_local_resumed_failure_and_identity_drift

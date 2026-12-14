@@ -10,6 +10,8 @@ set -uo pipefail
 
 SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 source "$SCRIPT_DIR/test_e2e_framework.sh"
+source_ru_function "local_driver_publish_turn"
+source_ru_function "local_driver_publish_exit"
 
 require_review_tools() {
     if ! command -v git &>/dev/null || ! command -v jq &>/dev/null || ! command -v python3 &>/dev/null; then
@@ -181,8 +183,12 @@ write_pipe_event() {
             mkdir -p "$wt_path/.ru"
             printf "%s\n" "$payload" | tee "$wt_path/.ru/session.log" >/dev/null
             if printf '%s\n' "$payload" | jq -e '.type == "result"' >/dev/null; then
-                local provider_rc=0
+                local provider_rc=0 attempt phase=complete
                 printf '%s\n' "$payload" | jq -e '.is_error == true or .status == "error"' >/dev/null && provider_rc=1
+                [[ "$provider_rc" -eq 0 ]] || phase=generating
+                attempt=$(jq -r .attempt_dir "$wt_path/.ru/session.state") || return 1
+                local_driver_publish_turn "$attempt" 1 "$phase" "" &&
+                    local_driver_publish_exit "$attempt" "$provider_rc" || return 1
                 printf '%s\n' "$provider_rc" > "$wt_path/.ru/session.exit.tmp" &&
                     mv "$wt_path/.ru/session.exit.tmp" "$wt_path/.ru/session.exit"
             elif printf '%s\n' "$payload" | head -1 | jq -e '.name == "AskUserQuestion"' >/dev/null; then
@@ -941,11 +947,13 @@ test_local_driver_direct_log_no_fifo_deadlock_and_nonzero_exit() {
         source_ru_function "json_escape"
         source_ru_function "local_driver_start_session"
         source_ru_function "local_driver_get_session_state"
+        source_ru_function "local_driver_exit_receipt"
         source_ru_function "local_driver_stop_session"
         source_ru_function "local_driver_session_record"
         source_ru_function "local_driver_owned_pane"
         source_ru_function "local_driver_question_prompt"
         source_ru_function "local_driver_publish_turn"
+        source_ru_function "local_driver_publish_exit"
         source_ru_function "local_driver_run_turns"
         log_error() { echo "ERR: $*" >&2; }
         get_worktree_for_session() {
@@ -1156,8 +1164,18 @@ def write_plan_and_complete(run_id, mapping_path, repo_id):
         f.write('{"type":"result","status":"success"}\n')
     with open(os.path.join(wt, ".ru", "session.log"), "w") as f:
         f.write('{"type":"result","status":"success"}\n')
-    with open(os.path.join(wt, ".ru", "session.exit"), "w") as f:
+    with open(os.path.join(wt, ".ru", "session.state")) as f:
+        session = json.load(f)
+    current = {"attempt_id": session["attempt_id"], "turn": 1, "state": "complete"}
+    for name, payload in [("current.json", current), ("exit.json", dict(current, exit_code=0))]:
+        path = os.path.join(session["attempt_dir"], name)
+        with open(path + ".tmp", "w") as f:
+            json.dump(payload, f)
+        os.replace(path + ".tmp", path)
+    exit_path = os.path.join(wt, ".ru", "session.exit")
+    with open(exit_path + ".tmp", "w") as f:
         f.write('0\n')
+    os.replace(exit_path + ".tmp", exit_path)
 
 def spawn_count(substr):
     if not os.path.exists(spawn_log):
