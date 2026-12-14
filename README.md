@@ -1833,6 +1833,13 @@ interactive review as well as the dashboard. Answers, templates, and skips are
 recorded only after delivery is confirmed; a refused send leaves the question
 pending so it can be retried.
 
+When an agent asks several questions together, both the dashboard and basic UI
+collect a response for every question before sending the group. Each response
+keeps its question text and heading, so repeated choices such as `Yes` and `No`
+remain unambiguous. Questions that allow several choices accept comma-separated
+option numbers. Canceling any selection sends nothing and leaves the whole
+group pending; confirmed delivery records every answer in the question history.
+
 External terminal prompts have a separate recovery path. A live yes/no
 confirmation appears in the question queue with explicit `yes` and `no`
 choices. Before answering, inspect the host identity or other details in the

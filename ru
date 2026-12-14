@@ -28034,6 +28034,40 @@ write_questions_queue() {
     fi
 }
 
+# Read a queue snapshot without acquiring a second state lock. Mutations call
+# this only while holding the lock; malformed state must never become an empty
+# queue that discards questions or already delivered answers.
+read_questions_queue_snapshot() {
+    local questions_file
+    questions_file=$(get_questions_file)
+    if [[ ! -e "$questions_file" ]]; then
+        printf '[]\n'
+        return 0
+    fi
+    if [[ ! -f "$questions_file" ]] || ! jq -ces '
+        if length == 1 then .[0] else error("Expected one question queue") end |
+        if type == "object" then .questions else . end |
+        if type == "array" and all(.[]; type == "object") then .
+        else error("Invalid question queue") end
+    ' "$questions_file"; then
+        log_error "Cannot update an unreadable or invalid question queue"
+        return 1
+    fi
+}
+
+queue_question_locked() {
+    local new_entry="$1" existing updated payload
+    existing=$(read_questions_queue_snapshot) || return 1
+    updated=$(printf '%s' "$existing" | jq -c --argjson entry "$new_entry" '
+        if any(.[]; .session_id == $entry.session_id and .id == $entry.id) then
+            map(if .session_id == $entry.session_id and .id == $entry.id and
+                .status == "stale" and $entry.reason == "external_prompt" then $entry else . end)
+        else . + [$entry] end
+    ') || return 1
+    payload=$(jq -nc --argjson questions "$updated" '{version:1,questions:$questions}') || return 1
+    write_json_atomic "$(get_questions_file)" "$payload"
+}
+
 queue_question() {
     local session_id="$1"
     local question_info="${2:-}"
@@ -28055,9 +28089,8 @@ queue_question() {
         info_json=$(jq -n --arg raw "$question_info" '{prompt:$raw}') || return 1
     fi
 
-    local now existing updated new_entry fingerprint
+    local now new_entry fingerprint
     now=$(date -u +%Y-%m-%dT%H:%M:%SZ)
-    existing=$(load_questions_queue)
 
     # Native panes supply text context; stream-json supplies a structured
     # AskUserQuestion object. Normalize both before any field access.
@@ -28104,17 +28137,9 @@ queue_question() {
     new_entry=$(printf '%s' "$new_entry" |
         jq -c --arg id "q-$fingerprint" '.id=$id') || return 1
 
-    updated=$(printf '%s' "$existing" | jq -c --argjson entry "$new_entry" '
-        (if type == "array" then . else .questions // [] end) as $arr
-        | if any($arr[]; .session_id == $entry.session_id and .id == $entry.id) then
-            $arr | map(if .session_id == $entry.session_id and .id == $entry.id and
-                .status == "stale" and $entry.reason == "external_prompt" then $entry else . end)
-          else
-            $arr + [$entry]
-          end
-    ') || return 1
-
-    write_questions_queue "$updated"
+    # Serialize the entire read/modify/write, not only the final rename. A
+    # standalone TUI may answer while the coordinator discovers another wait.
+    with_state_lock queue_question_locked "$new_entry"
 }
 
 has_pending_questions() {
@@ -28150,33 +28175,42 @@ update_question_in_queue() {
         return 1
     fi
 
-    local current updated
-    current=$(cat "$questions_file" 2>/dev/null || echo "{}")
-    if ! echo "$current" | jq empty >/dev/null 2>&1; then
-        log_warn "Questions queue is invalid JSON"
-        return 1
-    fi
-
-    updated=$(echo "$current" | jq --arg qid "$question_id" "$@" "$update_filter" 2>/dev/null) || return 1
-    if ! with_state_lock write_json_atomic "$questions_file" "$updated"; then
+    if ! with_state_lock update_question_in_queue_locked "$question_id" "$update_filter" "$@"; then
         log_warn "Failed to update question in queue"
         return 1
     fi
 }
 
+update_question_in_queue_locked() {
+    local question_id="$1" update_filter="$2" current updated
+    shift 2
+    current=$(read_questions_queue_snapshot) || return 1
+    if ! printf '%s' "$current" | jq -e --arg qid "$question_id" \
+        '[.[] | select(.id == $qid)] | length == 1' >/dev/null; then
+        log_error "Question is missing or ambiguous: $question_id"
+        return 1
+    fi
+    updated=$(printf '%s' "$current" | jq --arg qid "$question_id" "$@" "$update_filter") || return 1
+    updated=$(jq -nc --argjson questions "$updated" '{version:1,questions:$questions}') || return 1
+    write_json_atomic "$(get_questions_file)" "$updated"
+}
+
 mark_question_answered() {
     local question_id="$1"
     local answer="$2"
+    local answers="${3:-null}"
     local now
     now=$(date -u +%Y-%m-%dT%H:%M:%SZ)
 
     update_question_in_queue "$question_id" '
         if type=="array" then
-            map(if .id == $qid then . + {status:"answered", answered_at:$now, answer:$answer} else . end)
+            map(if .id == $qid then . + {status:"answered", answered_at:$now, answer:$answer}
+                + (if $answers != null then {answers:$answers} else {} end) else . end)
         else
-            .questions |= map(if .id == $qid then . + {status:"answered", answered_at:$now, answer:$answer} else . end)
+            .questions |= map(if .id == $qid then . + {status:"answered", answered_at:$now, answer:$answer}
+                + (if $answers != null then {answers:$answers} else {} end) else . end)
         end
-    ' --arg now "$now" --arg answer "$answer"
+    ' --arg now "$now" --arg answer "$answer" --argjson answers "$answers"
 }
 
 mark_question_skipped() {
@@ -28221,6 +28255,29 @@ send_question_answer() {
         return 0
     fi
 
+    local members answers=null
+    members=$(question_group_members "$question_json") || return 1
+    if [[ "$outcome" == answered ]] && printf '%s' "$members" | jq -e \
+        'length > 1 or any(.[]; .multi_select)' >/dev/null; then
+        # A single string cannot answer several distinct decisions. Bind each
+        # response to its displayed index, heading and prompt before delivery.
+        if ! answers=$(printf '%s' "$answer" | jq -ces --argjson members "$members" '
+            select(length == 1) | .[0].answers |
+            select(type == "array" and length == ($members | length)) |
+            select(all(to_entries[]; .key as $i | .value as $a | $members[$i] as $q |
+                $a.index == $q.index and $a.question == $q.prompt and $a.header == $q.header and
+                (if $q.multi_select then
+                    ($a.answer | type == "array" and length > 0 and length == (unique | length)) and
+                    all($a.answer[]; . as $choice | any($q.options[];
+                        (if type == "object" then .label else . end) == $choice))
+                 else ($a.answer | type == "string" and test("\\S") and (explode | index(0) == null)) end)))
+        '); then
+            log_error "Every question requires its own complete, labeled answer; the group remains pending"
+            return 1
+        fi
+        answer=$(jq -nc --argjson answers "$answers" '{answers:$answers}') || return 1
+    fi
+
     source_id=$(printf '%s' "$question_json" | jq -r '.source_id // .context.tool_use_id // empty') || return 1
     driver_send_to_session "$session_id" "$answer" "$source_id" || send_rc=$?
     if [[ "$send_rc" -ne 0 ]]; then
@@ -28231,7 +28288,7 @@ send_question_answer() {
     if [[ "$outcome" == skipped ]]; then
         mark_question_skipped "$question_id"
     else
-        mark_question_answered "$question_id" "$answer"
+        mark_question_answered "$question_id" "$answer" "$answers"
     fi
 }
 
@@ -28460,6 +28517,141 @@ question_get_options_lines() {
     ' 2>/dev/null
 }
 
+# Normalize all decisions in a provider question group. Preserve their order
+# and labels so identical option names in different questions remain distinct.
+question_group_members() {
+    local question_json="$1"
+    printf '%s' "$question_json" | jq -ce '
+        def text: type == "string" and test("\\S") and (explode | index(0) == null);
+        . as $root |
+        (if .questions != null then .questions
+         elif (.context | type) == "object" and .context.questions != null then .context.questions
+         else [$root] end) |
+        if type == "array" and length > 0 then . else error("Invalid question group") end |
+        to_entries | map(.key as $i | .value |
+            if type == "object" then . else error("Invalid question") end |
+            {index:($i+1),prompt:(.prompt // .question // (if $i == 0 then $root.prompt else null end)),
+             header:(.header // ""),options:(.options // (if $i == 0 then $root.options else [] end) // []),
+             recommended:(.recommended // (if $i == 0 then $root.recommended else null end) // ""),
+             multi_select:(.multiSelect // .multi_select // false)}) |
+        if all(.[]; (.prompt | text) and (.header | type == "string") and
+            (.multi_select | type == "boolean") and
+            (.options | type == "array" and all(.[];
+                if type == "object" then (.label | text and (test("[\r\n]") | not))
+                else text and (test("[\r\n]") | not) end)) and
+            (if .multi_select then (.options | length > 0) else true end))
+        then . else error("Invalid question prompt or options") end
+    '
+}
+
+# Automatic replies must cover every decision. A recommendation for only the
+# first question is insufficient, and multi-select recommendations must name
+# valid, distinct options before any reply reaches the waiting provider.
+question_recommended_answer() {
+    local members
+    members=$(question_group_members "$1") || return 1
+    printf '%s' "$members" | jq -cer '
+        def text: type == "string" and test("\\S") and (explode | index(0) == null);
+        map(. as $q | (.options | map(if type == "object" then .label else . end)) as $labels |
+            (if .multi_select and (.recommended | type) == "string" then [.recommended]
+             else .recommended end) as $answer |
+            if (if .multi_select then
+                    ($answer | type == "array" and length > 0 and length == (unique | length)) and
+                    all($answer[]; . as $choice | $labels | index($choice) != null)
+                else ($answer | text) and (($labels | length) == 0 or ($labels | index($answer)) != null)
+                end)
+            then {index:$q.index,header:$q.header,question:$q.prompt,answer:$answer}
+            else error("Every question needs a valid recommendation") end) |
+        if length == 1 and (.[0].answer | type) == "string" then .[0].answer
+        else {answers:.} | tojson end
+    '
+}
+
+# Gather the entire group before sending anything. Cancellation leaves every
+# decision pending, and a failed delivery can retry the complete same group.
+# Return 2 for a cancelled selection, preserving ordinary basic-mode behavior.
+answer_question_group() {
+    local question_json="$1" mode="$2" members count index member displayed
+    local answers='[]' answer answer_json prompt multi_select selection_prompt selected rc
+    local -a options=()
+    if printf '%s' "$question_json" | jq -e '.reason == "external_prompt" and .reply_mode != "literal"' >/dev/null; then
+        log_warn "Use the owned terminal for this prompt; ru does not collect its answer"
+        return 1
+    fi
+    members=$(question_group_members "$question_json") || return 1
+    count=$(printf '%s' "$members" | jq length) || return 1
+    for ((index=0; index<count; index++)); do
+        member=$(printf '%s' "$members" | jq -c --argjson i "$index" '.[$i]') || return 1
+        prompt=$(printf '%s' "$member" | jq -r --argjson count "$count" '
+            (if $count > 1 then "[\(.index)/\($count)] " else "" end) +
+            (if .header != "" then .header + ": " else "" end) + .prompt') || return 1
+        displayed=$(printf '%s' "$question_json" | jq -c --argjson member "$member" --arg prompt "$prompt" \
+            '. + {prompt:$prompt,options:$member.options,recommended:$member.recommended,questions:[$member]}') || return 1
+        multi_select=$(printf '%s' "$member" | jq -r .multi_select) || return 1
+        options=()
+        mapfile -t options < <(question_get_options_lines "$displayed")
+        rc=0 answer=""
+
+        if [[ "$multi_select" == true ]]; then
+            selection_prompt="$prompt"$'\n'
+            local option_index
+            for ((option_index=0; option_index<${#options[@]}; option_index++)); do
+                selection_prompt+="  $((option_index+1))) ${options[$option_index]}"$'\n'
+            done
+            selection_prompt+='Choose one or more numbers, separated by commas (blank cancels): '
+            if [[ "$mode" == dashboard ]]; then
+                selected=$(dashboard_prompt_line "$selection_prompt") || rc=$?
+            else
+                can_prompt || return 2
+                printf '%s' "$selection_prompt" >&2
+                IFS= read -r selected || rc=$?
+            fi
+            if [[ "$rc" -ne 0 ]] || ! answer_json=$(jq -nc --arg selected "$selected" --argjson member "$member" '
+                if ($selected | test("^[[:space:]]*[0-9]+([[:space:]]*,[[:space:]]*[0-9]+)*[[:space:]]*$"))
+                then ($selected | split(",") | map(gsub("[[:space:]]"; "") | tonumber - 1))
+                else error("Select at least one option") end |
+                select(length == (unique | length) and all(.[]; . >= 0 and . < ($member.options | length))) |
+                map(. as $i | $member.options[$i] | if type == "object" then .label else . end)
+            '); then
+                log_warn "Question group remains pending; no answers were sent"
+                return 2
+            fi
+            [[ -n "$answer_json" ]] || return 2
+        else
+            if [[ "$mode" == dashboard ]]; then
+                if [[ ${#options[@]} -gt 0 ]]; then
+                    [[ "$count" -le 1 ]] || options+=("Cancel (keep all questions pending)")
+                    answer=$(dashboard_prompt_choice "Answer: $prompt" "${options[@]}") || rc=$?
+                else
+                    answer=$(dashboard_prompt_line "Answer: $prompt ") || rc=$?
+                fi
+            else
+                show_question_basic_mode "$displayed"
+                answer=$(basic_mode_choose_answer "$displayed" "$count") || rc=$?
+            fi
+            if [[ "$rc" -ne 0 || -z "$answer" ||
+                  ( "$count" -gt 1 && "$answer" == "Cancel (keep all questions pending)" ) ]]; then
+                log_warn "Question group remains pending; no answers were sent"
+                return 2
+            fi
+            if [[ "$mode" == basic && "$count" -eq 1 && "$answer" == Skip ]]; then
+                send_question_answer "$question_json" skip skipped
+                return $?
+            fi
+            answer_json=$(jq -nc --arg answer "$answer" '$answer') || return 1
+        fi
+        answers=$(printf '%s' "$answers" | jq -c --argjson member "$member" --argjson answer "$answer_json" \
+            '. + [{index:$member.index,header:$member.header,question:$member.prompt,answer:$answer}]') || return 1
+    done
+
+    if [[ "$count" -eq 1 && "$multi_select" != true ]]; then
+        answer=$(printf '%s' "$answers" | jq -r '.[0].answer') || return 1
+    else
+        answer=$(jq -nc --argjson answers "$answers" '{answers:$answers}') || return 1
+    fi
+    send_question_answer "$question_json" "$answer"
+}
+
 dashboard_answer_question() {
     local questions_json="$1"
     local index="$2"
@@ -28472,31 +28664,7 @@ dashboard_answer_question() {
         return 1
     fi
 
-    local prompt recommended
-    prompt=$(question_get_prompt "$question_json")
-    recommended=$(question_get_recommended "$question_json")
-
-    local -a options=()
-    mapfile -t options < <(question_get_options_lines "$question_json")
-
-    local answer=""
-    if [[ ${#options[@]} -gt 0 ]]; then
-        local choice_prompt="Answer: ${prompt:-Choose an option}"
-        answer=$(dashboard_prompt_choice "$choice_prompt" "${options[@]}")
-        if [[ -z "$answer" && -n "$recommended" ]]; then
-            answer="$recommended"
-        fi
-    else
-        local choice_prompt="Answer: ${prompt:-Enter response}"
-        answer=$(dashboard_prompt_line "$choice_prompt ")
-    fi
-
-    if [[ -z "$answer" ]]; then
-        log_warn "No answer selected"
-        return 1
-    fi
-
-    send_question_answer "$question_json" "$answer"
+    answer_question_group "$question_json" dashboard
 }
 
 dashboard_skip_question() {
@@ -28738,11 +28906,15 @@ view_session_output() {
 open_drilldown() {
     local question_json="$1"
 
-    local repo_id session_id prompt recommended
+    local repo_id session_id prompt recommended grouped=false members
     repo_id=$(echo "$question_json" | jq -r '.repo // "unknown"' 2>/dev/null)
     session_id=$(question_get_session_id "$question_json")
     prompt=$(question_get_prompt "$question_json")
     recommended=$(question_get_recommended "$question_json")
+    members=$(question_group_members "$question_json") || return 1
+    if printf '%s' "$members" | jq -e 'length > 1 or any(.[]; .multi_select)' >/dev/null; then
+        grouped=true
+    fi
 
     local wt_path=""
     if [[ -n "$repo_id" ]]; then
@@ -28803,7 +28975,10 @@ open_drilldown() {
 
         local -a options=()
         mapfile -t options < <(question_get_options_lines "$question_json")
-        if [[ ${#options[@]} -gt 0 ]]; then
+        if [[ "$grouped" == true ]]; then
+            printf '\n  %sQUESTION GROUP%s\n' "${DASH_BOLD}" "${DASH_RESET}"
+            printf '  Complete every decision before submitting this group.\n'
+        elif [[ ${#options[@]} -gt 0 ]]; then
             printf '\n  %sOPTIONS%s\n' "${DASH_BOLD}" "${DASH_RESET}"
             [[ -n "${options[0]:-}" ]] && printf '  A: %s\n' "$(truncate_string "${options[0]}" "$width")"
             [[ -n "${options[1]:-}" ]] && printf '  B: %s\n' "$(truncate_string "${options[1]}" "$width")"
@@ -28828,13 +29003,21 @@ open_drilldown() {
 
         show_patch_summary "$wt_path" "$cols" "$plan_file" "$repo_id"
 
-        printf '\n  [a] Quick fix  [b] Alt fix  [c] %s  [p] Full patch  [v] View session  [ESC] Back\n' "$c_label"
+        if [[ "$grouped" == true ]]; then
+            printf '\n  [a/b/c] Answer group  [p] Full patch  [v] View session  [ESC] Back\n'
+        else
+            printf '\n  [a] Quick fix  [b] Alt fix  [c] %s  [p] Full patch  [v] View session  [ESC] Back\n' "$c_label"
+        fi
 
         local key
         key=$(read_keypress)
         case "$key" in
             $'\x1b'|q) return 0 ;;
             a|b)
+                if [[ "$grouped" == true ]]; then
+                    answer_question_group "$question_json" dashboard
+                    return $?
+                fi
                 local answer=""
                 if [[ "$key" == "a" ]]; then
                     answer="${options[0]:-}"
@@ -28851,6 +29034,10 @@ open_drilldown() {
                 return $?
                 ;;
             c)
+                if [[ "$grouped" == true ]]; then
+                    answer_question_group "$question_json" dashboard
+                    return $?
+                fi
                 if [[ -n "${options[2]:-}" ]]; then
                     local answer="${options[2]}"
                     send_question_answer "$question_json" "$answer"
@@ -30002,6 +30189,7 @@ show_question_basic_mode() {
 
 basic_mode_choose_answer() {
     local question_json="$1"
+    local group_count="${2:-1}"
     if printf '%s' "$question_json" | jq -e '.reason == "external_prompt" and .reply_mode != "literal"' >/dev/null; then
         log_warn "Use the owned terminal for this prompt; ru does not collect its answer"
         return 1
@@ -30022,7 +30210,11 @@ basic_mode_choose_answer() {
         return 0
     fi
 
-    options+=("Skip")
+    if [[ "$group_count" -gt 1 ]]; then
+        options+=("Cancel (keep all questions pending)")
+    else
+        options+=("Skip")
+    fi
 
     if [[ "$GUM_AVAILABLE" == "true" ]]; then
         gum choose --cursor="> " --header "Choose an option" "${options[@]}"
@@ -30070,19 +30262,9 @@ basic_mode_loop() {
         question_json=$(get_question_at_index "$filtered" "$i")
         [[ -z "$question_json" ]] && continue
 
-        show_question_basic_mode "$question_json"
-        local answer
-        answer=$(basic_mode_choose_answer "$question_json")
-        if [[ -z "$answer" ]]; then
-            log_warn "No answer selected"
-            continue
-        fi
-
-        if [[ "$answer" == "Skip" ]]; then
-            send_question_answer "$question_json" "skip" skipped || return $?
-        else
-            send_question_answer "$question_json" "$answer" || return $?
-        fi
+        local answer_rc=0
+        answer_question_group "$question_json" basic || answer_rc=$?
+        [[ "$answer_rc" -eq 0 ]] || return "$answer_rc"
     done
     return 0
 }
@@ -30373,9 +30555,12 @@ handle_question_non_interactive() {
     local question_info="$1"
     local session_id="$2"
 
-    local reason recommended
+    local reason recommended source_id
     reason=$(echo "$question_info" | jq -r '.reason // ""' 2>/dev/null || echo "")
-    recommended=$(echo "$question_info" | jq -r '.recommended // .context.questions[0].recommended // ""' 2>/dev/null || echo "")
+    source_id=$(printf '%s' "$question_info" | jq -r '
+        .source_id // .id // .tool_use_id //
+        (if (.context | type) == "object" then .context.tool_use_id else null end) // ""
+    ') || return 1
 
     # External prompts always require a human (credentials, conflicts, etc.)
     if [[ "$reason" == "external_prompt" ]]; then
@@ -30393,18 +30578,19 @@ handle_question_non_interactive() {
         skip)
             log_warn "[non-interactive] Skipping question"
             log_skipped_question "$question_info" "skip"
-            driver_send_to_session "$session_id" "skip"
+            driver_send_to_session "$session_id" "skip" "$source_id"
             return $?
             ;;
         auto)
-            if [[ "$reason" == "ask_user_question" && -n "$recommended" ]]; then
+            if [[ "$reason" == "ask_user_question" ]] &&
+               recommended=$(question_recommended_answer "$question_info" 2>/dev/null); then
                 log_info "[non-interactive] Auto-selecting: $recommended"
-                driver_send_to_session "$session_id" "$recommended"
+                driver_send_to_session "$session_id" "$recommended" "$source_id"
                 return $?
             fi
-            log_warn "[non-interactive] No recommended option, skipping"
+            log_warn "[non-interactive] No complete, valid recommendation, skipping"
             log_skipped_question "$question_info" "skip"
-            driver_send_to_session "$session_id" "skip"
+            driver_send_to_session "$session_id" "skip" "$source_id"
             return $?
             ;;
         *)

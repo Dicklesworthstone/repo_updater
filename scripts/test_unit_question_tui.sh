@@ -31,6 +31,9 @@ source_ru_function "write_json_atomic"
 source_ru_function "normalize_questions_json"
 source_ru_function "load_questions_queue"
 source_ru_function "write_questions_queue"
+source_ru_function "read_questions_queue_snapshot"
+source_ru_function "queue_question_locked"
+source_ru_function "update_question_in_queue_locked"
 source_ru_function "update_question_in_queue"
 source_ru_function "mark_question_answered"
 source_ru_function "mark_question_skipped"
@@ -42,6 +45,8 @@ source_ru_function "question_get_session_id"
 source_ru_function "question_get_prompt"
 source_ru_function "question_get_recommended"
 source_ru_function "question_get_options_lines"
+source_ru_function "question_group_members"
+source_ru_function "answer_question_group"
 source_ru_function "format_wait_info"
 source_ru_function "queue_question"
 source_ru_function "has_pending_questions"
@@ -65,8 +70,8 @@ driver_send_to_session() {
     fi
     return "${QUESTION_TEST_SEND_EXIT:-0}"
 }
-dashboard_prompt_choice() { printf '%s\n' "${QUESTION_TEST_ANSWER:-Yes}"; }
-dashboard_prompt_line() { printf '%s\n' "${QUESTION_TEST_ANSWER:-Yes}"; }
+dashboard_prompt_choice() { printf '%s\n' "${QUESTION_TEST_ANSWER-Yes}"; }
+dashboard_prompt_line() { printf '%s\n' "${QUESTION_TEST_ANSWER-Yes}"; }
 pick_review_template() { printf '%s\n' "${QUESTION_TEST_TEMPLATE:-Use the minimal fix}"; }
 can_prompt() { return 0; }
 review_orchestration_is_done() { return 0; }
@@ -582,6 +587,199 @@ test_question_ids_include_every_question_in_group() {
     assert_not_equals "$first_id" "$second_id" "The fallback identity binds the complete questions array"
 }
 
+test_grouped_questions_require_every_answer() {
+    setup_question_test
+    local info question delivery expected rc=0 QUESTION_TEST_SEND_EXIT=0
+    local GUM_AVAILABLE=false BOLD='' CYAN='' RESET=''
+    info='{"context":{"tool_use_id":"group-decision","questions":[{"question":"Which fix?","header":"Scope","options":[{"label":"Minimal"},{"label":"Full"}]},{"question":"Enable logging?","header":"Logging","options":[{"label":"Yes"},{"label":"No"}]}]}}'
+    queue_question session-group "$info" owner/group || return 1
+    question=$(load_questions_queue | jq -c '.[0]')
+
+    assert_fails "One unlabeled answer cannot dismiss a compound question" send_question_answer "$question" Minimal
+    assert_equals pending "$(load_questions_queue | jq -r '.[0].status')" "Incomplete grouped answers remain pending"
+    assert_false '[[ -f "$TEST_DIR/deliveries" ]]' "Refused partial answers never reach the provider"
+
+    run_with_input $'1\n2\n' basic_mode_loop || return 1
+    delivery=$(cut -f2- "$TEST_DIR/deliveries")
+    expected='[{"index":1,"header":"Scope","question":"Which fix?","answer":"Minimal"},{"index":2,"header":"Logging","question":"Enable logging?","answer":"No"}]'
+    assert_equals "$expected" "$(printf '%s' "$delivery" | jq -c .answers)" "One reply carries both decisions with their original labels and prompts"
+    assert_equals 1 "$(wc -l < "$TEST_DIR/deliveries" | tr -d ' ')" "The whole group is delivered exactly once"
+    assert_equals answered "$(load_questions_queue | jq -r '.[0].status')" "The completed group is marked answered"
+    assert_equals "$expected" "$(load_questions_queue | jq -c '.[0].answers')" "History retains every confirmed grouped answer"
+
+    # A later answer with an incorrect prompt cannot reuse a valid group shape.
+    delivery=$(printf '%s' "$delivery" | jq '.answers[1].question="A different decision?"')
+    send_question_answer "$question" "$delivery" || rc=$?
+    assert_equals 1 "$rc" "Group answers are bound to the question actually displayed"
+    assert_equals 1 "$(wc -l < "$TEST_DIR/deliveries" | tr -d ' ')" "Mismatched grouped answers do not reach the provider"
+}
+
+test_grouped_question_cancel_and_delivery_retry() {
+    setup_question_test
+    local question info QUESTION_TEST_SEND_EXIT=0 GUM_AVAILABLE=false BOLD='' CYAN='' RESET=''
+    info='{"questions":[{"question":"Choose the scope?","options":["Minimal","Full"]},{"question":"Explain the reason?","options":[]}]}'
+    queue_question session-cancel "$info" owner/cancel || return 1
+    question=$(load_questions_queue | jq -c '.[0]')
+
+    local rc=0
+    run_with_input $'1\n\n' basic_mode_loop || rc=$?
+    assert_equals 2 "$rc" "Cancelling a group stops basic mode without delivering a partial answer"
+    assert_equals pending "$(load_questions_queue | jq -r '.[0].status')" "Cancelling the second question keeps the whole group pending"
+    assert_false '[[ -f "$TEST_DIR/deliveries" ]]' "No partial reply is sent before cancellation"
+    assert_equals null "$(load_questions_queue | jq -r '.[0].answers')" "Cancelled selections are not recorded as answers"
+
+    rc=0
+    QUESTION_TEST_SEND_EXIT=42
+    run_with_input $'2\nKeep the original interface\n' basic_mode_loop || rc=$?
+    assert_equals 42 "$rc" "Grouped delivery retains the provider failure status"
+    assert_equals pending "$(load_questions_queue | jq -r '.[0].status')" "A failed grouped delivery remains retryable"
+    assert_equals null "$(load_questions_queue | jq -r '.[0].answers')" "An unconfirmed group has no delivered answer history"
+
+    QUESTION_TEST_SEND_EXIT=0
+    run_with_input $'1\nLimit the change to this bug\n' basic_mode_loop || return 1
+    assert_equals answered "$(load_questions_queue | jq -r '.[0].status')" "A complete retry records the group"
+    assert_equals 'Limit the change to this bug' "$(load_questions_queue | jq -r '.[0].answers[1].answer')" "The retry preserves the later free-text response"
+    assert_equals 2 "$(wc -l < "$TEST_DIR/deliveries" | tr -d ' ')" "Only complete reply attempts are delivered"
+}
+
+test_drilldown_answers_complete_groups() {
+    setup_question_test
+    local drill_key info question
+    for drill_key in a b c; do
+        info=$(jq -nc --arg id "drill-$drill_key" '{id:$id,questions:[
+            {question:"Apply the fix?",options:["Yes","No"]},
+            {question:"Enable logs?",options:["Yes","No"]}]}')
+        queue_question session-drill "$info" owner/drill || return 1
+        question=$(load_questions_queue | jq -c --arg id "drill-$drill_key" '.[] | select(.source_id==$id)')
+        (
+            source_ru_function open_drilldown
+            source_ru_function dashboard_prompt_choice
+            source_ru_function dashboard_prompt_line
+            source_ru_function truncate_string
+            get_worktree_path() { return 1; }
+            get_terminal_size() { printf '80 24\n'; }
+            clear_screen() { :; }
+            draw_hline() { :; }
+            print_wrapped_block() { :; }
+            show_patch_summary() { :; }
+            exit_alt_screen() { :; }
+            enter_alt_screen() { :; }
+            read_keypress() { printf '%s' "$drill_key"; }
+            DASH_BOLD='' DASH_RESET='' GUM_AVAILABLE=false
+            run_with_input $'1\n2\n' open_drilldown "$question" >/dev/null
+        ) || return 1
+        assert_equals '["Yes","No"]' "$(load_questions_queue | jq -c --arg id "drill-$drill_key" '.[] | select(.source_id==$id) | [.answers[].answer]')" "Drilldown '$drill_key' collects every group decision"
+    done
+    assert_equals 3 "$(wc -l < "$TEST_DIR/deliveries" | tr -d ' ')" "Each drilldown action delivers one complete group"
+}
+
+test_dashboard_grouped_and_multi_select_answers() {
+    setup_question_test
+    local info question QUESTION_TEST_SEND_EXIT=0 QUESTION_TEST_ANSWER=Yes
+    info='{"questions":[{"question":"Apply the fix?","options":["Yes","No"]},{"question":"Which checks?","header":"Checks","multiSelect":true,"options":[{"label":"Tests"},{"label":"Lint"},{"label":"Build"}]}]}'
+    queue_question session-dashboard-group "$info" owner/group || return 1
+    question=$(load_questions_queue | jq -c '.[0]')
+
+    # Use the real dashboard choice/read helpers with finite terminal input.
+    (
+        source_ru_function dashboard_prompt_choice
+        source_ru_function dashboard_prompt_line
+        exit_alt_screen() { :; }
+        enter_alt_screen() { :; }
+        GUM_AVAILABLE=false
+        run_with_input $'1\n1, 3\n' dashboard_answer_question "[$question]" 0
+    ) || return 1
+    assert_equals '["Tests","Build"]' "$(load_questions_queue | jq -c '.[0].answers[1].answer')" "Multi-select retains all chosen options as an array"
+    assert_equals Yes "$(load_questions_queue | jq -r '.[0].answers[0].answer')" "The first question retains its own answer"
+    assert_equals 1 "$(wc -l < "$TEST_DIR/deliveries" | tr -d ' ')" "Dashboard sends one complete grouped reply"
+
+    # Multi-select must work on its own too, and invalid selections never send.
+    info='{"questions":[{"question":"Which platforms?","multiSelect":true,"options":["Linux","macOS"]}]}'
+    queue_question session-multi "$info" owner/multi || return 1
+    question=$(load_questions_queue | jq -c '.[] | select(.session_id=="session-multi")')
+    local invalid
+    for invalid in '1,1' '0' '3' 'x' ''; do
+        local rc=0 QUESTION_TEST_ANSWER="$invalid"
+        dashboard_answer_question "[$question]" 0 || rc=$?
+        assert_equals 2 "$rc" "Invalid or cancelled multi-select '$invalid' preserves the question"
+    done
+    assert_equals pending "$(load_questions_queue | jq -r '.[] | select(.session_id=="session-multi") | .status')" "Invalid multi-select stays pending"
+    assert_equals 1 "$(wc -l < "$TEST_DIR/deliveries" | tr -d ' ')" "Invalid multi-select values never reach the provider"
+    QUESTION_TEST_ANSWER='2,1'
+    dashboard_answer_question "[$question]" 0 || return 1
+    assert_equals '["macOS","Linux"]' "$(load_questions_queue | jq -c '.[] | select(.session_id=="session-multi") | .answers[0].answer')" "A standalone multi-select also retains the complete selection"
+}
+
+test_question_queue_concurrent_mutations_preserve_state() {
+    setup_question_test
+    local q1 q2 first_pid second_pid mode attempt first_rc second_rc
+    q1=$(create_test_question q-concurrent session-first)
+    q2='{"id":"provider-second","questions":[{"prompt":"Second session decision?","options":["Yes","No"]}]}'
+    for mode in answer-first enqueue-first; do
+        write_questions_queue "[$q1]" || return 1
+        local ready="$TEST_DIR/$mode.ready" contender="$TEST_DIR/$mode.contender" release="$TEST_DIR/$mode.release"
+        (
+            acquire_state_lock() {
+                source_ru_function acquire_state_lock
+                acquire_state_lock || return 1
+                : > "$ready"
+                for ((attempt=0; attempt<1000; attempt++)); do
+                    [[ ! -f "$release" ]] || return 0
+                    sleep 0.01
+                done
+                return 1
+            }
+            if [[ "$mode" == answer-first ]]; then
+                mark_question_answered q-concurrent Yes
+            else
+                queue_question session-second "$q2" owner/second
+            fi
+        ) &
+        first_pid=$!
+        for ((attempt=0; attempt<1000; attempt++)); do
+            [[ ! -f "$ready" ]] || break
+            sleep 0.01
+        done
+        [[ -f "$ready" ]] || { kill "$first_pid" 2>/dev/null; wait "$first_pid" 2>/dev/null; return 1; }
+        (
+            acquire_state_lock() {
+                : > "$contender"
+                source_ru_function acquire_state_lock
+                acquire_state_lock
+            }
+            if [[ "$mode" == answer-first ]]; then
+                queue_question session-second "$q2" owner/second
+            else
+                mark_question_answered q-concurrent Yes
+            fi
+        ) &
+        second_pid=$!
+        for ((attempt=0; attempt<1000; attempt++)); do
+            [[ ! -f "$contender" ]] || break
+            sleep 0.01
+        done
+        : > "$release"
+        first_rc=0 second_rc=0
+        wait "$first_pid" || first_rc=$?
+        wait "$second_pid" || second_rc=$?
+        assert_equals 0 "$first_rc" "$mode first state transaction succeeds"
+        assert_equals 0 "$second_rc" "$mode overlapping state transaction succeeds"
+        assert_equals 2 "$(load_questions_queue | jq length)" "$mode retains both sessions despite overlapping read/write attempts"
+        assert_equals answered "$(load_questions_queue | jq -r '.[] | select(.id=="q-concurrent") | .status')" "$mode preserves the confirmed answer"
+        assert_equals pending "$(load_questions_queue | jq -r '.[] | select(.session_id=="session-second") | .status')" "$mode preserves the newly discovered question"
+    done
+}
+
+test_question_queue_invalid_state_is_preserved() {
+    setup_question_test
+    local questions_file
+    questions_file=$(get_questions_file)
+    printf '{broken queue\n' > "$questions_file"
+    assert_fails "Malformed state prevents enqueue instead of silently clearing history" queue_question session-broken '{"prompt":"Proceed?"}' owner/broken
+    assert_fails "Malformed state prevents answer recording" mark_question_answered q-missing Yes
+    assert_equals '{broken queue' "$(cat "$questions_file")" "Both rejected mutations preserve the original malformed bytes"
+}
+
 test_question_delivery_confirmation_and_retry() {
     setup_question_test
     local question rc=0 QUESTION_TEST_SEND_EXIT=42
@@ -881,6 +1079,12 @@ run_test test_question_dedup
 run_test test_queue_accepts_native_text_and_distinct_questions
 run_test test_question_ids_scope_provider_identity_to_one_session
 run_test test_question_ids_include_every_question_in_group
+run_test test_grouped_questions_require_every_answer
+run_test test_grouped_question_cancel_and_delivery_retry
+run_test test_drilldown_answers_complete_groups
+run_test test_dashboard_grouped_and_multi_select_answers
+run_test test_question_queue_concurrent_mutations_preserve_state
+run_test test_question_queue_invalid_state_is_preserved
 run_test test_question_delivery_confirmation_and_retry
 run_test test_dashboard_answer_and_template_preserve_refused_questions
 run_test test_basic_mode_routes_answer_and_skip
