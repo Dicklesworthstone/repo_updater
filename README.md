@@ -2609,6 +2609,13 @@ Each repository goes through a structured three-phase workflow that separates pl
 - Progress is recorded in `.git/ru-release/<tag>.json`, so rerunning a failed release continues it without a second commit, tag or release
 - Respects per-repo release strategy configuration (`never`, `auto`, `tag-only`, `gh-release`)
 
+Phase timeouts bound NTM prompt delivery, completion waits, rate-limit recovery,
+and pane inspection. ru terminates blocked transport processes when the remaining
+budget expires. Cancellation waits for those processes to stop before saving the
+interrupted run's checkpoint. Startup and session cleanup have separate bounded
+waits, so an expired phase can still attempt to stop its owned session. Each phase
+retains command stdout and stderr in the repository's run artifacts for diagnosis.
+
 **Execution modes:**
 
 | Mode | Behavior |

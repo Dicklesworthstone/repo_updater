@@ -13669,8 +13669,8 @@ capture_final_artifacts() {
 
     # Capture pane output before session is killed (CRITICAL)
     if [[ -n "$session_name" ]]; then
-        local pane_tail
-        if pane_tail=$(sweep_capture_pane_output "$session_name" 400); then
+        local pane_tail sweep_transport_cleanup=true
+        if sweep_capture_transport pane_tail 0 5 sweep_capture_pane_output "$session_name" 400; then
             printf '%s\n' "$pane_tail" > "${artifact_dir}/pane_tail.txt"
         else
             printf '(owned session unavailable: %s)\n' "$session_name" > "${artifact_dir}/pane_tail.txt"
@@ -26562,6 +26562,132 @@ local_driver_session_alive() {
 # Uses ntm robot mode API for advanced session orchestration
 #------------------------------------------------------------------------------
 
+# Keep the shell that owns the sweep checkpoint handlers responsive while a
+# transport is blocked. The shared AI supervisor owns and drains its worker's
+# process group; only this wrapper watches the sweep cancellation marker.
+sweep_transport_cancel_requested() {
+    [[ "${sweep_transport_cleanup:-false}" != true ]] &&
+        { agent_sweep_cancel_requested || [[ -n "${sweep_startup_signal:-}" ]]; }
+}
+
+sweep_supervise_transport() {
+    local sweep_timeout="$1"
+    shift
+    local sweep_supervisor_pid='' sweep_signal='' sweep_cancelled=false sweep_rc=0
+    local sweep_timer_pid='' sweep_timed_out=false sweep_timer_rc=0
+    local sweep_previous_int sweep_previous_term
+    sweep_previous_int=$(trap -p INT)
+    sweep_previous_term=$(trap -p TERM)
+    trap 'sweep_signal=INT; if [[ -n "$sweep_supervisor_pid" ]]; then kill -TERM "$sweep_supervisor_pid" 2>/dev/null || true; fi' INT
+    trap 'sweep_signal=TERM; if [[ -n "$sweep_supervisor_pid" ]]; then kill -TERM "$sweep_supervisor_pid" 2>/dev/null || true; fi' TERM
+    # SECONDS is integral and can roll over immediately after a call starts.
+    # An owned relative timer grants the complete requested interval; retain
+    # the shared supervisor's coarse deadline only as a later fallback.
+    command sleep "$sweep_timeout" &
+    sweep_timer_pid=$!
+    supervise_ai_deadline "$((SECONDS + sweep_timeout + 1))" "$@" <&0 &
+    sweep_supervisor_pid=$!
+    if [[ -n "$sweep_signal" ]]; then kill -TERM "$sweep_supervisor_pid" 2>/dev/null || true; fi
+    while kill -0 "$sweep_supervisor_pid" 2>/dev/null; do
+        if sweep_transport_cancel_requested; then
+            sweep_cancelled=true
+            kill -TERM "$sweep_supervisor_pid" 2>/dev/null || true
+            break
+        fi
+        [[ -z "$sweep_signal" ]] || break
+        if ! kill -0 "$sweep_timer_pid" 2>/dev/null; then
+            wait "$sweep_timer_pid" || sweep_timer_rc=$?
+            sweep_timed_out=true
+            kill -TERM "$sweep_supervisor_pid" 2>/dev/null || true
+            break
+        fi
+        sleep 0.05 || true
+    done
+    wait "$sweep_supervisor_pid" || sweep_rc=$?
+    if ! kill -0 "$sweep_timer_pid" 2>/dev/null; then
+        wait "$sweep_timer_pid" || sweep_timer_rc=$?
+        sweep_timed_out=true
+    fi
+    if [[ -n "$sweep_signal" || "$sweep_cancelled" == true || "$sweep_timed_out" == true ]]; then
+        # wait can itself be interrupted. Never resume checkpoint cleanup
+        # before the supervisor has terminated all of its owned children.
+        while kill -0 "$sweep_supervisor_pid" 2>/dev/null; do
+            wait "$sweep_supervisor_pid" 2>/dev/null || true
+        done
+        if [[ -n "$sweep_signal" || "$sweep_cancelled" == true ]]; then
+            sweep_rc=143
+        elif [[ "$sweep_timer_rc" -eq 0 ]]; then
+            sweep_rc=124
+        else
+            sweep_rc=3
+        fi
+    fi
+    kill -TERM "$sweep_timer_pid" 2>/dev/null || true
+    wait "$sweep_timer_pid" 2>/dev/null || true
+    trap - INT TERM
+    [[ -z "$sweep_previous_int" ]] || eval "$sweep_previous_int"
+    [[ -z "$sweep_previous_term" ]] || eval "$sweep_previous_term"
+    # Re-deliver the original signal only after restoring the caller's real
+    # handler (or its default disposition), so serial sweeps save checkpoints.
+    [[ -z "$sweep_signal" ]] || kill -s "$sweep_signal" "${BASHPID:-$$}"
+    return "$sweep_rc"
+}
+
+# Capture into a caller variable instead of $(...), which defers the caller's
+# signal trap. Deadlines are epoch seconds; the existing supervisor uses one
+# inherited SECONDS budget. Nested captures remain inside its owned group.
+sweep_capture_transport() {
+    local _sweep_dest="$1" _sweep_deadline="$2" _sweep_limit="$3"
+    shift 3
+    local _sweep_now _sweep_remaining _sweep_dir _sweep_root _sweep_rc=0 _sweep_value
+    [[ "$_sweep_dest" =~ ^[a-zA-Z_][a-zA-Z0-9_]*$ &&
+       "$_sweep_deadline" =~ ^[0-9]+$ && "$_sweep_limit" =~ ^[1-9][0-9]{0,8}$ ]] || return 4
+    printf -v "$_sweep_dest" '%s' ''
+    if sweep_transport_cancel_requested; then return 143; fi
+    _sweep_now=$(date +%s) || return 3
+    _sweep_remaining=$_sweep_limit
+    if [[ "$_sweep_deadline" -gt 0 ]]; then
+        (( _sweep_deadline > _sweep_now )) || return 124
+        (( _sweep_remaining <= _sweep_deadline - _sweep_now )) || _sweep_remaining=$((_sweep_deadline - _sweep_now))
+    fi
+    _sweep_root="${artifact_dir:-${RUN_ARTIFACTS_DIR:-${TMPDIR:-/tmp}}}"
+    if [[ ! -d "$_sweep_root" || -L "$_sweep_root" ]]; then _sweep_root="${TMPDIR:-/tmp}"; fi
+    _sweep_dir=$(mktemp -d "${_sweep_root%/}/ntm-command.XXXXXXXX") || return 3
+    if [[ "${sweep_transport_worker_active:-false}" == true ]]; then
+        "$@" > "$_sweep_dir/stdout" 2> "$_sweep_dir/stderr" || _sweep_rc=$?
+    else
+        local sweep_transport_worker_active=true
+        sweep_supervise_transport "$_sweep_remaining" "$_sweep_dir/stdout" "$_sweep_dir/stderr" "$@" || _sweep_rc=$?
+    fi
+    _sweep_value=$(cat "$_sweep_dir/stdout") || return 3
+    printf -v "$_sweep_dest" '%s' "$_sweep_value"
+    cat "$_sweep_dir/stderr" >&2 || return 3
+    if sweep_transport_cancel_requested; then return 143; fi
+    if [[ "$_sweep_rc" -ne 130 && "$_sweep_rc" -ne 143 && "$_sweep_deadline" -gt 0 && "$(date +%s)" -ge "$_sweep_deadline" ]]; then return 124; fi
+    return "$_sweep_rc"
+}
+
+# An early success envelope followed by a hung process is not success. Keep
+# attributable spawn topology for guarded cleanup, but never turn a refused
+# RESOURCE_BUSY response into ownership of the preexisting session.
+sweep_transport_failure() {
+    local session="$1" rc="$2" operation="$3" partial="${4:-}" code message
+    case "$rc" in
+        124) code=TIMEOUT; message="NTM $operation exceeded its transport deadline" ;;
+        130|143) code=CANCELED; message="NTM $operation was cancelled" ;;
+        *) return "$rc" ;;
+    esac
+    if ! run_with_input "$partial" jq -ces --arg code "$code" --arg message "$message" '
+        select(length == 1) | .[0] | select(type == "object") |
+        (if .error_code == "RESOURCE_BUSY" then del(.agents) else . end) |
+        . + {success:false,error_code:$code,error:$message,timed_out:($code == "TIMEOUT")}
+    ' 2>/dev/null; then
+        jq -cn --arg session "$session" --arg code "$code" --arg message "$message" \
+            '{success:false,session:$session,error_code:$code,error:$message,timed_out:($code == "TIMEOUT")}'
+    fi
+    return "$rc"
+}
+
 # Check if ntm is available and functional with distinct error codes.
 # Returns:
 #   0 - ntm available and functional
@@ -26578,7 +26704,9 @@ ntm_check_available() {
         return 1  # Not installed
     fi
     # Verify robot mode works (fast, side-effect-free check)
-    if ! ntm --robot-status &>/dev/null; then
+    # shellcheck disable=SC2034 # The capture retains stdout; availability only needs its status.
+    local status_output
+    if ! sweep_capture_transport status_output "${sweep_phase_deadline:-0}" 5 ntm --robot-status &>/dev/null; then
         return 2  # Installed but not functional
     fi
     return 0  # Available and functional
@@ -26652,11 +26780,11 @@ ntm_spawn_session() {
     [[ ! -d "$workdir" ]] && { echo '{"success":false,"error":"workdir does not exist"}'; return 1; }
 
     # Spawn with wait-for-ready using robot mode
-    if output=$(ntm --robot-spawn="$session" \
+    if sweep_capture_transport output "${sweep_phase_deadline:-0}" "$timeout" ntm --robot-spawn="$session" \
         --spawn-cc=1 \
         --spawn-wait \
         --spawn-dir="$workdir" \
-        --ready-timeout="${timeout}s"); then
+        --ready-timeout="${timeout}s"; then
         if ntm_robot_response_ok "$output" spawn "$session"; then
             printf '%s\n' "$output"
             return 0
@@ -26670,6 +26798,9 @@ ntm_spawn_session() {
         return 1
     else
         local exit_code=$?
+        case "$exit_code" in
+            124|130|143) sweep_transport_failure "$session" "$exit_code" spawn "$output"; return "$exit_code" ;;
+        esac
         # Output may contain JSON error details
         if [[ -n "$output" ]]; then
             echo "$output"
@@ -26704,9 +26835,7 @@ ntm_send_prompt() {
         target_args=(--panes="$pane_uid" --type=claude)
     fi
 
-    if output=$(ntm --robot-send="$session" \
-        --msg-file=- \
-        "${target_args[@]}" < <(printf '%s' "$prompt")); then
+    if sweep_capture_transport output "${sweep_phase_deadline:-0}" 30 ntm_submit_prompt "$session" "$prompt" "${target_args[@]}"; then
         if ntm_robot_response_ok "$output" send "$session"; then
             printf '%s\n' "$output"
             return 0
@@ -26720,6 +26849,9 @@ ntm_send_prompt() {
         return 1
     else
         local exit_code=$?
+        case "$exit_code" in
+            124|130|143) sweep_transport_failure "$session" "$exit_code" send "$output"; return "$exit_code" ;;
+        esac
         if [[ -n "$output" ]]; then
             echo "$output"
         else
@@ -26727,6 +26859,14 @@ ntm_send_prompt() {
         fi
         return $exit_code
     fi
+}
+
+# The stdin writer and NTM reader must share the supervisor's process group.
+# Creating the process substitution outside it can strand a blocked writer.
+ntm_submit_prompt() {
+    local session="$1" prompt="$2"
+    shift 2
+    ntm --robot-send="$session" --msg-file=- "$@" < <(printf '%s' "$prompt")
 }
 
 # Wait for Claude Code agent to complete work and return to idle state.
@@ -26753,8 +26893,11 @@ ntm_wait_completion() {
     # A fresh request must leave WAITING before returning. Once recovery has
     # observed its ERROR transition, completion can occur during the cooldown.
     [[ "$require_transition" != true ]] || wait_args+=(--transition)
-    output=$(ntm "${wait_args[@]}")
-    exit_code=$?
+    exit_code=0
+    sweep_capture_transport output "${sweep_phase_deadline:-0}" "$timeout" ntm "${wait_args[@]}" || exit_code=$?
+    case "$exit_code" in
+        124|130|143) sweep_transport_failure "$session" "$exit_code" wait "$output"; return "$exit_code" ;;
+    esac
 
     if [[ $exit_code -eq 0 ]] && ! ntm_robot_response_ok "$output" wait "$session"; then
         log_error "NTM did not confirm completion for $session"
@@ -26816,9 +26959,21 @@ sweep_session_binding_ok() {
     pane=$(run_with_input "$record" jq -r .pane) || return 1
     pane_uid=$(run_with_input "$record" jq -r .pane_uid) || return 1
     server_pid=$(run_with_input "$record" jq -r .server_pid) || return 1
-    observed=$(tmux display-message -p -t "$pane_uid" \
-        '#{session_id} #{session_name} #{window_index}.#{pane_index} #{pane_id} #{pid}' 2>/dev/null) || return 1
+    sweep_capture_transport observed "${sweep_phase_deadline:-0}" 5 tmux display-message -p -t "$pane_uid" \
+        '#{session_id} #{session_name} #{window_index}.#{pane_index} #{pane_id} #{pid}' 2>/dev/null || return $?
     [[ "$observed" == "$tmux_id $session $pane $pane_uid $server_pid" ]]
+}
+
+# Ownership checks are transport too. Keep a timed-out or cancelled probe
+# distinct from a completed check that proved the pane was replaced.
+sweep_require_session_binding() {
+    local record="$1" session="$2" message="$3" binding_rc=0
+    sweep_session_binding_ok "$record" || binding_rc=$?
+    case "$binding_rc" in
+        0) return 0 ;;
+        124|130|143) sweep_transport_failure "$session" "$binding_rc" 'ownership check'; return "$binding_rc" ;;
+        *) sweep_wait_failure "$session" SESSION_NOT_FOUND "$message"; return 1 ;;
+    esac
 }
 
 # A failed spawn may still identify the pane it created. Bind through that
@@ -26826,6 +26981,7 @@ sweep_session_binding_ok() {
 # RESOURCE_BUSY explicitly refuses ownership, even if it includes topology.
 sweep_register_session() {
     local session="$1" response="$2" agent pane pane_uid observed tmux_id server_pid record file
+    local sweep_phase_deadline=0 sweep_transport_cleanup=true
     [[ "$session" =~ ^ru_sweep_[A-Za-z0-9_]+$ && -n "${SWEEP_SESSION_DIR:-}" &&
        -d "$SWEEP_SESSION_DIR" && ! -L "$SWEEP_SESSION_DIR" ]] || return 1
     file="$SWEEP_SESSION_DIR/$session.json"
@@ -26840,8 +26996,8 @@ sweep_register_session() {
     ' 2>/dev/null) || return 1
     pane=$(run_with_input "$agent" jq -r .pane) || return 1
     pane_uid=$(run_with_input "$agent" jq -r .pane_id) || return 1
-    observed=$(tmux display-message -p -t "$pane_uid" \
-        '#{session_id} #{session_name} #{window_index}.#{pane_index} #{pane_id} #{pid}' 2>/dev/null) || return 1
+    sweep_capture_transport observed 0 5 tmux display-message -p -t "$pane_uid" \
+        '#{session_id} #{session_name} #{window_index}.#{pane_index} #{pane_id} #{pid}' 2>/dev/null || return $?
     tmux_id="${observed%% *}"
     server_pid="${observed##* }"
     [[ "$tmux_id" =~ ^\$[0-9]+$ && "$server_pid" =~ ^[1-9][0-9]*$ &&
@@ -26858,10 +27014,13 @@ sweep_register_session() {
 
 sweep_send_prompt() {
     local session="$1" prompt="$2" deadline="${3:-0}" record pane_uid output rc=0
-    record=$(sweep_session_record "$session") && sweep_session_binding_ok "$record" || {
+    [[ "$deadline" -gt 0 ]] || deadline=$(($(date +%s) + 30))
+    local sweep_phase_deadline="$deadline"
+    record=$(sweep_session_record "$session") || {
         sweep_wait_failure "$session" SESSION_NOT_FOUND "Owned sweep session is unavailable before prompt delivery"
         return 1
     }
+    sweep_require_session_binding "$record" "$session" "Owned sweep session is unavailable before prompt delivery" || return $?
     if ! agent_sweep_backoff_wait_if_needed "$deadline"; then
         if agent_sweep_cancel_requested; then
             sweep_wait_failure "$session" CANCELED "Agent-sweep was cancelled before prompt delivery"
@@ -26876,15 +27035,14 @@ sweep_send_prompt() {
         sweep_wait_failure "$session" CANCELED "Agent-sweep was cancelled before prompt delivery"
         return 1
     }
-    sweep_session_binding_ok "$record" || {
-        sweep_wait_failure "$session" SESSION_NOT_FOUND "Owned sweep session changed before prompt delivery"
-        return 1
-    }
+    sweep_require_session_binding "$record" "$session" "Owned sweep session changed before prompt delivery" || return $?
     pane_uid=$(run_with_input "$record" jq -r .pane_uid) || return 1
-    output=$(ntm_send_prompt "$session" "$prompt" "$pane_uid") || rc=$?
-    if [[ "$rc" -eq 0 ]] && ! sweep_session_binding_ok "$record"; then
-        sweep_wait_failure "$session" SESSION_NOT_FOUND "Owned sweep session changed during prompt delivery"
-        return 1
+    sweep_capture_transport output "$deadline" 30 ntm_send_prompt "$session" "$prompt" "$pane_uid" || rc=$?
+    case "$rc" in
+        124|130|143) sweep_transport_failure "$session" "$rc" send "$output"; return "$rc" ;;
+    esac
+    if [[ "$rc" -eq 0 ]]; then
+        sweep_require_session_binding "$record" "$session" "Owned sweep session changed during prompt delivery" || return $?
     fi
     printf '%s\n' "$output"
     return "$rc"
@@ -26925,27 +27083,26 @@ sweep_wait_failure() {
 
 sweep_wait_completion() {
     local session="$1" timeout="${2:-300}" deadline="${3:-0}" record pane_uid output rc
-    local now remaining probe clear_output transition=true
+    local now remaining probe clear_output probe_rc transition=true
     [[ "$timeout" =~ ^[1-9][0-9]{0,8}$ ]] || {
         sweep_wait_failure "$session" INVALID_ARGS "Expected a positive phase timeout in seconds"
         return 1
     }
-    record=$(sweep_session_record "$session") && sweep_session_binding_ok "$record" || {
+    now=$(date +%s)
+    [[ "$deadline" -gt 0 ]] || deadline=$((now + timeout))
+    local sweep_phase_deadline="$deadline"
+    record=$(sweep_session_record "$session") || {
         sweep_wait_failure "$session" SESSION_NOT_FOUND "Owned sweep session is unavailable"
         return 1
     }
+    sweep_require_session_binding "$record" "$session" "Owned sweep session is unavailable" || return $?
     pane_uid=$(run_with_input "$record" jq -r .pane_uid) || return 1
-    now=$(date +%s)
-    [[ "$deadline" -gt 0 ]] || deadline=$((now + timeout))
     while true; do
         agent_sweep_check_cancelled || {
             sweep_wait_failure "$session" CANCELED "Agent-sweep was cancelled"
             return 1
         }
-        sweep_session_binding_ok "$record" || {
-            sweep_wait_failure "$session" SESSION_NOT_FOUND "Owned sweep session changed during completion"
-            return 1
-        }
+        sweep_require_session_binding "$record" "$session" "Owned sweep session changed during completion" || return $?
         now=$(date +%s)
         remaining=$((deadline - now))
         if [[ "$remaining" -le 0 ]]; then
@@ -26953,11 +27110,11 @@ sweep_wait_completion() {
             return 1
         fi
         rc=0
-        output=$(ntm_wait_completion "$session" "$remaining" "$pane_uid" "$transition") || rc=$?
-        sweep_session_binding_ok "$record" || {
-            sweep_wait_failure "$session" SESSION_NOT_FOUND "Owned sweep session changed during completion"
-            return 1
-        }
+        sweep_capture_transport output "$deadline" "$remaining" ntm_wait_completion "$session" "$remaining" "$pane_uid" "$transition" || rc=$?
+        case "$rc" in
+            124|130|143) sweep_transport_failure "$session" "$rc" wait "$output"; return "$rc" ;;
+        esac
+        sweep_require_session_binding "$record" "$session" "Owned sweep session changed during completion" || return $?
         if [[ "$rc" -eq 0 ]]; then
             if ! sweep_wait_receipt_matches "$output" "$session" idle "$pane_uid"; then
                 sweep_wait_failure "$session" INVALID_RESPONSE "NTM did not confirm completion of the owned pane"
@@ -26978,10 +27135,14 @@ sweep_wait_completion() {
             printf '%s\n' "$output"
             return "$rc"
         fi
-        probe=$(ntm --robot-wait="$session" --condition=rate_limited \
-            --wait-timeout=1s --panes="$pane_uid" --type=claude) || probe=""
-        if ! sweep_session_binding_ok "$record" ||
-           ! sweep_wait_receipt_matches "$probe" "$session" rate_limited "$pane_uid"; then
+        probe_rc=0
+        sweep_capture_transport probe "$deadline" 5 ntm --robot-wait="$session" --condition=rate_limited \
+            --wait-timeout=1s --panes="$pane_uid" --type=claude || probe_rc=$?
+        case "$probe_rc" in
+            124|130|143) sweep_transport_failure "$session" "$probe_rc" 'rate-limit check' "$probe"; return "$probe_rc" ;;
+        esac
+        sweep_require_session_binding "$record" "$session" "Owned sweep session changed during rate-limit inspection" || return $?
+        if [[ "$probe_rc" -ne 0 ]] || ! sweep_wait_receipt_matches "$probe" "$session" rate_limited "$pane_uid"; then
             printf '%s\n' "$output"
             return "$rc"
         fi
@@ -27001,22 +27162,19 @@ sweep_wait_completion() {
             sweep_wait_failure "$session" CANCELED "Agent-sweep was cancelled after provider cooldown"
             return 1
         }
-        sweep_session_binding_ok "$record" || {
-            sweep_wait_failure "$session" SESSION_NOT_FOUND "Owned sweep session is unavailable after cooldown"
-            return 1
-        }
+        sweep_require_session_binding "$record" "$session" "Owned sweep session is unavailable after cooldown" || return $?
         remaining=$((deadline - $(date +%s)))
         if [[ "$remaining" -le 0 ]]; then
             sweep_wait_failure "$session" TIMEOUT "The original planning phase deadline expired during provider cooldown"
             return 1
         fi
         rc=0
-        clear_output=$(ntm --robot-wait="$session" --condition=rate_limit_lifted \
-            --wait-timeout="${remaining}s" --panes="$pane_uid" --type=claude) || rc=$?
-        if ! sweep_session_binding_ok "$record"; then
-            sweep_wait_failure "$session" SESSION_NOT_FOUND "Owned sweep session changed during provider recovery"
-            return 1
-        fi
+        sweep_capture_transport clear_output "$deadline" "$remaining" ntm --robot-wait="$session" --condition=rate_limit_lifted \
+            --wait-timeout="${remaining}s" --panes="$pane_uid" --type=claude || rc=$?
+        case "$rc" in
+            124|130|143) sweep_transport_failure "$session" "$rc" 'provider recovery' "$clear_output"; return "$rc" ;;
+        esac
+        sweep_require_session_binding "$record" "$session" "Owned sweep session changed during provider recovery" || return $?
         if [[ "$rc" -ne 0 ]]; then
             printf '%s\n' "$clear_output"
             return "$rc"
@@ -27033,10 +27191,12 @@ sweep_wait_completion() {
 
 sweep_capture_pane_output() {
     local session="$1" lines="${2:-10000}" record pane_uid output
-    record=$(sweep_session_record "$session") && sweep_session_binding_ok "$record" || return 1
+    local sweep_phase_deadline="${3:-0}"
+    record=$(sweep_session_record "$session") || return 1
+    sweep_session_binding_ok "$record" || return $?
     pane_uid=$(run_with_input "$record" jq -r .pane_uid) || return 1
-    output=$(tmux capture-pane -t "$pane_uid" -J -p -S -"$lines" 2>/dev/null) || return 1
-    sweep_session_binding_ok "$record" || return 1
+    sweep_capture_transport output "$sweep_phase_deadline" 5 tmux capture-pane -t "$pane_uid" -J -p -S -"$lines" 2>/dev/null || return $?
+    sweep_session_binding_ok "$record" || return $?
     printf '%s\n' "$output"
 }
 
@@ -27049,17 +27209,27 @@ sweep_stop_session() {
 }
 
 sweep_stop_session_identity() {
-    local session="$1" tmux_id="$2" server_pid="$3" condition observed line rc
+    # shellcheck disable=SC2034 # Guarded cleanup only needs the captured command status.
+    local session="$1" tmux_id="$2" server_pid="$3" condition observed line rc cleanup_output
+    # Expired work and cancellation still require an independently bounded
+    # attempt at guarded cleanup; neither can authorize another planning turn.
+    local sweep_transport_cleanup=true sweep_phase_deadline
+    sweep_phase_deadline=$(($(date +%s) + 5))
     [[ "$session" =~ ^ru_sweep_[A-Za-z0-9_]+$ && "$tmux_id" =~ ^\$[0-9]+$ &&
        "$server_pid" =~ ^[1-9][0-9]*$ ]] || return 1
     # IDs restart with the tmux server. Check the server, name and ID inside
     # the same server request that kills the session, without a shell race.
     condition="#{&&:#{==:#{pid},$server_pid},#{&&:#{==:#{session_id},$tmux_id},#{==:#{session_name},$session}}}"
-    if tmux if-shell -F -t "$tmux_id:" "$condition" "kill-session -t '$tmux_id'" >/dev/null 2>&1; then
-        return 0
-    fi
     rc=0
-    observed=$(LC_ALL=C tmux list-sessions -F '#{pid} #{session_id} #{session_name}' 2>&1) || rc=$?
+    if sweep_capture_transport cleanup_output "$sweep_phase_deadline" 5 tmux if-shell -F -t "$tmux_id:" "$condition" "kill-session -t '$tmux_id'" >/dev/null 2>&1; then
+        return 0
+    else
+        rc=$?
+    fi
+    case "$rc" in 124|130|143) return "$rc" ;; esac
+    rc=0
+    sweep_capture_transport observed "$sweep_phase_deadline" 5 sweep_cleanup_session_listing 2>/dev/null || rc=$?
+    case "$rc" in 124|130|143) return "$rc" ;; esac
     if [[ "$rc" -ne 0 ]]; then
         [[ "$rc" == 1 && "$observed" != *$'\n'* ]] || return 1
         case "$observed" in
@@ -27071,6 +27241,10 @@ sweep_stop_session_identity() {
         [[ "$line" != "$server_pid $tmux_id $session" ]] || return 1
     done < <(printf '%s\n' "$observed")
     return 0
+}
+
+sweep_cleanup_session_listing() {
+    LC_ALL=C tmux list-sessions -F '#{pid} #{session_id} #{session_name}' 2>&1
 }
 
 sweep_maybe_stop_session() {
@@ -40710,25 +40884,56 @@ run_single_agent_workflow() {
 
 # These variables belong to the enclosing per-checkout worker.
 start_sweep_workflow_session() {
+    # A spawn may emit its stable pane identity and then block. Defer the CLI
+    # checkpoint handler until that evidence is registered and guarded cleanup
+    # has run; a session name or an incomplete receipt never grants ownership.
+    local sweep_startup_signal='' startup_rc=0 startup_previous_int startup_previous_term
+    startup_previous_int=$(trap -p INT)
+    startup_previous_term=$(trap -p TERM)
+    trap 'sweep_startup_signal=INT' INT
+    trap 'sweep_startup_signal=TERM' TERM
+    start_sweep_workflow_session_body || startup_rc=$?
+    trap - INT TERM
+    [[ -z "$startup_previous_int" ]] || eval "$startup_previous_int"
+    [[ -z "$startup_previous_term" ]] || eval "$startup_previous_term"
+    [[ -z "$sweep_startup_signal" ]] || kill -s "$sweep_startup_signal" "${BASHPID:-$$}"
+    return "$startup_rc"
+}
+
+start_sweep_workflow_session_body() {
+    local sweep_phase_deadline=0
     agent_sweep_check_cancelled "$rp" || return 1
     progress_update_phase "spawn"
     local session_label
     session_label=$(sanitize_session_name "$rn")
     session_name="ru_sweep_${session_label:0:24}_${repo_key}_$$"
-    local ownership_exit=0
-    tmux has-session -t "=$session_name" >/dev/null 2>&1 || ownership_exit=$?
+    # shellcheck disable=SC2034 # Ownership existence only needs the captured command status.
+    local ownership_exit=0 ownership_output
+    sweep_capture_transport ownership_output 0 5 tmux has-session -t "=$session_name" >/dev/null 2>&1 || ownership_exit=$?
     if [[ "$ownership_exit" -ne 1 ]]; then
         log_error "Sweep session already exists or its ownership cannot be checked: $session_name"
         write_result "$rn" "spawn" "failed" 0 "session ownership unavailable" "$rp"
         capture_final_artifacts "$rp" ""
         return 1
     fi
-    local spawn_result spawn_exit
-    if spawn_result=$(ntm_spawn_session "$session_name" "$rp"); then
+    [[ -z "${sweep_startup_signal:-}" ]] || return 143
+    local spawn_result spawn_exit spawn_receipt
+    spawn_receipt=$(mktemp "$artifact_dir/spawn.transport.XXXXXXXX") || return 1
+    # Keep the spawn wrapper in this shell, so even interrupted NTM stdout
+    # reaches registration before the deferred checkpoint handler exits.
+    if ntm_spawn_session "$session_name" "$rp" > "$spawn_receipt"; then
         spawn_exit=0
     else
         spawn_exit=$?
     fi
+    spawn_result=$(cat "$spawn_receipt") || return 1
+    case "$spawn_exit" in
+        124|130|143)
+            local spawn_failure
+            spawn_failure=$(sweep_transport_failure "$session_name" "$spawn_exit" spawn "$spawn_result") || true
+            spawn_result="$spawn_failure"
+            ;;
+    esac
     [[ -n "$artifact_dir" ]] && capture_spawn_response "$rp" "$spawn_result" || true
     local owned=false
     if sweep_register_session "$session_name" "$spawn_result"; then
@@ -40738,12 +40943,17 @@ start_sweep_workflow_session() {
         log_error "NTM did not provide stable ownership of sweep session $session_name"
         spawn_exit=1
     fi
+    [[ -z "${sweep_startup_signal:-}" ]] || spawn_exit=143
     if [[ $spawn_exit -ne 0 ]]; then
         log_error "Session spawn failed for $rn: $spawn_result"
         write_result "$rn" "spawn" "failed" 0 "session spawn failed" "$rp"
         if [[ "$owned" == true ]]; then
             capture_final_artifacts "$rp" "$session_name"
-            sweep_maybe_stop_session "$session_name" true
+            if [[ -n "${sweep_startup_signal:-}" ]]; then
+                sweep_stop_session "$session_name"
+            else
+                sweep_maybe_stop_session "$session_name" true
+            fi
         else
             capture_final_artifacts "$rp" ""
         fi
@@ -40791,6 +41001,24 @@ sweep_run_phase_step() {
     return 1
 }
 
+# Pane inspection consumes the same planning budget as send/wait. Keep the
+# response in the enclosing worker instead of blocking its traps in $(...).
+sweep_capture_phase_output() {
+    local phase="$1" started="$2" deadline="$3" session="$4" destination="$5"
+    local capture_rc=0 code=CAPTURE_FAILED status=failed duration
+    sweep_capture_transport "$destination" "$deadline" 5 sweep_capture_pane_output "$session" 10000 "$deadline" || capture_rc=$?
+    [[ "$capture_rc" -ne 0 ]] || return 0
+    case "$capture_rc" in
+        124) code=TIMEOUT; status=timeout ;;
+        130|143) code=CANCELED ;;
+    esac
+    duration=$(( $(date +%s) - started ))
+    log_error "${phase/phase/Phase } pane inspection failed for $rn ($code)"
+    write_result "$rn" "$phase" "$status" "$duration" "$code" "$rp"
+    log_activity_snapshot "$rp" "$phase" "$status"
+    return 1
+}
+
 run_sweep_workflow_phases() {
     local pane_output=""
     local phase_start phase_duration phase_deadline
@@ -40818,8 +41046,8 @@ run_sweep_workflow_phases() {
             return 1
         fi
 
+        sweep_capture_phase_output phase1 "$phase_start" "$phase_deadline" "$session_name" pane_output || return 1
         phase_duration=$(( $(date +%s) - phase_start ))
-        pane_output=$(sweep_capture_pane_output "$session_name" 10000 2>/dev/null || true)
         local understanding_json=""
         if understanding_json=$(extract_plan_json "$pane_output" "UNDERSTANDING"); then
             [[ -n "$artifact_dir" ]] && printf '%s\n' "$understanding_json" > "${artifact_dir}/understanding.json"
@@ -40861,8 +41089,8 @@ run_sweep_workflow_phases() {
             return 1
         fi
 
+        sweep_capture_phase_output phase2 "$phase_start" "$phase_deadline" "$session_name" pane_output || return 1
         phase_duration=$(( $(date +%s) - phase_start ))
-        pane_output=$(sweep_capture_pane_output "$session_name" 10000 2>/dev/null || true)
         local commit_plan=""
         if ! commit_plan=$(extract_plan_json "$pane_output" COMMIT_PLAN "$commit_reply_id"); then
             log_error "Commit plan JSON not found for $rn"
@@ -40970,8 +41198,8 @@ RU_SWEEP_RESUME_CONTEXT_JSON_END
             return 1
         fi
 
+        sweep_capture_phase_output phase3 "$phase_start" "$phase_deadline" "$session_name" pane_output || return 1
         phase_duration=$(( $(date +%s) - phase_start ))
-        pane_output=$(sweep_capture_pane_output "$session_name" 10000 2>/dev/null || true)
         if ! release_plan=$(extract_plan_json "$pane_output" RELEASE_PLAN "$release_reply_id"); then
             log_error "Release plan JSON not found for $rn"
             write_result "$rn" "phase3" "failed" "$phase_duration" "missing release plan json" "$rp"

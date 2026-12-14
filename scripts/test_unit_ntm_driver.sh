@@ -737,7 +737,10 @@ test_sweep_native_rate_limit_recovery() {
         # Only time is controlled: native-shaped CLI receipts, session/pane
         # binding, shared-state I/O, and prompt transport all run normally.
         date() { if [[ "$*" == +%s ]]; then cat "$clock_file"; else command date "$@"; fi; }
-        sleep() { printf '%s\n' "$(($(cat "$clock_file") + 1))" > "$clock_file"; }
+        sleep() {
+            if [[ "$1" == 0.05 ]]; then command sleep "$@"; return; fi
+            printf '%s\n' "$(($(cat "$clock_file") + 1))" > "$clock_file"
+        }
         artifact_dir=$(setup_repo_artifact_dir "$rp") || exit 1
         assert_success "Recovery fixture owns its ready session" start_sweep_workflow_session
         assert_success "The planning prompt is delivered once" sweep_send_prompt "$session_name" 'One retained planning turn' 1120
@@ -777,6 +780,7 @@ test_sweep_native_rate_limit_failure_boundaries() {
             printf '1000\n' > "$clock_file"
             date() { if [[ "$*" == +%s ]]; then cat "$clock_file"; else command date "$@"; fi; }
             sleep() {
+                if [[ "$1" == 0.05 ]]; then command sleep "$@"; return; fi
                 printf '%s\n' "$(($(cat "$clock_file") + 1))" > "$clock_file"
                 if [[ "$mode" == rate_limit_cancel ]]; then : > "$SWEEP_CANCEL_FILE"; fi
             }
@@ -830,7 +834,10 @@ test_sweep_cooldown_before_prompt_failures() {
             mkdir -p "$RUN_ARTIFACTS_DIR" "$SWEEP_SESSION_DIR" "$AGENT_SWEEP_STATE_DIR/locks"
             printf '1000\n' > "$clock_file"
             date() { if [[ "$*" == +%s ]]; then cat "$clock_file"; else command date "$@"; fi; }
-            sleep() { printf '%s\n' "$(($(cat "$clock_file") + 1))" > "$clock_file"; }
+            sleep() {
+                if [[ "$1" == 0.05 ]]; then command sleep "$@"; return; fi
+                printf '%s\n' "$(($(cat "$clock_file") + 1))" > "$clock_file"
+            }
             log_activity_snapshot() { :; }
             artifact_dir=$(setup_repo_artifact_dir "$rp") || exit 1
             assert_success "$mode begins with an owned session" start_sweep_workflow_session
@@ -888,10 +895,11 @@ test_sweep_replacement_cannot_receive_work_or_cleanup() {
                 ;;
             replace_wait)
                 (
-                    # The native wait replaces the session. Keep the deadline open
-                    # while the ownership checks run, even on a busy test host.
+                    # This tests replacement, not expiry. Leave both the fake
+                    # phase clock and real host supervisor enough time to inspect
+                    # the receipt; hostile-deadline tests cover actual timeouts.
                     date() { if [[ "$*" == +%s ]]; then printf '1000\n'; else command date "$@"; fi; }
-                    sweep_wait_completion "$session_name" 1
+                    sweep_wait_completion "$session_name" 30
                 ) > "$fixture_dir/result" || rc=$?
                 assert_file_exists "$fixture_dir/replaced" "The session is replaced inside the native wait"
                 assert_success "Completion reports the changed session binding" jq -e \
@@ -943,6 +951,400 @@ test_sweep_worker_registry_survives_parallel_shell_scope() {
     cleanup_agent_sweep_sessions true
     assert_equals "$(cat "$fixture_dir/session")" "$(cat "$fixture_dir/stopped")" "Cancellation finds the worker record and stops exactly its session"
     assert_file_not_exists "$fixture_dir/forbidden" "Parent cleanup never enumerates or stops unrelated names"
+}
+
+# Native endpoints that ignore TERM and leave a child behind unless the host
+# drains their entire process group. Unblocked operations use the existing
+# native-shaped fixture, including stable session/pane ownership checks.
+create_sweep_blocking_transport_fixture() {
+    local fixture_dir
+    fixture_dir=$(create_native_sweep_ntm_fixture) || return 1
+    mkdir "$fixture_dir/blocking" || return 1
+    cat > "$fixture_dir/blocking/endpoint" <<'SWEEP_BLOCKING'
+#!/usr/bin/env bash
+set -uo pipefail
+tool=${0##*/}
+stage=''
+case "$tool:${1:-}" in
+    ntm:--robot-status) stage=status ;;
+    ntm:--robot-spawn=*) stage=spawn ;;
+    ntm:--robot-send=*) stage=send ;;
+    ntm:--robot-wait=*)
+        stage=wait
+        for arg in "$@"; do
+            case "$arg" in
+                --condition=rate_limited) stage=rate_limited ;;
+                --condition=rate_limit_lifted) stage=rate_limit_lifted ;;
+            esac
+        done ;;
+    tmux:has-session) stage=has_session ;;
+    tmux:display-message) stage=binding ;;
+    tmux:capture-pane) stage=capture ;;
+    tmux:if-shell)
+        [[ "${SWEEP_BLOCK_STAGE:-}" != cleanup_list ]] || exit 1
+        stage=cleanup ;;
+    tmux:list-sessions) stage=cleanup_list ;;
+esac
+if [[ -n "$stage" && "$stage" == "${SWEEP_BLOCK_STAGE:-}" ]]; then
+    if [[ "${SWEEP_BLOCK_RECEIPT:-false}" == true ]]; then
+        "$SWEEP_NATIVE_ROOT/$tool" "$@" || true
+    fi
+    trap '' TERM
+    endpoint_pid=$BASHPID
+    endpoint_group=$(ps -o pgid= -p "$endpoint_pid")
+    printf '%s %s\n' "$endpoint_pid" "$endpoint_group" >> "$SWEEP_NATIVE_ROOT/blocked.pids"
+    (
+        trap '' TERM
+        child_pid=$BASHPID
+        child_group=$(ps -o pgid= -p "$child_pid")
+        printf '%s %s\n' "$child_pid" "$child_group" >> "$SWEEP_NATIVE_ROOT/blocked.pids"
+        sleep 8
+        printf '%s\n' "$stage" > "$SWEEP_NATIVE_ROOT/late-side-effect"
+    ) &
+    wait "$!"
+    exit 0
+fi
+if [[ "$stage" == status ]]; then printf '{"success":true}\n'; exit 0; fi
+exec "$SWEEP_NATIVE_ROOT/$tool" "$@"
+SWEEP_BLOCKING
+    chmod +x "$fixture_dir/blocking/endpoint" || return 1
+    ln -s endpoint "$fixture_dir/blocking/ntm" || return 1
+    ln -s endpoint "$fixture_dir/blocking/tmux" || return 1
+    printf '%s\n' "$fixture_dir"
+}
+
+assert_sweep_blocked_transport_stopped() {
+    local fixture_dir="$1" pid group state seen=0 member_group member_state live_members=0
+    assert_file_exists "$fixture_dir/blocked.pids" "The actual blocking endpoint and child started"
+    [[ -f "$fixture_dir/blocked.pids" ]] || return 1
+    while read -r pid group; do
+        ((seen++))
+        state=$(ps -o stat= -p "$pid" 2>/dev/null) || state=''
+        state="${state//[[:space:]]/}"
+        assert_true "[[ -z '$state' || '$state' == Z* ]]" "Owned process $pid is no longer live after transport cancellation"
+        while read -r member_group member_state; do
+            if [[ "$member_group" == "$group" && "$member_state" != Z* ]]; then ((live_members++)); fi
+        done < <(ps -ax -o pgid= -o stat=)
+    done < "$fixture_dir/blocked.pids"
+    assert_equals 2 "$seen" "The TERM-resistant endpoint and its real child are both observed"
+    assert_equals 0 "$live_members" "No live stdin writer, endpoint, or descendant remains in the owned group"
+    assert_file_not_exists "$fixture_dir/late-side-effect" "A killed child cannot perform its delayed side effect"
+}
+
+test_sweep_relative_transport_budget() {
+    local fixture_dir
+    fixture_dir=$(create_temp_dir) || return 1
+    (
+        reset_subshell_counters
+        local artifact_dir="$fixture_dir" SWEEP_CANCEL_FILE='' output rc attempt clock_file="$fixture_dir/clock"
+        printf '1000\n' > "$clock_file"
+        # A forward wall-clock tick must not shorten a relative one-second
+        # command budget. Absolute planning deadlines are tested separately.
+        date() {
+            if [[ "$*" == +%s ]]; then
+                local tick
+                tick=$(cat "$clock_file")
+                printf '%s\n' "$((tick + 1))" > "$clock_file"
+                printf '%s\n' "$tick"
+            else command date "$@"; fi
+        }
+        rc=0
+        sweep_capture_transport output 0 1 printf '%s' complete || rc=$?
+        assert_equals 0 "$rc" "A wall-clock rollover cannot time out an immediate relative operation"
+        assert_equals complete "$output" "The immediate command response is retained"
+        unset -f date
+        # Repeated real work crosses SECONDS boundaries as well as wall-clock
+        # boundaries. Each operation completes within its full relative budget.
+        relative_transport_work() { command sleep 0.2; printf '%s' complete; }
+        for ((attempt=0; attempt<12; attempt++)); do
+            rc=0
+            sweep_capture_transport output 0 1 relative_transport_work || rc=$?
+            assert_equals 0 "$rc" "Relative operation $attempt receives its complete one-second budget"
+            assert_equals complete "$output" "Relative operation $attempt retains its completed response"
+        done
+        assert_equals '' "$(jobs -pr)" "Completed captures leave no running watchdog timers"
+        exit "$(get_exit_code)"
+    )
+    assert_equals 0 "$?" "Relative deadlines retain precision across integral clock boundaries"
+}
+
+test_sweep_transport_expired_error_classification() {
+    local fixture_dir
+    fixture_dir=$(create_temp_dir) || return 1
+    (
+        reset_subshell_counters
+        local artifact_dir="$fixture_dir" SWEEP_CANCEL_FILE='' output rc
+        local poll_owner="$BASHPID" delay_owner_poll=false clock_file="$fixture_dir/clock"
+        early_transport_failure() { printf '%s' early-failure; return 7; }
+        late_transport_failure() { command sleep 1.1; printf '%s' late-failure; return 7; }
+        # Delay only the owning shell's poll until the real worker and timer
+        # have finished. The shared supervisor and its process group run
+        # normally, so this forces the post-wait deadline check deterministically.
+        sleep() {
+            if [[ "$BASHPID" == "$poll_owner" && "$delay_owner_poll" == true && "$*" == 0.05 ]]; then
+                # shellcheck disable=SC2154 # Dynamically scoped local in the active sweep supervisor.
+                wait "$sweep_supervisor_pid" 2>/dev/null || true
+                # shellcheck disable=SC2154 # Dynamically scoped local in the active sweep supervisor.
+                wait "$sweep_timer_pid" 2>/dev/null || true
+            else command sleep "$@"; fi
+        }
+        rc=0
+        sweep_capture_transport output 0 1 early_transport_failure || rc=$?
+        assert_equals 7 "$rc" "A native error before the relative deadline retains its process status"
+        assert_equals early-failure "$output" "An early native error retains its response"
+        delay_owner_poll=true
+        # Start the integral fallback clock at a known boundary; the real
+        # relative timer expires first, before the worker's ordinary failure.
+        SECONDS=0
+        rc=0
+        sweep_capture_transport output 0 1 late_transport_failure || rc=$?
+        assert_equals late-failure "$output" "The late worker actually completed with its native error response"
+        assert_equals 124 "$rc" "An expired relative timer takes precedence over a late native error"
+        delay_owner_poll=false
+        printf '1000\n' > "$clock_file"
+        date() {
+            if [[ "$*" == +%s ]]; then
+                local tick
+                tick=$(cat "$clock_file")
+                printf '%s\n' "$((tick + 1))" > "$clock_file"
+                printf '%s\n' "$tick"
+            else command date "$@"; fi
+        }
+        rc=0
+        sweep_capture_transport output 1001 1 early_transport_failure || rc=$?
+        assert_equals 124 "$rc" "An absolute phase deadline takes precedence over a late native error"
+        assert_equals early-failure "$output" "An expired phase preserves its command evidence"
+        assert_equals '' "$(jobs -pr)" "Error captures leave no running watchdog timers"
+        exit "$(get_exit_code)"
+    )
+    assert_equals 0 "$?" "Expired transport budgets classify native errors consistently"
+}
+
+test_sweep_host_deadline_transport_stages() {
+    local mode fixture_dir
+    for mode in status has_session spawn send wait rate_limited rate_limit_lifted binding capture; do
+        fixture_dir=$(create_sweep_blocking_transport_fixture) || return 1
+        (
+            reset_subshell_counters
+            local PATH="$fixture_dir/blocking:$PATH" SWEEP_NATIVE_ROOT="$fixture_dir" SWEEP_NATIVE_SCENARIO=ok
+            local SWEEP_BLOCK_STAGE='' SWEEP_BLOCK_RECEIPT=false
+            local RUN_ID=hard-deadline RUN_ARTIFACTS_DIR="$fixture_dir/artifacts" SWEEP_SESSION_DIR="$fixture_dir/sessions"
+            local AGENT_SWEEP_STATE_DIR="$fixture_dir/state" SWEEP_CANCEL_FILE="$fixture_dir/cancelled"
+            local SWEEP_JOURNAL_FAILED=false rp="$PROJECT_DIR" rn=deadline repo_key=deadline artifact_dir session_name='' SWEEP_LAST_SESSION_NAME=''
+            local RESULTS_FILE="$fixture_dir/results" RESULTS_LOCK_DIR='' output='' rc=0 deadline started elapsed padding expected=124
+            export PATH SWEEP_NATIVE_ROOT SWEEP_NATIVE_SCENARIO SWEEP_BLOCK_STAGE SWEEP_BLOCK_RECEIPT
+            mkdir -p "$RUN_ARTIFACTS_DIR" "$SWEEP_SESSION_DIR" "$AGENT_SWEEP_STATE_DIR/locks" || exit 1
+            artifact_dir=$(setup_repo_artifact_dir "$rp") || exit 1
+            case "$mode" in
+                status|has_session|spawn) session_name=ru_sweep_deadline_fixture ;;
+                *) assert_success "$mode starts with a confirmed owned session" start_sweep_workflow_session ;;
+            esac
+            # A blocked stdin receiver exercises the whole prompt writer too.
+            printf -v padding '%262144s' ''
+            SWEEP_BLOCK_STAGE="$mode"
+            started=$(date +%s)
+            deadline=$((started + 2))
+            # Clearance follows real receipt validation and several ownership
+            # probes. Reach that endpoint with one extra setup second; retain
+            # the same five-second outer bound and eight-second blocked child.
+            if [[ "$mode" == rate_limit_lifted ]]; then deadline=$((started + 3)); fi
+            local sweep_phase_deadline="$deadline"
+            case "$mode" in
+                status) expected=2; ntm_check_available > "$fixture_dir/result" || rc=$? ;;
+                has_session) expected=1; start_sweep_workflow_session > "$fixture_dir/result" 2> "$fixture_dir/error" || rc=$? ;;
+                spawn) ntm_spawn_session "$session_name" "$rp" 2 > "$fixture_dir/result" || rc=$? ;;
+                send) sweep_send_prompt "$session_name" "Complete instruction $padding" "$deadline" > "$fixture_dir/result" || rc=$? ;;
+                wait) sweep_wait_completion "$session_name" 2 "$deadline" > "$fixture_dir/result" || rc=$? ;;
+                rate_limited|rate_limit_lifted)
+                    SWEEP_NATIVE_SCENARIO=rate_limit_recover
+                    # The existing recovery tests exercise actual shared cooldown
+                    # state. Here only that delay is removed to reach the blocked
+                    # native predicate/clearance within one real phase budget.
+                    agent_sweep_backoff_trigger() { :; }
+                    agent_sweep_backoff_wait_if_needed() { :; }
+                    sweep_wait_completion "$session_name" 2 "$deadline" > "$fixture_dir/result" || rc=$?
+                    ;;
+                binding) sweep_send_prompt "$session_name" 'Must stay undelivered' "$deadline" > "$fixture_dir/result" || rc=$? ;;
+                capture)
+                    expected=1
+                    sweep_capture_phase_output phase2 "$started" "$deadline" "$session_name" output || rc=$?
+                    assert_equals '' "$output" "Timed-out pane inspection returns no stale plan"
+                    assert_success "Pane inspection records the phase deadline failure" jq -es \
+                        'any(.[]; .action == "phase2" and .status == "timeout" and .message == "TIMEOUT")' "$RESULTS_FILE"
+                    ;;
+            esac
+            elapsed=$(( $(date +%s) - started ))
+            assert_equals "$expected" "$rc" "$mode preserves its deadline exit contract"
+            if [[ "$mode" == has_session ]]; then
+                assert_true "[[ $elapsed -le 7 ]]" "Startup ownership inspection has its own bounded wait"
+                assert_equals '' "$(cat "$fixture_dir/ntm.calls")" "A blocked ownership preflight never starts NTM"
+            else
+                assert_true "[[ $elapsed -le 5 ]]" "$mode stops before the eight-second native block completes"
+            fi
+            case "$mode" in
+                status|has_session|capture) ;;
+                *) assert_success "$mode cannot accept an unfinished native process as success" jq -e \
+                    '.success == false and .error_code == "TIMEOUT" and .timed_out == true' "$fixture_dir/result" ;;
+            esac
+            assert_sweep_blocked_transport_stopped "$fixture_dir"
+            assert_file_not_exists "$fixture_dir/forbidden" "$mode never falls back to an unowned operation"
+            exit "$(get_exit_code)"
+        )
+        assert_equals 0 "$?" "$mode host-enforced deadline and process ownership hold"
+    done
+}
+
+test_sweep_host_timeout_preserves_partial_spawn_ownership() {
+    local mode fixture_dir
+    for mode in ok resource_busy; do
+        fixture_dir=$(create_sweep_blocking_transport_fixture) || return 1
+        (
+            reset_subshell_counters
+            local PATH="$fixture_dir/blocking:$PATH" SWEEP_NATIVE_ROOT="$fixture_dir" SWEEP_NATIVE_SCENARIO="$mode"
+            local SWEEP_BLOCK_STAGE=spawn SWEEP_BLOCK_RECEIPT=true
+            local RUN_ID=hard-deadline RUN_ARTIFACTS_DIR="$fixture_dir/artifacts" SWEEP_SESSION_DIR="$fixture_dir/sessions" SWEEP_CANCEL_FILE=''
+            local session=ru_sweep_partial_deadline output='' rc=0
+            export PATH SWEEP_NATIVE_ROOT SWEEP_NATIVE_SCENARIO SWEEP_BLOCK_STAGE SWEEP_BLOCK_RECEIPT
+            mkdir -p "$RUN_ARTIFACTS_DIR" "$SWEEP_SESSION_DIR" || exit 1
+            output=$(ntm_spawn_session "$session" "$PROJECT_DIR" 2) || rc=$?
+            assert_equals 124 "$rc" "An early $mode spawn receipt cannot bypass the hard deadline"
+            assert_success "A blocked process invalidates even an early success envelope" jq -e \
+                '.success == false and .error_code == "TIMEOUT"' <<< "$output"
+            if [[ "$mode" == ok ]]; then
+                assert_success "Attributable partial topology remains available for cleanup" sweep_register_session "$session" "$output"
+                assert_success "Guarded partial-spawn cleanup succeeds after timeout" sweep_stop_session "$session"
+                assert_equals "$session" "$(cat "$fixture_dir/stopped")" "Exactly the identified partial session was stopped"
+            else
+                assert_fails "A refused existing session cannot be adopted after timeout" sweep_register_session "$session" "$output"
+                cleanup_agent_sweep_sessions true
+                assert_file_not_exists "$fixture_dir/stopped" "The preexisting refused session is preserved"
+            fi
+            assert_sweep_blocked_transport_stopped "$fixture_dir"
+            exit "$(get_exit_code)"
+        )
+        assert_equals 0 "$?" "$mode partial-spawn ownership survives the deadline boundary"
+    done
+}
+
+test_sweep_host_cancellation_and_cleanup_budgets() {
+    local mode fixture_dir
+    for mode in cancel cleanup cleanup_list artifact; do
+        fixture_dir=$(create_sweep_blocking_transport_fixture) || return 1
+        (
+            reset_subshell_counters
+            local PATH="$fixture_dir/blocking:$PATH" SWEEP_NATIVE_ROOT="$fixture_dir" SWEEP_NATIVE_SCENARIO=ok
+            local SWEEP_BLOCK_STAGE='' SWEEP_BLOCK_RECEIPT=false
+            local RUN_ID=hard-cancel RUN_ARTIFACTS_DIR="$fixture_dir/artifacts" SWEEP_SESSION_DIR="$fixture_dir/sessions"
+            local AGENT_SWEEP_STATE_DIR="$fixture_dir/state" SWEEP_CANCEL_FILE="$fixture_dir/cancelled"
+            local SWEEP_JOURNAL_FAILED=false rp="$PROJECT_DIR" rn=cancel repo_key=cancel artifact_dir session_name='' SWEEP_LAST_SESSION_NAME=''
+            local rc=0 started elapsed marker_pid='' output='' sweep_phase_deadline=1
+            export PATH SWEEP_NATIVE_ROOT SWEEP_NATIVE_SCENARIO SWEEP_BLOCK_STAGE SWEEP_BLOCK_RECEIPT
+            mkdir -p "$RUN_ARTIFACTS_DIR" "$SWEEP_SESSION_DIR" "$AGENT_SWEEP_STATE_DIR/locks" || exit 1
+            artifact_dir=$(setup_repo_artifact_dir "$rp") || exit 1
+            assert_success "$mode begins with confirmed ownership" start_sweep_workflow_session
+            started=$(date +%s)
+            if [[ "$mode" == cancel ]]; then
+                SWEEP_BLOCK_STAGE='wait'
+                (
+                    local marker_deadline=$((SECONDS + 10))
+                    while [[ ! -f "$fixture_dir/blocked.pids" || "$(wc -l < "$fixture_dir/blocked.pids" 2>/dev/null || printf 0)" -lt 2 ]]; do
+                        (( SECONDS < marker_deadline )) || break
+                        sleep 0.05
+                    done
+                    : > "$SWEEP_CANCEL_FILE"
+                ) &
+                marker_pid=$!
+                sweep_wait_completion "$session_name" 20 "$((started + 20))" > "$fixture_dir/result" || rc=$?
+                wait "$marker_pid" || true
+                assert_equals 143 "$rc" "A peer cancellation interrupts a blocked native wait"
+                assert_success "Cancellation retains its distinct failure kind" jq -e \
+                    '.success == false and .error_code == "CANCELED"' "$fixture_dir/result"
+            else
+                : > "$SWEEP_CANCEL_FILE"
+                if [[ "$mode" == artifact ]]; then
+                    SWEEP_BLOCK_STAGE=capture
+                    capture_final_artifacts "$rp" "$session_name" || rc=$?
+                    assert_file_exists "$artifact_dir/pane_tail.txt" "Final inspection failure leaves a retained artifact"
+                    assert_not_contains "$(cat "$artifact_dir/pane_tail.txt")" 'owned sweep pane' "A blocked pane never becomes trusted output"
+                else
+                    SWEEP_BLOCK_STAGE="$mode"
+                    sweep_stop_session "$session_name" || rc=$?
+                    assert_equals 124 "$rc" "$mode cannot block cleanup indefinitely"
+                    assert_file_not_exists "$fixture_dir/stopped" "An unfinished guarded cleanup is not confirmed"
+                fi
+            fi
+            elapsed=$(( $(date +%s) - started ))
+            assert_true "[[ $elapsed -le 7 ]]" "$mode remains bounded despite cancellation or an expired planning phase"
+            assert_sweep_blocked_transport_stopped "$fixture_dir"
+            SWEEP_BLOCK_STAGE=''
+            assert_success "Cancellation still allows a fresh bounded cleanup attempt" sweep_stop_session "$session_name"
+            assert_equals "$session_name" "$(cat "$fixture_dir/stopped")" "Recovery stops only the original owned session"
+            exit "$(get_exit_code)"
+        )
+        assert_equals 0 "$?" "$mode cancellation and independent cleanup invariants hold"
+    done
+}
+
+test_sweep_host_signal_drains_transport_before_checkpoint() {
+    local mode fixture_dir worker_pid rc deadline
+    for mode in wait spawn pre_spawn; do
+        fixture_dir=$(create_sweep_blocking_transport_fixture) || return 1
+        (
+            export PATH="$fixture_dir/blocking:$PATH" SWEEP_NATIVE_ROOT="$fixture_dir" SWEEP_NATIVE_SCENARIO=ok
+            export SWEEP_BLOCK_STAGE='' SWEEP_BLOCK_RECEIPT=false
+            exec bash -c '
+                source "$1/ru"
+                RUN_ID=signal-checkpoint RUN_ARTIFACTS_DIR="$2/artifacts" SWEEP_SESSION_DIR="$2/sessions"
+                AGENT_SWEEP_STATE_DIR="$2/state" SWEEP_CANCEL_FILE="$2/cancelled"
+                SWEEP_STATE_ACTIVE=true SWEEP_OPTIONS="{}" SWEEP_JOURNAL_FAILED=false
+                rp="$1" rn=signal repo_key=signal artifact_dir="" session_name=""
+                mkdir -p "$RUN_ARTIFACTS_DIR" "$SWEEP_SESSION_DIR" "$AGENT_SWEEP_STATE_DIR/locks"
+                printf "%s\n" "{\"type\":\"header\",\"run_id\":\"signal-checkpoint\"}" > "$AGENT_SWEEP_STATE_DIR/results.ndjson"
+                artifact_dir=$(setup_repo_artifact_dir "$rp") || exit 3
+                setup_agent_sweep_traps
+                if [[ "$3" == pre_spawn ]]; then
+                    driver_pid=$BASHPID
+                    mktemp() {
+                        if [[ "$*" == *spawn.transport.* ]]; then kill -TERM "$driver_pid"; fi
+                        command mktemp "$@"
+                    }
+                    start_sweep_workflow_session
+                elif [[ "$3" == spawn ]]; then
+                    SWEEP_BLOCK_STAGE=spawn SWEEP_BLOCK_RECEIPT=true
+                    start_sweep_workflow_session
+                else
+                    start_sweep_workflow_session || exit 3
+                    SWEEP_BLOCK_STAGE=wait
+                    sweep_wait_completion "$session_name" 30 "$(($(date +%s) + 30))"
+                fi
+                exit 97
+            ' _ "$PROJECT_DIR" "$fixture_dir" "$mode"
+        ) > "$fixture_dir/worker.stdout" 2> "$fixture_dir/worker.stderr" &
+        worker_pid=$!
+        if [[ "$mode" != pre_spawn ]]; then
+            deadline=$((SECONDS + 10))
+            while [[ ! -f "$fixture_dir/blocked.pids" || "$(wc -l < "$fixture_dir/blocked.pids" 2>/dev/null || printf 0)" -lt 2 ]]; do
+                (( SECONDS < deadline )) || break
+                sleep 0.05
+            done
+            # The outer subshell explicitly execs Bash, so this is the
+            # actual CLI shell with the real agent-sweep checkpoint handlers.
+            kill -TERM "$worker_pid" 2>/dev/null || true
+        fi
+        rc=0
+        wait "$worker_pid" || rc=$?
+        assert_equals 5 "$rc" "$mode signal reaches the real CLI interruption contract"
+        assert_success "$mode signal writes the real interrupted checkpoint" jq -e \
+            '.run_id == "signal-checkpoint" and .status == "interrupted"' "$fixture_dir/state/state.json"
+        if [[ "$mode" == pre_spawn ]]; then
+            assert_equals '' "$(cat "$fixture_dir/ntm.calls")" "A deferred startup signal prevents any provider launch"
+            assert_file_not_exists "$fixture_dir/session" "Preparation cancellation creates no session to adopt or stop"
+        else
+            assert_sweep_blocked_transport_stopped "$fixture_dir"
+            assert_equals "$(cat "$fixture_dir/session")" "$(cat "$fixture_dir/stopped")" "$mode signal cleans its attributable owned session before exiting"
+        fi
+        assert_file_not_exists "$fixture_dir/forbidden" "$mode signal never falls back to an unowned name"
+    done
 }
 
 create_native_review_ntm_fixture() {
@@ -3585,6 +3987,12 @@ run_test test_sweep_native_rate_limit_failure_boundaries
 run_test test_sweep_cooldown_before_prompt_failures
 run_test test_sweep_replacement_cannot_receive_work_or_cleanup
 run_test test_sweep_worker_registry_survives_parallel_shell_scope
+run_test test_sweep_relative_transport_budget
+run_test test_sweep_transport_expired_error_classification
+run_test test_sweep_host_deadline_transport_stages
+run_test test_sweep_host_timeout_preserves_partial_spawn_ownership
+run_test test_sweep_host_cancellation_and_cleanup_budgets
+run_test test_sweep_host_signal_drains_transport_before_checkpoint
 run_test test_ntm_review_driver_atomic_start_and_reply
 run_test test_ntm_review_driver_refusal_preserves_session_ownership
 run_test test_ntm_review_driver_reads_native_activity_and_sessions
