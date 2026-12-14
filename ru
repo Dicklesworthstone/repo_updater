@@ -1002,7 +1002,10 @@ detect_package_managers() {
     fi
 
     # go modules (Go)
-    if [[ -f "$repo_path/go.mod" ]]; then
+    if [[ -e "$repo_path/go.work" || -L "$repo_path/go.work" ]]; then
+        managers+=("go")
+        files["go"]="go.work"
+    elif [[ -f "$repo_path/go.mod" ]]; then
         managers+=("go")
         files["go"]="go.mod"
     fi
@@ -1122,7 +1125,31 @@ detect_test_command() {
         return 0
     fi
 
-    # 3. Go modules
+    # 3. Go workspaces must test every selected member.
+    if [[ ( -z "$requested_manager" || "$requested_manager" == go ) && -f "$repo_path/go.work" ]]; then
+        local go_inputs go_project go_pattern go_command='go test' go_has_tests=false
+        go_inputs=$(dep_update_go_workspace_inputs "$repo_path") || return 1
+        while IFS= read -r go_project; do
+            # Each member owns its traversal root, including the root module.
+            # Other modules are walked separately only if go.work selects them.
+            if [[ "$go_has_tests" != true ]] && find "$repo_path/$go_project" -mindepth 1 \
+                -type d \( -name '.*' -o -name '_*' -o -name testdata -o -name vendor \
+                    -o -exec test -f '{}/go.mod' \; \) -prune -o \
+                -type f -name '*_test.go' ! -name '.*' ! -name '_*' \
+                -exec sh -c 'git --literal-pathspecs -C "$1" ls-files --error-unmatch -- "$2" >/dev/null 2>&1' sh "$repo_path" '{}' \; \
+                -print -quit | grep -q .; then
+                go_has_tests=true
+            fi
+            if [[ "$go_project" == . ]]; then go_pattern='./...'; else go_pattern="./$go_project/..."; fi
+            printf -v go_pattern '%q' "$go_pattern"
+            go_command+=" $go_pattern"
+        done < <(run_with_input "$go_inputs" jq -r '.members[].project')
+        [[ "$go_has_tests" == true ]] || return 1
+        printf '%s\n' "$go_command"
+        return 0
+    fi
+
+    # Standalone Go modules
     if [[ ( -z "$requested_manager" || "$requested_manager" == go ) && -f "$repo_path/go.mod" ]]; then
         # Check if there are test files
         if find "$repo_path" -maxdepth 3 -name "*_test.go" -type f 2>/dev/null | head -1 | grep -q .; then
@@ -2383,6 +2410,135 @@ except (KeyError, TypeError, ValueError, OSError) as error:
 ' "$repo"
 }
 
+# Bind one selected workspace module to every direct owner and its native graph.
+dep_update_go_workspace_state() {
+    local inputs="$1" modules="$2" sums="$3" request="$4"
+    jq -cne --argjson request "$request" --argjson inputs "$inputs" \
+        --argjson modules "$modules" --argjson sums "$sums" '
+        $request.name as $name |
+        [$inputs.members[] as $m | ($m.manifest.Require // [])[] |
+            select(.Path == $name and .Indirect != true) | {project:$m.project,version:.Version}] as $requirements |
+        [$modules[] | select(.Path == $name and .Main != true)] as $target |
+        if ($requirements | length) == 0 or ($target | length) != 1 or
+            $request.workspace != true or ($requirements | map(.project) | sort) != ($request.projects | sort)
+        then error("Request must identify every direct owner of one external workspace module") else . end |
+        $target[0].Version as $version |
+        [$sums[] | select(.path == $name and .version == $version)] as $archive |
+        [$sums[] | select(.path == $name and .version == ($version + "/go.mod"))] as $modsum |
+        if ($archive | length) != 1 or ($modsum | length) != 1 then error("Missing target checksums") else . end |
+        ([$inputs.members[].manifest.Require[]? | select(.Indirect != true) | .Path] | unique) as $direct |
+        (reduce $direct[] as $key ({};
+            [$modules[] | select(.Path == $key)] as $r |
+            if ($r | length) != 1 then error("Missing direct resolution")
+            else .[$key] = {version:$r[0].Version,workspace:($r[0].Main == true)} end)) as $versions |
+        {status:"success",manager:"go",name:$name,workspace:true,projects:($requirements | map(.project) | sort),
+         actual_version:$version,dependency_key:$name,
+         target_requirements:($requirements | map({key:.project,value:.version}) | from_entries),
+         dependency_scope:"go-workspace",transitive_lock:false,version_evidence:"go-mvs-checksums",
+         manifest_path:"go.work",lockfile_path:null,files:$inputs.files,file_hashes:$inputs.file_hashes,
+         checksum_files:[$inputs.files[] | select(endswith(".sum"))],
+         stable_manifest:{work_hash:$inputs.file_hashes["go.work"],work:$inputs.work,
+             members:[$inputs.members[] | {project,module,manifest:(.manifest |
+                 .Require = ([ (.Require // [])[] | select(.Indirect != true) |
+                     if .Path == $name then del(.Version) else . end] | sort_by(.Path)))}]},
+         direct_versions:$versions,lock_metadata:null,
+         target_source:{path:$name,members:[$inputs.members[] | {project,module}]},
+         resolution:{modules:$modules,sums:$sums},target_checksums:{sum:$archive[0].sum,mod_sum:$modsum[0].sum}}'
+}
+
+# Read source checksum bytes before any native reader can append private sums.
+dep_update_go_workspace_snapshot() {
+    local repo="$1" request="$2" name inputs after private base path expected actual native modules
+    local sums='[]' entries state version download rc=0
+    name=$(run_with_input "$request" jq -er '.name | select(type == "string" and length > 0)') || {
+        _dep_update_evidence_error go "" invalid_request "A named Go workspace dependency is required"
+        return 3
+    }
+    repo=$(cd -P -- "$repo" && pwd -P) || return 3
+    if ! inputs=$(dep_update_go_workspace_inputs "$repo" false); then
+        _dep_update_evidence_error go "$name" unsupported_update "Cannot bind the owned Go workspace and its member manifests"
+        return 3
+    fi
+    base=${artifact_dir:-${TMPDIR:-/tmp}}
+    if ! private=$(mktemp -d "$base/ru-go-workspace-snapshot.XXXXXX") ||
+       ! private=$(cd "$private" && pwd -P) ||
+       ! dep_update_go_workspace_copy "$repo" "$inputs" "$private"; then
+        _dep_update_evidence_error go "$name" validation_mutated_files "Cannot preserve unchanged Go workspace inputs for native inspection"
+        return 3
+    fi
+    while IFS= read -r path; do
+        [[ -f "$private/$path" ]] || continue
+        if ! entries=$(jq -Rse 'split("\n") | map(sub("\r$";"")) | map(select(length > 0) |
+            if test("^[^[:space:]]+[ \\t]+v[^[:space:]]+[ \\t]+h1:[A-Za-z0-9+/]{43}=$")
+            then capture("^(?<path>[^[:space:]]+)[ \\t]+(?<version>v[^[:space:]]+)[ \\t]+(?<sum>h1:[A-Za-z0-9+/]{43}=)$")
+            else error("Invalid Go workspace checksum entry") end)' "$private/$path"); then
+            _dep_update_evidence_error go "$name" manager_validation_failed "A source Go workspace checksum file is malformed"
+            return 3
+        fi
+        sums=$(run_with_input "$sums" jq -c --argjson entries "$entries" '. + $entries') || return 3
+    done < <(run_with_input "$inputs" jq -r '.files[] | select(endswith(".sum"))')
+    if ! sums=$(run_with_input "$sums" jq -ce 'group_by([.path,.version]) | map(
+        if (map(.sum) | unique | length) == 1 then .[0] else error("Conflicting Go workspace checksums") end)'); then
+        _dep_update_evidence_error go "$name" manager_validation_failed "Go workspace members record conflicting checksums"
+        return 3
+    fi
+    native=$(cd "$private" && GO111MODULE=on GOWORK="$private/go.work" GOTOOLCHAIN=local GOPROXY=off GOSUMDB=off GOFLAGS=-mod=readonly \
+        go list -mod=readonly -m -json all 2> "$private/native-modules.stderr") || rc=$?
+    printf '%s\n' "$native" > "$private/native-modules.json" || return 3
+    if [[ "$rc" -ne 0 ]] || ! modules=$(run_with_input "$native" jq -cse --argjson inputs "$inputs" --arg private "$private" '
+        def text: type == "string" and length > 0 and (test("[[:space:][:cntrl:]]") | not);
+        def checksum: . == null or (type == "string" and test("^h1:[A-Za-z0-9+/]{43}=$"));
+        if length == 0 or (all(.[]; type == "object" and (.Path | text) and .Error == null and .Replace == null and
+            (.Main == null or (.Main | type == "boolean")) and (.Indirect == null or (.Indirect | type == "boolean")) and
+            (if .Main == true then (.Dir | type == "string") else (.Version | text) end) and
+            (.Sum | checksum) and (.GoModSum | checksum)) | not) or
+            ((map(.Path) | unique | length) != length)
+        then error("Invalid Go workspace module graph") else . end |
+        if ([.[] | select(.Main == true) | {Path,Dir}] | sort_by(.Path)) !=
+            ([$inputs.members[] | {Path:.module,Dir:($private + (if .project == "." then "" else "/" + .project end))}] | sort_by(.Path))
+        then error("Native workspace members or directories differ from the owned input") else . end |
+        map({Path,Version,Main:(.Main == true),Indirect:(.Indirect == true),Sum,GoModSum}) | sort_by(.Path)'); then
+        _dep_update_evidence_error go "$name" manager_validation_failed "Go could not inspect the complete owned workspace graph from its local cache"
+        return 3
+    fi
+    if ! state=$(dep_update_go_workspace_state "$inputs" "$modules" "$sums" "$request"); then
+        _dep_update_evidence_error go "$name" unsupported_update "The request must identify all direct owners of one workspace module with source checksums"
+        return 3
+    fi
+    version=$(run_with_input "$state" jq -er '.actual_version') || return 3
+    rc=0
+    # Discovery may have cached metadata without a ZIP. Compare a native
+    # download through the caller configuration with the captured source hashes.
+    download=$(cd "$private" && GO111MODULE=on GOWORK="$private/go.work" GOTOOLCHAIN=local GOFLAGS=-mod=readonly \
+        go mod download -json "$name@$version" 2> "$private/native-download.stderr") || rc=$?
+    printf '%s\n' "$download" > "$private/native-download.json" || return 3
+    if [[ "$rc" -ne 0 ]] || ! run_with_input "$download" jq -es --arg name "$name" --arg version "$version" --argjson state "$state" '
+        length == 1 and (.[0] | type == "object" and .Error == null and .Replace == null and
+            .Path == $name and .Version == $version and .Sum == $state.target_checksums.sum and .GoModSum == $state.target_checksums.mod_sum) and
+        all($state.resolution.modules[] | select(.Path == $name);
+            (.Sum == null or .Sum == $state.target_checksums.sum) and
+            (.GoModSum == null or .GoModSum == $state.target_checksums.mod_sum))' >/dev/null; then
+        _dep_update_evidence_error go "$name" manager_validation_failed "The native Go module does not match its recorded source archive and module checksums"
+        return 3
+    fi
+    while IFS= read -r path; do
+        case "$path" in go.work|go.mod|*/go.mod)
+            expected=$(run_with_input "$inputs" jq -r --arg path "$path" '.file_hashes[$path]') || return 3
+            actual=$(git -C "$repo" hash-object -- "$private/$path") || return 3
+            if [[ "$actual" != "$expected" ]]; then
+                _dep_update_evidence_error go "$name" validation_mutated_files "Native Go inspection changed a copied workspace manifest"
+                return 3
+            fi
+            ;;
+        esac
+    done < <(run_with_input "$inputs" jq -r '.files[]')
+    if ! after=$(dep_update_go_workspace_inputs "$repo" false) || [[ "$after" != "$inputs" ]]; then
+        _dep_update_evidence_error go "$name" validation_mutated_files "The source workspace changed during native inspection"
+        return 3
+    fi
+    printf '%s\n' "$state"
+}
+
 # Native readers inherit the session deadline. They must not rewrite files.
 dep_update_snapshot() {
     local repo="$1" request="$2" manager name manifest_path lock_path state native manifest lock rc=0
@@ -2436,7 +2592,12 @@ dep_update_snapshot() {
             manifest_path=package.json
             ;;
         cargo) manifest_path=Cargo.toml; lock_path=Cargo.lock ;;
-        go) manifest_path=go.mod; lock_path=go.sum ;;
+        go)
+            if [[ -e "$repo/go.work" || -L "$repo/go.work" ]]; then
+                dep_update_go_workspace_snapshot "$repo" "$request"
+                return "$?"
+            fi
+            manifest_path=go.mod; lock_path=go.sum ;;
         composer) manifest_path=composer.json; lock_path=composer.lock ;;
         pip)
             python=$(command -v python3) || return 3
@@ -2700,10 +2861,18 @@ dep_update_verify() {
             $x.files == ["pom.xml"] and $x.version_evidence == "maven-resolver-artifacts" and
             ($x.resolution.artifacts | type == "object" and length > 0) and
             all($x.resolution.artifacts[]; (.sha256 | type == "string" and test("^[0-9a-f]{64}$")));
-        def go_graph($x): $dep.manager == "go" and $x.dependency_scope == "go-modules" and
+        def go_graph($x): $dep.manager == "go" and
             $x.transitive_lock == false and $x.version_evidence == "go-mvs-checksums" and
-            $x.manifest_path == "go.mod" and $x.lockfile_path == "go.sum" and
-            ($x.file_hashes["go.sum"] | type) == "string" and
+            (if $x.dependency_scope == "go-workspace" then
+                $x.workspace == true and $x.manifest_path == "go.work" and $x.lockfile_path == null and
+                ($x.projects | type == "array" and length > 0) and
+                ($x.checksum_files | type == "array" and length > 0) and
+                all($x.files[]; . as $path | ($x.file_hashes | has($path)) and
+                    (if $x.checksum_files | index($path) != null then
+                        $x.file_hashes[$path] == null or ($x.file_hashes[$path] | type) == "string"
+                     else ($x.file_hashes[$path] | type) == "string" end))
+             else $x.dependency_scope == "go-modules" and $x.manifest_path == "go.mod" and
+                $x.lockfile_path == "go.sum" and ($x.file_hashes["go.sum"] | type) == "string" end) and
             ($x.resolution.modules | type) == "array" and ($x.resolution.sums | type) == "array" and
             ([$x.resolution.modules[] | select(.Path == $dep.name and .Main != true and .Replace == null)] |
                 length == 1 and .[0].Version == $x.actual_version) and
@@ -2753,16 +2922,19 @@ dep_update_verify() {
                 before_files:$before.file_hashes,after_files:$after.file_hashes,
                 requirements_before:$before.target_requirements,requirements_after:$after.target_requirements}
         elif go_graph($after) then
-            if $before.file_hashes["go.mod"] == $after.file_hashes["go.mod"] or
+            if (any($after.files[] | select(. == "go.mod" or endswith("/go.mod")); . as $path |
+                    $before.file_hashes[$path] != $after.file_hashes[$path]) | not) or
                 $before.target_requirements == $after.target_requirements or
                 any($after.target_requirements[]; . != $dep.latest)
             then result("failed";"requirement_not_updated";"The direct Go requirement must declare the requested version")
-            else result("success";null;null) + {dependency_scope:"go-modules",transitive_lock:false,
+            else result("success";null;null) + {dependency_scope:$after.dependency_scope,transitive_lock:false,
                 version_evidence:"go-mvs-checksums",manifest_changed:true,lockfile_changed:false,
-                checksum_files_changed:($before.file_hashes["go.sum"] != $after.file_hashes["go.sum"]),
+                checksum_files_changed:any($after.checksum_files[]; . as $path |
+                    $before.file_hashes[$path] != $after.file_hashes[$path]),
                 before_files:$before.file_hashes,after_files:$after.file_hashes,
                 requirements_before:$before.target_requirements,requirements_after:$after.target_requirements,
-                resolution_before:$before.resolution,resolution_after:$after.resolution} end
+                resolution_before:$before.resolution,resolution_after:$after.resolution} +
+                (if $after.workspace == true then {workspace:true,projects:$after.projects} else {} end) end
         elif $before.file_hashes[$before.lockfile_path] == $after.file_hashes[$after.lockfile_path]
         then result("failed";"lockfile_unchanged";"The requested version changed without a changed lockfile")
         else result("success";null;null) + {manifest_changed:($before.file_hashes[$before.manifest_path] != $after.file_hashes[$after.manifest_path]),
@@ -2949,6 +3121,17 @@ dep_update_verify_installed() {
             ;;
         cargo|go)
             local after
+            if [[ "$manager" == go ]]; then
+                local installed_go_workspace=off
+                if run_with_input "$snapshot" jq -e '.workspace == true' >/dev/null; then
+                    installed_go_workspace="$repo/go.work"
+                fi
+                if ! (cd "$repo" && GOWORK="$installed_go_workspace" GOTOOLCHAIN=local GO111MODULE=on \
+                    GOFLAGS=-mod=readonly GOPROXY=off GOSUMDB=off go mod verify) >&2; then
+                    _dep_update_evidence_error go "$name" installed_validation_failed "Go rejected downloaded modules against their cache checksums"
+                    return 3
+                fi
+            fi
             after=$(dep_update_snapshot "$repo" "$request") || return "$?"
             if ! printf '%s\n' "$after" "$snapshot" | jq -ne 'input as $after | input as $snapshot |
                 $after.status == "success" and $after.actual_version == $snapshot.actual_version and $after.file_hashes == $snapshot.file_hashes' >/dev/null; then
@@ -4973,6 +5156,10 @@ _check_outdated_for_manager() {
                 else error("Invalid or repeated cargo-outdated workspace member") end'
             ;;
         go)
+            if [[ -e "$repo_path/go.work" || -L "$repo_path/go.work" ]]; then
+                _dep_scan_go_workspace "$repo_path"
+                return "$?"
+            fi
             tool=go
             # The transaction adapter owns direct, unreplaced requirements.
             # Validate the whole graph before filtering so an indirect module's
@@ -6095,7 +6282,7 @@ validate_ai_session_result() {
 prepare_dep_update_candidate() {
     local repo_path="$1" request="$2" before_snapshot="$3" work="$4" evidence="$5"
     local after_snapshot verification before_head after_head after_ref after_tree allowed_files changed path entry mode before_mode
-    local candidate message name old_version new_version
+    local candidate message name old_version new_version expected_hash committed_hash
     before_head=$(run_with_input "$work" jq -er '.before_head') || return 2
     after_head=$(run_with_input "$work" jq -er '.after_head') || return 2
     after_ref=$(run_with_input "$work" jq -er '.after_ref') || return 2
@@ -6109,6 +6296,26 @@ prepare_dep_update_candidate() {
         printf '%s\n' "$verification"
         return 1
     }
+    if run_with_input "$after_snapshot" jq -e '.manager == "go" and .workspace == true' >/dev/null; then
+        # Generated sums can be read in the private candidate, but every byte
+        # used as evidence must also belong to the commit being retained.
+        while IFS= read -r path; do
+            expected_hash=$(run_with_input "$after_snapshot" jq -r --arg path "$path" '.file_hashes[$path]') || return 2
+            git --literal-pathspecs -C "$repo_path" ls-tree -z "$after_head" -- "$path" > "$evidence/workspace-input-entry" || return 2
+            if [[ "$expected_hash" == null && ! -s "$evidence/workspace-input-entry" ]]; then continue; fi
+            if IFS= read -r -d '' entry < "$evidence/workspace-input-entry"; then
+                mode=${entry%% *}
+                committed_hash=${entry#* }
+                committed_hash=${committed_hash#* }
+                committed_hash=${committed_hash%%$'\t'*}
+                if [[ ( "$mode" == 100644 || "$mode" == 100755 ) && "$entry" == "$mode blob "* &&
+                      "$committed_hash" == "$expected_hash" ]]; then continue; fi
+            fi
+            jq -cn --arg path "$path" '{status:"unverified",error_code:"uncommitted_workspace_input",
+                error:"Every verified Go workspace input must match the retained commit",path:$path}'
+            return 1
+        done < <(run_with_input "$after_snapshot" jq -r '.files[]')
+    fi
     allowed_files=$(run_with_input "$before_snapshot" jq -ce '.files | select(type == "array" and length > 0 and all(.[]; type == "string" and length > 0))') || return 2
     git -C "$repo_path" diff --name-only -z "$before_head" "$after_head" > "$evidence/dependency-paths" || return 2
     changed=$(jq -Rsc 'split("\u0000") | map(select(length > 0))' "$evidence/dependency-paths") || return 2
@@ -6125,8 +6332,18 @@ prepare_dep_update_candidate() {
             return 1
         fi
         git --literal-pathspecs -C "$repo_path" ls-tree -z "$before_head" -- "$path" > "$evidence/dependency-before-entry" || return 2
-        IFS= read -r -d '' entry < "$evidence/dependency-before-entry" || return 2
-        before_mode=${entry%% *}
+        if IFS= read -r -d '' entry < "$evidence/dependency-before-entry"; then
+            before_mode=${entry%% *}
+        elif [[ ! -s "$evidence/dependency-before-entry" && "$mode" == 100644 ]] &&
+             run_with_input "$before_snapshot" jq -e --arg path "$path" '
+                .manager == "go" and .workspace == true and
+                (.checksum_files | index($path) != null) and
+                (.file_hashes | has($path)) and .file_hashes[$path] == null' >/dev/null; then
+            before_mode=100644
+        else
+            jq -cn '{status:"unverified",error_code:"unexpected_new_file",error:"Only a previously absent workspace checksum file may be added"}'
+            return 1
+        fi
         if [[ "$mode" != "$before_mode" ]]; then
             jq -cn '{status:"unverified",error_code:"unexpected_file_mode",error:"Dependency updates must preserve manifest and lockfile modes"}'
             return 1
@@ -6322,14 +6539,28 @@ run_ai_session_workflow() {
     before_ref=$(git -C "$repo_path" symbolic-ref --quiet HEAD) || return 2
     printf '%s\n' "$before_ref" > "$artifact_dir/before.ref"
     if [[ "$dependency_request" != null ]]; then
-        if run_with_input "$dependency_request" jq -e '(.validation_managers // [.manager]) | index("go") != null' >/dev/null &&
-           ! dep_update_go_workspace_safe "$repo_path"; then
-            run_with_input "$dependency_request" jq -c \
-                '. + {status:"unverified",error_code:"unsupported_update",error:"Go workspaces cannot be replaced with a single-module validation environment"}' > "$artifact_dir/dependency.json" || return 2
-            return 1
+        if run_with_input "$dependency_request" jq -e '(.validation_managers // [.manager]) | index("go") != null' >/dev/null; then
+            local dependency_go_workspace=off dependency_go_valid=false
+            if [[ -e "$repo_path/go.work" || -L "$repo_path/go.work" ]]; then
+                dependency_go_workspace="$repo_path/go.work"
+                # Original ownership was checked before cloning. Bind the
+                # relative workspace members to this private candidate now.
+                if GOWORK="$dependency_go_workspace" dep_update_go_workspace_inputs "$repo_path" >/dev/null; then
+                    dependency_go_valid=true
+                fi
+            elif dep_update_go_workspace_safe "$repo_path"; then
+                dependency_go_valid=true
+            fi
+            if [[ "$dependency_go_valid" != true ]]; then
+                run_with_input "$dependency_request" jq -c \
+                    '. + {status:"unverified",error_code:"unsupported_update",error:"Go validation requires an owned standalone module or a tracked repository-local workspace"}' > "$artifact_dir/dependency.json" || return 2
+                return 1
+            fi
+            local GOWORK="$dependency_go_workspace" GOTOOLCHAIN=local GO111MODULE=on GOFLAGS=-mod=readonly
+            export GOWORK GOTOOLCHAIN GO111MODULE GOFLAGS
         fi
-        local GOWORK=off GOTOOLCHAIN=local COMPOSER=composer.json COMPOSER_VENDOR_DIR=vendor COMPOSER_BIN_DIR=vendor/bin
-        export GOWORK GOTOOLCHAIN COMPOSER COMPOSER_VENDOR_DIR COMPOSER_BIN_DIR
+        local COMPOSER=composer.json COMPOSER_VENDOR_DIR=vendor COMPOSER_BIN_DIR=vendor/bin
+        export COMPOSER COMPOSER_VENDOR_DIR COMPOSER_BIN_DIR
         if run_with_input "$dependency_request" jq -e '(.validation_managers // [.manager]) | index("npm") != null' >/dev/null; then
             local NPM_CONFIG_PREFIX="$repo_path"
             export NPM_CONFIG_PREFIX
@@ -7506,6 +7737,218 @@ dep_update_go_workspace_safe() {
     [[ -z "$workspace" || "$workspace" == off ]]
 }
 
+# Keep the selected Go scope intact before a clone can omit ignored inputs or
+# detach a standalone module from an ancestor workspace.
+dep_update_go_project_safe() {
+    local repo="$1"
+    if [[ -e "$repo/go.work" || -L "$repo/go.work" ]]; then
+        dep_update_go_workspace_inputs "$repo" >/dev/null
+    else
+        dep_update_go_workspace_safe "$repo"
+    fi
+}
+
+# Bind absent checksum files too; a missing tracked input is never an absence.
+dep_update_go_workspace_file_hash() {
+    local repo="$1" relative="$2" optional="${3:-false}" tracked="${4:-true}"
+    local remaining="$relative" component current="$repo"
+    [[ -n "$relative" && "$relative" != /* && "$relative" != */ &&
+       "$relative" != *$'\n'* && "$relative" != *$'\r'* ]] || return 1
+    while [[ -n "$remaining" ]]; do
+        component=${remaining%%/*}
+        [[ -n "$component" && "$component" != . && "$component" != .. ]] || return 1
+        current+="/$component"
+        [[ ! -L "$current" ]] || return 1
+        if [[ "$remaining" == */* ]]; then remaining=${remaining#*/}; else remaining=""; fi
+    done
+    if [[ -e "$current" ]]; then
+        _dep_update_evidence_file "$repo" "$relative" "$tracked" || return 1
+        git -C "$repo" hash-object -- "$relative"
+    else
+        [[ "$optional" == true ]] || return 1
+        if git --literal-pathspecs -C "$repo" ls-files --error-unmatch -- "$relative" >/dev/null 2>&1; then
+            return 1
+        fi
+        printf 'null\n'
+    fi
+}
+
+# Every workspace member must belong to this checkout and survive its clone.
+# Owned candidate readers may admit newly generated sums, never new manifests.
+dep_update_go_workspace_inputs() {
+    local repo="$1" tracked_sums="${2:-true}" root parent workspace work disk project member
+    local path manifest_path lockfile_path manifest module hash expected actual optional tracked
+    local hashes='{}' members='[]' inputs
+    git_routing_environment_safe || return 1
+    repo=$(cd -P -- "$repo" && pwd -P) || return 1
+    root=$(git -C "$repo" rev-parse --show-toplevel 2>/dev/null) || return 1
+    root=$(cd "$root" && pwd -P) || return 1
+    [[ "$root" == "$repo" && ( "$tracked_sums" == true || "$tracked_sums" == false ) ]] || return 1
+    [[ -z "${GOWORK:-}" || "$GOWORK" == "$repo/go.work" ]] || return 1
+    [[ ! -e "$repo/vendor" && ! -L "$repo/vendor" ]] || return 1
+    parent=${repo%/*}; parent=${parent:-/}
+    while [[ "$parent" != "$repo" ]]; do
+        [[ ! -e "$parent/go.work" && ! -L "$parent/go.work" ]] || return 1
+        [[ "$parent" != / ]] || break
+        parent=${parent%/*}; parent=${parent:-/}
+    done
+    for path in go.work go.work.sum; do
+        optional=false; tracked=true
+        [[ "$path" != go.work.sum ]] || { optional=true; tracked=$tracked_sums; }
+        hash=$(dep_update_go_workspace_file_hash "$repo" "$path" "$optional" "$tracked") || return 1
+        hashes=$(run_with_input "$hashes" jq -c --arg path "$path" --arg hash "$hash" \
+            '.[$path] = (if $hash == "null" then null else $hash end)') || return 1
+    done
+    workspace=$(cd "$repo" && GOTOOLCHAIN=local GOFLAGS=-mod=readonly go env GOWORK) || return 1
+    [[ "$workspace" == "$repo/go.work" ]] || return 1
+    work=$(cd "$repo" && GOTOOLCHAIN=local GOFLAGS='' go work edit -json "$repo/go.work") || return 1
+    work=$(run_with_input "$work" jq -cse 'if length == 1 and (.[0] | type == "object" and
+        (.Use | type == "array" and length > 0 and all(.[]; type == "object" and
+            (.DiskPath | type == "string" and length > 0 and (test("[\\r\\n]") | not)))) and
+        ((.Replace // []) | type == "array" and length == 0))
+        then .[0] else error("Unsupported Go workspace") end') || return 1
+    while IFS= read -r disk; do
+        [[ "$disk" != /* ]] || return 1
+        project=$disk
+        while [[ "$project" == ./* ]]; do project=${project#./}; done
+        while [[ "$project" == */ ]]; do project=${project%/}; done
+        project=${project:-.}
+        if [[ "$project" == . ]]; then
+            manifest_path=go.mod; lockfile_path=go.sum
+        else
+            manifest_path="$project/go.mod"; lockfile_path="$project/go.sum"
+        fi
+        hash=$(dep_update_go_workspace_file_hash "$repo" "$manifest_path") || return 1
+        hashes=$(run_with_input "$hashes" jq -c --arg path "$manifest_path" --arg hash "$hash" '.[$path]=$hash') || return 1
+        hash=$(dep_update_go_workspace_file_hash "$repo" "$lockfile_path" true "$tracked_sums") || return 1
+        hashes=$(run_with_input "$hashes" jq -c --arg path "$lockfile_path" --arg hash "$hash" \
+            '.[$path] = (if $hash == "null" then null else $hash end)') || return 1
+        member=$(cd "$repo/$project" && pwd -P) || return 1
+        [[ "$member" == "$repo" || "$member" == "$repo/$project" ]] || return 1
+        parent=$member
+        while [[ "$parent" != "$repo" ]]; do
+            [[ ! -e "$parent/go.work" && ! -L "$parent/go.work" &&
+               ! -e "$parent/vendor" && ! -L "$parent/vendor" ]] || return 1
+            parent=${parent%/*}
+        done
+        manifest=$(cd "$member" && GOWORK=off GOTOOLCHAIN=local GOFLAGS='' go mod edit -json "$repo/$manifest_path") || return 1
+        manifest=$(run_with_input "$manifest" jq -cse '
+            def text: type == "string" and length > 0 and (test("[[:space:][:cntrl:]]") | not);
+            if length == 1 and (.[0] | type == "object" and (.Module.Path | text) and
+                ((.Replace // []) | type == "array" and length == 0) and
+                ((.Require // []) | type == "array" and all(.[]; type == "object" and
+                    (.Path | text) and (.Version | text) and (.Indirect == null or (.Indirect | type == "boolean")))))
+            then .[0] else error("Unsupported Go member manifest") end') || return 1
+        module=$(run_with_input "$manifest" jq -er '.Module.Path') || return 1
+        if ! run_with_input "$members" jq -e --arg project "$project" --arg module "$module" \
+            'all(.[]; .project != $project and .module != $module)' >/dev/null; then return 1; fi
+        members=$(run_with_input "$members" jq -c --arg project "$project" --arg module "$module" \
+            --arg manifest_path "$manifest_path" --arg lockfile_path "$lockfile_path" --argjson manifest "$manifest" \
+            '. + [{project:$project,module:$module,manifest:$manifest,manifest_path:$manifest_path,lockfile_path:$lockfile_path}]') || return 1
+    done < <(run_with_input "$work" jq -r '.Use[].DiskPath')
+    if [[ -e "$repo/go.mod" || -L "$repo/go.mod" ]]; then
+        run_with_input "$members" jq -e 'any(.[]; .project == ".")' >/dev/null || return 1
+    fi
+    while IFS= read -r path; do
+        optional=false; tracked=true
+        [[ "$path" != *.sum ]] || { optional=true; tracked=$tracked_sums; }
+        expected=$(run_with_input "$hashes" jq -r --arg path "$path" '.[$path]') || return 1
+        actual=$(dep_update_go_workspace_file_hash "$repo" "$path" "$optional" "$tracked") || return 1
+        [[ "$actual" == "$expected" ]] || return 1
+    done < <(run_with_input "$hashes" jq -r 'keys[]')
+    inputs=$(jq -cn --argjson work "$work" --argjson members "$members" --argjson hashes "$hashes" \
+        '{workspace:true,work:$work,members:($members | sort_by(.project)),
+          file_hashes:($hashes | to_entries | sort_by(.key) | from_entries),files:($hashes | keys)}') || return 1
+    printf '%s\n' "$inputs"
+}
+
+# Materialize only the captured manifests and sums at their original paths.
+dep_update_go_workspace_copy() {
+    local repo="$1" inputs="$2" destination="$3" path expected actual optional
+    [[ -d "$destination" && ! -L "$destination" ]] || return 1
+    repo=$(cd "$repo" && pwd -P) || return 1
+    destination=$(cd "$destination" && pwd -P) || return 1
+    [[ "$destination" != "$repo" && "$destination" != "$repo/"* ]] || return 1
+    [[ -z "$(find "$destination" -mindepth 1 -maxdepth 1 -print -quit)" ]] || return 1
+    run_with_input "$inputs" jq -e '.workspace == true and (.file_hashes | type == "object") and
+        (.files | type == "array") and .files == (.file_hashes | keys)' >/dev/null || return 1
+    while IFS= read -r path; do
+        expected=$(run_with_input "$inputs" jq -r --arg path "$path" '.file_hashes[$path]') || return 1
+        optional=false
+        [[ "$expected" != null ]] || optional=true
+        actual=$(dep_update_go_workspace_file_hash "$repo" "$path" "$optional" false) || return 1
+        [[ "$actual" == "$expected" ]] || return 1
+        [[ "$expected" != null ]] || continue
+        [[ "$path" != */* ]] || mkdir -p "$destination/${path%/*}" || return 1
+        cp -- "$repo/$path" "$destination/$path" || return 1
+        actual=$(git -C "$repo" hash-object -- "$destination/$path") || return 1
+        [[ "$actual" == "$expected" ]] || return 1
+    done < <(run_with_input "$inputs" jq -r '.files[]')
+}
+
+_dep_scan_go_workspace() {
+    (
+        local repo="$1" inputs after private native result path expected actual rc=0
+        repo=$(cd "$repo" && pwd -P) || return 3
+        if ! inputs=$(dep_update_go_workspace_inputs "$repo"); then
+            _dep_scan_error go unsupported_scan "Go discovery requires an owned workspace with tracked member manifests"
+            return 3
+        fi
+        if ! private=$(mktemp -d "${TMPDIR:-/tmp}/ru-go-workspace-scan.XXXXXX") ||
+           ! private=$(cd "$private" && pwd -P) ||
+           ! dep_update_go_workspace_copy "$repo" "$inputs" "$private"; then
+            _dep_scan_error go invalid_output "Cannot preserve the Go workspace inputs for native discovery"
+            return 3
+        fi
+        native=$(cd "$private" && GO111MODULE=on GOWORK="$private/go.work" GOTOOLCHAIN=local GOFLAGS=-mod=readonly \
+            go list -mod=readonly -m -u -json all) || rc=$?
+        if [[ "$rc" -ne 0 ]]; then
+            _dep_scan_error go command_failed "Go workspace dependency scan exited $rc"
+            return 3
+        fi
+        while IFS= read -r path; do
+            case "$path" in go.work|go.mod|*/go.mod)
+                expected=$(run_with_input "$inputs" jq -r --arg path "$path" '.file_hashes[$path]') || return 3
+                actual=$(git -C "$repo" hash-object -- "$private/$path") || return 3
+                if [[ "$actual" != "$expected" ]]; then
+                    _dep_scan_error go invalid_output "Native discovery changed a copied Go workspace manifest"
+                    return 3
+                fi
+                ;;
+            esac
+        done < <(run_with_input "$inputs" jq -r '.files[]')
+        if ! after=$(dep_update_go_workspace_inputs "$repo") || [[ "$after" != "$inputs" ]]; then
+            _dep_scan_error go invalid_output "The source Go workspace changed during discovery"
+            return 3
+        fi
+        if ! result=$(run_with_input "$native" jq -cse --argjson inputs "$inputs" '
+            def text: type == "string" and length > 0 and (test("[[:space:][:cntrl:]]") | not);
+            if length == 0 or (all(.[]; type == "object" and (.Path | text) and .Error == null and .Replace == null and
+                (.Main == null or (.Main | type == "boolean")) and (.Indirect == null or (.Indirect | type == "boolean")) and
+                (if .Main == true then true else (.Version | text) end) and
+                (. as $module | .Update == null or (.Update | type == "object" and .Error == null and
+                    (.Version | text) and (.Path == null or .Path == $module.Path)))) | not) or
+                ((map(.Path) | unique | length) != length)
+            then error("Invalid or incomplete Go workspace graph") else . end |
+            . as $graph | [$inputs.members[].module] as $main |
+            if ([.[] | select(.Main == true) | .Path] | sort) != ($main | sort)
+            then error("Native workspace members differ from the owned input") else . end |
+            [$inputs.members[] as $member | ($member.manifest.Require // [])[] |
+                select(.Indirect != true) | {name:.Path,project:$member.project}] |
+            group_by(.name) | map({name:.[0].name,projects:(map(.project) | unique | sort)}) |
+            map(. as $owner | select(($main | index($owner.name)) == null) |
+                [$graph[] | select(.Path == $owner.name and .Main != true)] as $resolution |
+                if ($resolution | length) != 1 then error("Missing direct workspace resolution") else . end |
+                $resolution[0] | select(.Update != null and .Update.Version != .Version) |
+                {name:.Path,current:.Version,latest:.Update.Version,workspace:true,projects:$owner.projects}) |
+            {manager:"go",status:"ok",outdated:.}'); then
+            _dep_scan_error go invalid_output "Go returned an incomplete or inconsistent workspace graph"
+            return 3
+        fi
+        printf '%s\n' "$result"
+    )
+}
+
 # Bind discovery and later mutations to the selected checkout, including the
 # configured repository/ref rather than merely whichever project occupies its path.
 dep_update_checkout_identity() {
@@ -7551,6 +7994,11 @@ dep_update_repo_matches() {
     [[ "$root" == "$path" ]] || return 1
     if [[ -n "${dep_update_checkout_binding:-}" && "$path" == "${dep_update_checkout_root:-}" ]]; then
         dep_update_checkout_matches "$path" "$dep_update_checkout_binding" || return 1
+    fi
+    if [[ "${dep_update_go_requested:-false}" == true && "$path" == "${dep_update_checkout_root:-}" ]]; then
+        [[ "$inspection_deadline" =~ ^[0-9]+$ && -d "$inspection_dir" ]] || return 1
+        run_dep_update_deadline "$inspection_deadline" "$inspection_dir/go-scope.stdout" "$inspection_dir/go-scope.stderr" \
+            dep_update_go_project_safe "$path" || return "$?"
     fi
     if [[ -n "${dep_update_python_context:-}" ]]; then
         local python python_root
@@ -7623,7 +8071,7 @@ dep_update_install_command() {
                 else command+=' --workspaces=false'; fi
                 ;;
             cargo) command='cargo fetch --locked' ;;
-            go) command='go mod download' ;;
+            go) command='go mod download all' ;;
             composer) command='composer install --no-interaction --no-scripts --no-plugins --no-progress' ;;
             maven)
                 [[ -n "${dep_update_maven_context:-}" && -n "${artifact_dir:-}" && -n "${2:-}" ]] || return 1
@@ -7692,6 +8140,7 @@ dep_update_promote_candidate() {
 dep_update_observe_interrupted_promotion() {
     local repo="$1" before="$2" ref="$3" candidate="$4"
     local dep_update_python_context="" dep_update_pipenv_context="" dep_update_yarn_context="" dep_update_bundler_context="" dep_update_maven_context=""
+    local dep_update_go_requested=false
     local status=uncertain observed_head="" observed_ref=""
     local -x GIT_OPTIONAL_LOCKS=0
     if git_routing_environment_safe; then
@@ -7792,6 +8241,7 @@ retry_dep_update_publication_work() {
     local receipt="$1" attempt="$2" dry_run="$3"
     local repo head ref before tree target git_dir common lock lock_cleanup changes
     local expected_commits actual_commits commit previous dep_update_checkout_binding="" dep_update_checkout_root=""
+    local dep_update_go_requested=false
     repo=$(run_with_input "$receipt" jq -r '.repo') || return 1
     head=$(run_with_input "$receipt" jq -r '.after_head') || return 1
     ref=$(run_with_input "$receipt" jq -r '.ref') || return 1
@@ -7950,6 +8400,7 @@ dep_update_transactions_work() {
     local request ordinal=0 attempt candidate_repo prompt single_plan session session_exit remaining candidate record dep_status operation_exit
     local promotion_receipt reconciliation_exit
     local dep_update_python_context="" dep_update_pipenv_context="" dep_update_yarn_context="" dep_update_bundler_context="" dep_update_maven_context=""
+    local dep_update_go_requested=false
     if [[ ! "$timeout_seconds" =~ ^[1-9][0-9]*$ || ${#timeout_seconds} -gt 5 || "$timeout_seconds" -gt 86400 ||
           ! "$max_attempts" =~ ^[1-9][0-9]*$ || ${#max_attempts} -gt 3 || "$max_attempts" -gt 100 ||
           ! "$test_command" =~ [^[:space:]] || ( "$no_push" != true && "$no_push" != false ) ]]; then
@@ -8065,11 +8516,13 @@ dep_update_transactions_work() {
     if [[ -z "$error" ]] && run_with_input "$requests" jq -e 'any(.[]; .manager == "go")' >/dev/null; then
         operation_exit=0
         run_dep_update_deadline "$deadline" "$evidence/go-workspace.stdout" "$evidence/go-workspace.stderr" \
-            dep_update_go_workspace_safe "$repo" || operation_exit=$?
+            dep_update_go_project_safe "$repo" || operation_exit=$?
         if [[ "$operation_exit" -ne 0 ]]; then
-            error='Go validation requires an available manager and a single owned module without an active workspace'
+            error='Go validation requires an available manager and an owned module or tracked repository-local workspace'
             error_code=unsupported_update
             if [[ "$operation_exit" -eq 124 ]]; then status=timeout; error_code=deadline_expired; fi
+        else
+            dep_update_go_requested=true
         fi
     fi
     if [[ -z "$error" ]] && run_with_input "$requests" jq -e 'any(.[]; .manager == "pip")' >/dev/null; then
@@ -8183,6 +8636,8 @@ dep_update_transactions_work() {
                 prompt+=$'\nFor Bundler, keep Gemfile unchanged. Run bundle lock --conservative --update NAME with the requested gem name. Preserve every other locked gem and dependency.'
             elif run_with_input "$request" jq -e '.manager == "maven"' >/dev/null; then
                 prompt+=$'\nFor Maven, change only the selected direct dependency version or its uniquely used local property or dependency-management binding. Preserve every other POM setting, repository, plugin and direct dependency. Do not create a lockfile; ru independently resolves and verifies the requested artifact graph.'
+            elif run_with_input "$request" jq -e '.manager == "go" and .workspace == true' >/dev/null; then
+                prompt+=$'\nFor this Go workspace, update the selected dependency to the requested version in every direct owner listed in projects. Preserve go.work byte-for-byte, every module identity, all other direct requirements and all source files. Retain checksums for the resolved module archive and go.mod in the member go.sum files or go.work.sum. Run the required tests across all workspace members.'
             fi
             printf '%s\n\n%s\n' "$prompt" \
                 'This session owns exactly the single dependency listed above. Change only its manifest/lockfile requirements and necessary transitive lock entries. Do not change test commands, source files, other direct dependencies, Git configuration, branches, or publish anything. ru installs the locked packages, independently tests the candidate and retains one verified commit. Leave unsupported migrations for manual review.' > "$attempt/prompt.txt" || return 2

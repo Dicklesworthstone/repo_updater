@@ -3197,7 +3197,7 @@ locked Ruby projects with a single gem registry, and standalone Maven projects.
 |---------|-----------------|-----------|
 | npm | `package.json`, `npm-shrinkwrap.json`, `package-lock.json` | Native lockfile inventory, `npm view`, and npm semantic-version comparison |
 | cargo | `Cargo.toml` | `cargo outdated --workspace --root-deps-only --format json` |
-| go | `go.mod` | Direct, unreplaced requirements from `go list -m -u -json all` |
+| go | `go.work`, `go.mod` | Direct, unreplaced requirements from `go list -m -u -json all`, including grouped workspace owners |
 | composer | `composer.json` | `composer outdated --direct --locked --format=json` |
 | pnpm | `packageManager`, `pnpm-lock.yaml`, `pnpm-workspace.yaml` | `pnpm outdated --format json` per project |
 | yarn | `yarn.lock` | Yarn Classic `yarn outdated --json` for standalone projects with a v1 lockfile |
@@ -3288,6 +3288,35 @@ checksum inventory, not a transitive lockfile: an upgrade can legitimately leave
 it unchanged when the required checksums are already present. Results report
 `transitive_lock: false`, `version_evidence: "go-mvs-checksums"`, and a separate
 `checksum_files_changed` field.
+
+A tracked root `go.work` is supported when every member belongs to the same
+repository. Discovery reads a private copy of the workspace inputs and reports
+one update per external module, with `workspace: true` and a `projects` array
+listing every member that directly requires it. The current version is the
+version selected across the whole workspace. Internal workspace modules and
+indirect-only requirements do not become update requests.
+
+An automatic workspace update must set the requested version in every listed
+owner, preserve `go.work` and all module identities, and leave other direct
+requirements and resolutions unchanged. RU verifies the native graph against
+recorded archive/module checksums. A previously absent member `go.sum` or root
+`go.work.sum` can be added when needed; every verified input must match the
+retained commit, including newly generated checksum files. Existing valid sums
+may remain unchanged. Results identify `dependency_scope: "go-workspace"`.
+
+For both standalone modules and workspaces, RU downloads the selected graph
+and runs `go mod verify` before and after project tests. This checks the actual
+cached archives and extracted dependency files; a test that changes cached
+dependency contents cannot authorize promotion even if the test itself passes.
+
+Automatic Go workspace test selection runs every member explicitly, for example
+`go test ./service/... ./shared/...`; member paths containing spaces are quoted.
+The root module is included when it is a declared workspace member. Only tracked
+tests inside those members count toward automatic detection; tests in excluded
+directories or nested nonmember modules do not. An explicit `--test-cmd`
+overrides detection. External or symlinked members, replacements, vendoring,
+parent or nested workspace files, untracked inputs, and a `GOWORK` setting that
+selects a different scope require a project-specific workflow.
 
 Composer reads the root `composer.json` and its lockfile
 with plugins and scripts disabled, so an inherited `COMPOSER` override or stale
@@ -3480,14 +3509,16 @@ Discovery support and automatic update verification are separate contracts:
 | pnpm | A root project or workspace with tracked manifests, configuration and one shared root lockfile. Only the target importer's manifest and the root lock may change. All other direct importer resolutions must remain unchanged. Standard isolated and hoisted installation layouts are supported; separate or branch lockfiles, custom module/lock directories, aliases and linked target dependencies are refused. |
 | Yarn Classic | One standalone project with a tracked manifest, v1 lockfile and root configuration. The native offline resolver, frozen installation and physical installed package metadata must agree. The target keeps its package identity and registry origin; every other direct lock entry stays unchanged. Grouped selectors retain resolutions still needed by transitive dependencies. Workspaces, modern Yarn, PnP, aliases, linked direct dependencies and custom installation routing are unsupported. |
 | Cargo | One direct registry dependency identified by its workspace member, kind and platform, resolved by `cargo metadata --locked --offline`. With Python 3.11 or newer, the selected member's explicit version requirement and `Cargo.lock` may change, including major-version updates; all other manifest settings and direct resolutions stay unchanged. Renamed dependencies and normal, development, build and target-specific declarations are supported. Shared workspace requirements, declarations the TOML reader cannot bind, and environments without `tomllib` retain lockfile-only support. The required resolution must already be available to the offline reader. |
-| Go | A root module with tracked `go.mod` and `go.sum`, an unambiguous native read-only module graph, and target archive/module checksums. Workspaces and replacement-based resolutions require manual handling. |
+| Go | A root module with tracked `go.mod` and `go.sum`, or a tracked root `go.work` whose members are all owned by this repository. The native graph and target archive/module checksums must agree; every direct workspace owner must declare the requested version. Other direct requirements, module identities and workspace configuration stay unchanged. Replacements, vendoring and external workspace inputs require manual handling. |
 | Composer | One direct locked package with native manifest/lock validation and the standard `vendor` layout. Installed package metadata must agree with the requested package and locked version. |
 | pip | Tracked root `requirements.txt` with direct pins in requirements or local constraints, or standalone `pyproject.toml` with exact static project pins. Only the selected package's exact pins can change, preserving other declarations, ranges and file content. A fresh owned virtual environment, native pip installation report, archive hashes, installed distribution metadata and dependency checks verify the requested package and its resolved dependencies. |
 
 Unrelated direct dependencies and manifest settings must remain unchanged.
 The target requirement may remain unchanged when its range already permits the
-new locked version. A lockfile change and a changed resolved version are
-required. Necessary transitive lock changes are recorded but do not inflate the
+new locked version. Managers with transitive lockfiles require a lockfile change
+and a changed resolved version. Go instead requires the direct requirement and
+native selected version to advance; its checksum files need not change.
+Necessary transitive lock changes are recorded but do not inflate the
 count of requested updates. Changes to source files, test commands, file types
 or unsupported manifest layouts are refused. A Cargo update that must advance
 another direct member/kind/platform edge is also refused.
@@ -3495,7 +3526,7 @@ another direct member/kind/platform edge is also refused.
 RU runs `npm ci`, `pnpm install --frozen-lockfile` or
 `yarn install --frozen-lockfile` with lifecycle scripts
 disabled, `composer install` with scripts and plugins disabled,
-`cargo fetch --locked`, or `go mod download` before tests.
+`cargo fetch --locked`, or `go mod download all` before tests.
 Projects requiring those disabled installation hooks need a separately reviewed
 workflow. Tests run in a fresh clone, so ignored local files and pre-existing
 installed packages are not copied from the original project. Project build

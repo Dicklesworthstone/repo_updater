@@ -592,6 +592,7 @@ test_dep_evidence_controlled_composer_go() {
         case "$1:${2:-}" in
             env:GOWORK) printf '%s\n' "${GOWORK:-}" ;;
             mod:edit) cat "$EVIDENCE_GO_MANIFEST" ;;
+            mod:verify) return 0 ;;
             list:-mod=readonly) cat "$EVIDENCE_GO_GRAPH" ;;
             *) return 1 ;;
         esac
@@ -625,6 +626,88 @@ test_dep_evidence_controlled_composer_go() {
     assert_not_equals 0 "$rc" 'GOWORK=off cannot hide a physical Go workspace'
     evidence_json_assert "$result" '.status == "unverified" and .error_code == "unsupported_update"' 'Unsupported Go workspace remains an explicit refusal'
     unset -f go
+}
+
+test_dep_evidence_native_go_workspace_checksums() {
+    if ! command -v python3 >/dev/null 2>&1 || ! command -v go >/dev/null 2>&1 ||
+       [[ "$(GOTOOLCHAIN=local go version 2>/dev/null)" != 'go version go1.'* ]]; then
+        skip_test 'Native Go and Python are required for the workspace checksum fixture'
+        return 0
+    fi
+    local root repo member request inputs before warm result rc archive_sum
+    local failures_before=$TF_ASSERTIONS_FAILED
+    root=$(mktemp -d /tmp/ru-go-workspace-checksums.XXXXXX) || return 1
+    repo="$root/project"
+    mkdir -p "$repo/a" "$repo/b" "$root/evidence" || return 1
+    printf 'Retained native Go workspace checksum fixture: %s\n' "$root" >&2
+    python3 -I - "$root/proxy" <<'PY'
+from pathlib import Path
+import json
+import sys
+import zipfile
+
+module, version = "example.test/dep", "v1.0.0"
+directory = Path(sys.argv[1]) / module / "@v"
+directory.mkdir(parents=True)
+manifest = "module " + module + "\n\ngo 1.20\n"
+(directory / "list").write_text(version + "\n")
+(directory / (version + ".mod")).write_text(manifest)
+(directory / (version + ".info")).write_text(json.dumps({
+    "Version": version, "Time": "2024-01-01T00:00:00Z"
+}))
+with zipfile.ZipFile(directory / (version + ".zip"), "w") as archive:
+    archive.writestr(module + "@" + version + "/go.mod", manifest)
+    archive.writestr(module + "@" + version + "/dep.go", "package dep\n")
+PY
+    [[ "$?" -eq 0 ]] || return 1
+    local GOENV=off GOTOOLCHAIN=local GOFLAGS='' GO111MODULE=on GOSUMDB=off
+    local GOPROXY="file://$root/proxy" GOMODCACHE="$root/populated-cache" GOCACHE="$root/build-cache"
+    local GOWORK="$repo/go.work" artifact_dir="$root/evidence"
+    export GOENV GOTOOLCHAIN GOFLAGS GO111MODULE GOSUMDB GOPROXY GOMODCACHE GOCACHE GOWORK
+    printf 'go 1.20\nuse (\n ./a\n ./b\n)\n' > "$repo/go.work"
+    for member in a b; do
+        printf 'module example.test/%s\n\ngo 1.20\nrequire example.test/dep v1.0.0\n' "$member" > "$repo/$member/go.mod"
+        (cd "$repo/$member" && GOWORK=off go mod download example.test/dep@v1.0.0) || return 1
+    done
+    evidence_git_init "$repo" || return 1
+    cp "$repo/a/go.sum" "$root/source-checksums" || return 1
+    request='{"manager":"go","name":"example.test/dep","current":"v1.0.0","latest":"v1.1.0","workspace":true,"projects":["a","b"]}'
+
+    # Discovery fills metadata without necessarily caching an archive. Native
+    # downloads must match source checksums captured before any private writes.
+    GOMODCACHE="$root/metadata-only-cache"
+    (cd "$repo" && go list -mod=readonly -m -json all) > "$root/metadata.json" || return 1
+    assert_file_not_exists "$GOMODCACHE/cache/download/example.test/dep/@v/v1.0.0.zip" 'The snapshot starts without a cached target archive'
+    inputs=$(dep_update_go_workspace_inputs "$repo") || return 1
+    evidence_json_assert "$inputs" '.file_hashes["go.work.sum"] == null' 'An absent workspace checksum file remains an explicit input'
+    rc=0; before=$(dep_update_snapshot "$repo" "$request") || rc=$?
+    assert_equals 0 "$rc" 'Native workspace snapshot fetches and verifies an uncached target archive'
+    evidence_json_assert "$before" '.status=="success" and .actual_version=="v1.0.0" and .target_requirements=={"a":"v1.0.0","b":"v1.0.0"} and (.resolution.sums | length)==2' 'Identical checksum tuples from separate members agree and are deduplicated'
+    assert_file_exists "$GOMODCACHE/cache/download/example.test/dep/@v/v1.0.0.zip" 'The configured file proxy supplies the missing archive'
+    assert_equals "$inputs" "$(dep_update_go_workspace_inputs "$repo")" 'Archive verification preserves all source files and absent checksums'
+    rc=0; warm=$(dep_update_snapshot "$repo" "$request") || rc=$?
+    assert_equals 0 "$rc" 'The same native snapshot also succeeds with a populated archive cache'
+    assert_equals "$before" "$warm" 'Evidence is identical before and after archive cache population'
+
+    archive_sum=$(printf '%043d' 0 | tr 0 A)
+    printf 'example.test/dep v1.0.0 h1:%s=\n' "$archive_sum" >> "$repo/b/go.sum"
+    inputs=$(dep_update_go_workspace_inputs "$repo") || return 1
+    rc=0; result=$(dep_update_snapshot "$repo" "$request") || rc=$?
+    assert_not_equals 0 "$rc" 'Conflicting source checksum tuples cannot authorize a workspace snapshot'
+    evidence_json_assert "$result" '.status=="unverified" and .error_code=="manager_validation_failed"' 'A checksum conflict returns the native-validation refusal'
+    assert_equals "$inputs" "$(dep_update_go_workspace_inputs "$repo")" 'Refusing conflicting checksums leaves source evidence unchanged'
+
+    awk '$2 != "v1.0.0"' "$root/source-checksums" > "$root/missing-archive-checksum"
+    for member in a b; do
+        cp "$root/missing-archive-checksum" "$repo/$member/go.sum" || return 1
+    done
+    inputs=$(dep_update_go_workspace_inputs "$repo") || return 1
+    rc=0; result=$(dep_update_snapshot "$repo" "$request") || rc=$?
+    assert_not_equals 0 "$rc" 'A cached archive cannot replace missing source checksum evidence'
+    evidence_json_assert "$result" '.status=="unverified" and .error_code=="unsupported_update"' 'Missing source archive proof remains an explicit unsupported outcome'
+    assert_equals "$inputs" "$(dep_update_go_workspace_inputs "$repo")" 'Native checksums generated in private copies never modify the source'
+    printf '%s\n' "$before" > "$root/verified-snapshot.json"
+    [[ "$TF_ASSERTIONS_FAILED" -eq "$failures_before" ]]
 }
 
 test_dep_evidence_python_pins() {
@@ -823,6 +906,7 @@ main() {
     run_test test_dep_evidence_cargo_normalized_cfg
     run_test test_dep_evidence_cargo_patched_registry
     run_test test_dep_evidence_controlled_composer_go
+    run_test test_dep_evidence_native_go_workspace_checksums
     run_test test_dep_evidence_python_pins
     run_test test_dep_evidence_pyproject_pins
     print_results

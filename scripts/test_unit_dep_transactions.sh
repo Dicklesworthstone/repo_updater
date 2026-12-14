@@ -1561,6 +1561,14 @@ for package in ("dep", "stable"):
             prefix = module + "@" + version + "/"
             archive.writestr(prefix + "go.mod", manifest)
             archive.writestr(prefix + package + ".go", "package " + package + '\n\nfunc Version() string { return "' + version + '" }\n')
+# Native `go list -m -u all` may read the historical go.mod of a locally
+# resolved member. Supply metadata but no ZIP: its source must come from
+# the active workspace, never an accidental standalone download.
+member = root / "example.test/a/@v"
+member.mkdir(parents=True)
+(member / "list").write_text("v0.0.0\n")
+(member / "v0.0.0.info").write_text(json.dumps({"Version": "v0.0.0", "Time": "2024-01-01T00:00:00Z"}))
+(member / "v0.0.0.mod").write_text("module example.test/a\n\ngo 1.20\n\nrequire (\n\texample.test/dep v1.0.0\n\texample.test/stable v1.0.0\n)\n")
 PY
 }
 
@@ -1638,6 +1646,208 @@ test_dep_evidence_native_go_checksums() {
         return
     fi
     tx_native_go_checksum_case
+}
+
+tx_native_go_workspace_case() {
+    local mode="$1" root repo member plan command before after result rc=0 evidence index_before candidate expected=0 no_push=true
+    local failures_before=$TF_ASSERTIONS_FAILED
+    local TX_ROOT TX_MODE="$mode" PATH="$TX_ORIGINAL_PATH"
+    root=$(tx_create_fixture "$mode" '["example.test/dep"]') || return 1
+    repo="$root/project"; TX_ROOT="$root"; PATH="$root/bin:$TX_ORIGINAL_PATH"
+    local GOPROXY="file://$root/proxy" GOSUMDB=off GOMODCACHE="$root/modules" GOCACHE="${TX_GO_BUILD_CACHE:-$root/build-cache}"
+    local GOWORK='' GOENV=off GOTOOLCHAIN=local GOFLAGS='' GO111MODULE=on GONOPROXY='' GOPRIVATE='' GOMAXPROCS=2
+    local TX_GO_EXPECTED=v1.1.0 TX_GO_RECORD=true CI=true RU_CHECK_UPDATES=false AGENT_SWEEP_SECRET_SCAN=block
+    export TX_ROOT TX_MODE PATH GOPROXY GOSUMDB GOMODCACHE GOCACHE GOWORK GOENV GOTOOLCHAIN GOFLAGS GO111MODULE GONOPROXY GOPRIVATE GOMAXPROCS
+    export TX_GO_EXPECTED TX_GO_RECORD CI RU_CHECK_UPDATES AGENT_SWEEP_SECRET_SCAN
+    printf 'Retained native Go workspace fixture %s: %s\n' "$mode" "$root" >&2
+    tx_go_registry_fixture "$root" || return 1
+    mv "$repo/package.json" "$root/synthetic-manifest.json" || return 1
+    mv "$repo/package-lock.json" "$root/synthetic-lock.json" || return 1
+    mkdir "$repo/a" "$repo/b" || return 1
+    printf 'go 1.20\n\nuse (\n\t./a\n\t./b\n)\n' > "$repo/go.work"
+    for member in a b; do
+        printf 'module example.test/%s\n\ngo 1.20\n\nrequire (\n\texample.test/dep v1.0.0\n\texample.test/stable v1.0.0\n' "$member" > "$repo/$member/go.mod"
+        [[ "$member" != b ]] || printf '\texample.test/a v0.0.0\n' >> "$repo/$member/go.mod"
+        printf ')\n' >> "$repo/$member/go.mod"
+        printf 'package %s\n' "$member" > "$repo/$member/member_test.go"
+        cat >> "$repo/$member/member_test.go" <<'GO'
+
+import (
+    "fmt"
+    "os"
+    "os/exec"
+    "path/filepath"
+    "strings"
+    "testing"
+    "example.test/dep"
+    "example.test/stable"
+)
+
+func TestWholeWorkspaceUsesRequestedDependency(t *testing.T) {
+    cwd, err := os.Getwd()
+    if err != nil { t.Fatal(err) }
+    member := filepath.Base(cwd)
+    if dep.Version() != os.Getenv("TX_GO_EXPECTED") || Value() != dep.Version() {
+        t.Fatalf("%s loaded %s and linked %s, expected %s", member, dep.Version(), Value(), os.Getenv("TX_GO_EXPECTED"))
+    }
+    if stable.Version() != "v1.0.0" { t.Fatalf("unselected direct dependency changed: %s", stable.Version()) }
+    if os.Getenv("TX_GO_RECORD") != "true" { return }
+    root := os.Getenv("TX_ROOT")
+    running, err := os.ReadFile(filepath.Join(root, "ntm.state"))
+    if err != nil { t.Fatal(err) }
+    stopped, err := os.ReadFile(filepath.Join(root, "ntm.stopped"))
+    if err != nil || string(running) != string(stopped) { t.Fatal("provider is not stopped before host tests") }
+    gitOutput := func(args ...string) string {
+        output, err := exec.Command("git", args...).Output()
+        if err != nil { t.Fatal(err) }
+        return strings.TrimSpace(string(output))
+    }
+    workspace, err := exec.Command("go", "env", "GOWORK").Output()
+    if err != nil || strings.TrimSpace(string(workspace)) != filepath.Join(gitOutput("rev-parse", "--show-toplevel"), "go.work") {
+        t.Fatalf("host test selected a different Go workspace: %s (%v)", workspace, err)
+    }
+    trace, err := os.OpenFile(filepath.Join(root, "workspace-tests"), os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0600)
+    if err != nil { t.Fatal(err) }
+    if _, err = fmt.Fprintf(trace, "%s %s\n", member, dep.Version()); err != nil { t.Fatal(err) }
+    if err = trace.Close(); err != nil { t.Fatal(err) }
+    if os.Getenv("TX_MODE") == "go-workspace-sibling-test-failure" && member == "b" {
+        t.Fatal("sibling module rejects the requested dependency API")
+    }
+    if os.Getenv("TX_MODE") == "go-workspace-cache-mutation" && member == "b" {
+        source := filepath.Join(os.Getenv("GOMODCACHE"), "example.test", "dep@v1.1.0", "dep.go")
+        if err := os.Chmod(source, 0600); err != nil { t.Fatal(err) }
+        if err := os.WriteFile(source, []byte("package dep\n\nfunc Version() string { return \"changed-after-tests\" }\n"), 0600); err != nil {
+            t.Fatal(err)
+        }
+    }
+    tested, err := os.OpenFile(filepath.Join(root, "tested"), os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0600)
+    if err != nil { t.Fatal(err) }
+    if _, err = fmt.Fprintf(tested, "%s %s\n", gitOutput("rev-parse", "HEAD"), gitOutput("rev-parse", "HEAD^{tree}")); err != nil { t.Fatal(err) }
+    if err = tested.Close(); err != nil { t.Fatal(err) }
+}
+GO
+    done
+    printf 'package a\n\nimport "example.test/dep"\n\nfunc Value() string { return dep.Version() }\n' > "$repo/a/member.go"
+    printf 'package b\n\nimport "example.test/a"\n\nfunc Value() string { return a.Value() }\n' > "$repo/b/member.go"
+    (cd "$repo" && go mod download all && TX_GO_EXPECTED=v1.0.0 TX_GO_RECORD=false go test -count=1 ./a/... ./b/...) \
+        > "$root/baseline.stdout" 2> "$root/baseline.stderr" || { cat "$root/baseline.stderr" >&2; return 1; }
+    if [[ "$mode" == go-workspace-new-sum || "$mode" == go-workspace-ignored-sum ]]; then
+        # All original checksums can already live in the member files. A
+        # verified update may then create the first workspace-only checksum.
+        cp "$repo/go.work.sum" "$repo/a/go.sum" && cp "$repo/go.work.sum" "$repo/b/go.sum" || return 1
+        mv "$repo/go.work.sum" "$root/original-workspace-sums" || return 1
+        (cd "$repo" && TX_GO_EXPECTED=v1.0.0 TX_GO_RECORD=false go test -count=1 ./a/... ./b/...) \
+            > "$root/member-sums.stdout" 2> "$root/member-sums.stderr" || return 1
+        assert_file_not_exists "$repo/go.work.sum" 'Collective member checksums are sufficient before the update'
+        [[ "$mode" != go-workspace-ignored-sum ]] || printf 'go.work.sum\n' >> "$repo/.gitignore"
+    fi
+    git -C "$repo" add --all && git -C "$repo" commit -qm 'Native Go workspace baseline' || return 1
+    git -C "$root/receiver.git" fetch -q "$repo" refs/heads/main:refs/heads/main || return 1
+    before=$(git -C "$repo" rev-parse HEAD) || return 1
+    index_before=$(git -C "$repo" hash-object .git/index) || return 1
+    plan=$(check_outdated_deps "$repo" go) || return 1
+    printf '%s\n' "$plan" > "$root/discovery.json"
+    tx_json_assert "$plan" '.status=="ok" and .total_outdated==2 and all(.results[0].outdated[];
+        .workspace==true and .projects==["a","b"] and .current=="v1.0.0" and .latest=="v1.1.0")' \
+        'Native discovery groups each shared direct dependency once across both workspace modules'
+    tx_json_assert "$plan" 'all(.results[0].outdated[]; .name!="example.test/a")' 'The native internal member edge never becomes an external update'
+    assert_equals "$index_before" "$(git -C "$repo" hash-object .git/index)" 'Native workspace discovery preserves the original index bytes'
+    assert_equals '' "$(git -C "$repo" status --porcelain)" 'Discovery does not add checksum files or change the original workspace'
+    plan=$(_filter_outdated_deps "$plan" example.test/dep '') || return 1
+    printf '%s\n' "$plan" > "$root/plan.json"
+    command=$(detect_dep_update_test_command "$repo" "$plan") || return 1
+    printf '%s\n' "$command" > "$root/selected-test-command"
+    cat > "$root/agent.sh" <<'AGENT'
+#!/usr/bin/env bash
+set -uo pipefail
+repo=$(cat "$TX_ROOT/ntm.repo") || exit 2
+for member in a b; do
+    if [[ "$TX_MODE" == go-workspace-partial-declaration && "$member" == b ]]; then continue; fi
+    (cd "$repo/$member" && go mod edit -require=example.test/dep@v1.1.0) || exit 2
+done
+case "$TX_MODE" in
+    go-workspace-other-direct) (cd "$repo/a" && go mod edit -require=example.test/stable@v1.1.0) || exit 2 ;;
+    go-workspace-member-identity) (cd "$repo/b" && go mod edit -module=example.test/changed-member) || exit 2 ;;
+esac
+(cd "$repo" && go mod download all) || exit 2
+git -C "$repo" add --all && git -C "$repo" commit -qm 'Provider proposes one shared Go dependency update' || exit 2
+AGENT
+    case "$mode" in go-workspace-success) expected=1; no_push=false ;; go-workspace-no-push|go-workspace-new-sum) expected=1 ;; esac
+    result=$(run_dep_update_transactions "$repo" "$plan" "$command" 180 codex "$no_push" 1) 2> "$root/transaction.stderr" || rc=$?
+    printf '%s\n' "$result" > "$root/result.json"
+    after=$(git -C "$repo" rev-parse HEAD) || return 1
+    tx_json_assert "$result" '.deps_outdated_before==1 and (.dependencies|length)==1 and .dependencies[0].name=="example.test/dep"' \
+        'One shared-module request produces one transaction receipt'
+    assert_equals 1 "$(cat "$root/agent.count")" 'A shared-module update needs only one provider attempt'
+    assert_equals "$expected" "$(jq -r .deps_updated <<< "$result")" "$mode counts exactly the verified native update"
+    assert_equals "$expected" "$(git -C "$repo" rev-list --count "$before..$after")" "$mode retains exactly the permitted commit"
+    assert_equals '' "$(git -C "$repo" status --porcelain)" "$mode leaves the original workspace clean"
+    evidence=$(jq -er .evidence_dir <<< "$result") || return 1
+    if [[ "$expected" -eq 1 ]]; then
+        assert_equals 0 "$rc" "$mode completes native graph verification, every member test and promotion" || cat "$root/transaction.stderr" >&2
+        tx_json_assert "$result" '.dependencies[0] | .status=="updated" and .actual_version=="v1.1.0" and
+            .tests.ran==true and .tests.ok==true and .installed.actual_version=="v1.1.0" and
+            .installed_after_tests.actual_version=="v1.1.0" and .transitive_lock==false' \
+            'The promoted workspace receipt contains native installed and host-test evidence'
+        assert_file_contains "$root/workspace-tests" 'a v1.1.0' 'Automatic tests executed the first member against the requested module'
+        assert_file_contains "$root/workspace-tests" 'b v1.1.0' 'Automatic tests also executed the sibling and its internal workspace link'
+        assert_success 'The exact promoted commit was exercised by native host tests' \
+            grep -F "$after $(git -C "$repo" rev-parse 'HEAD^{tree}')" "$root/tested"
+        for member in a b; do
+            assert_file_contains "$repo/$member/go.mod" 'example.test/dep v1.1.0' 'Every declaring member reaches the selected requirement'
+        done
+        if [[ "$mode" == go-workspace-new-sum ]]; then
+            assert_file_contains "$repo/go.work.sum" 'example.test/dep v1.1.0 h1:' 'The new workspace checksum belongs to the requested native resolution'
+            assert_equals go.work.sum "$(git -C "$repo" ls-files -- go.work.sum)" 'Promotion includes the newly verified workspace checksum file'
+        fi
+    else
+        assert_not_equals 0 "$rc" "$mode fails the transaction"
+        assert_equals "$before" "$after" "$mode preserves the original branch"
+        assert_equals "$index_before" "$(git -C "$repo" hash-object .git/index)" "$mode preserves the original index bytes"
+        assert_file_not_exists "$evidence/publication-recovery.json" "$mode grants no publication authorization"
+        for member in a b; do
+            assert_file_contains "$repo/$member/go.mod" 'example.test/dep v1.0.0' "$mode preserves the original member requirement"
+        done
+        if [[ "$mode" == go-workspace-sibling-test-failure ]]; then
+            assert_file_contains "$root/workspace-tests" 'b v1.1.0' 'A real sibling test executes and rejects the candidate'
+            tx_json_assert "$result" '.dependencies[0].tests.ran==true and .dependencies[0].tests.ok==false' \
+                'The failed native sibling suite remains visible in the refusal receipt'
+        elif [[ "$mode" == go-workspace-ignored-sum ]]; then
+            candidate=$(cat "$root/ntm.repo") || return 1
+            assert_file_contains "$candidate/go.work.sum" 'example.test/dep v1.1.0 h1:' 'The native candidate really generated the new checksum file'
+            assert_equals '' "$(git -C "$candidate" ls-files -- go.work.sum)" 'The provider commit omitted its ignored checksum evidence'
+        elif [[ "$mode" == go-workspace-cache-mutation ]]; then
+            candidate=$(cat "$root/ntm.repo") || return 1
+            assert_file_contains "$root/modules/example.test/dep@v1.1.0/dep.go" 'changed-after-tests' 'The real host test changed extracted dependency bytes'
+            tx_json_assert "$result" '.dependencies[0].tests.ran==true and .dependencies[0].tests.ok==true' \
+                'Successful host tests cannot authorize the subsequently changed native dependency bytes'
+            assert_exit_code 1 'The native Go verifier detects the retained module-cache corruption' \
+                env GOWORK="$candidate/go.work" go -C "$candidate" mod verify
+        fi
+    fi
+    if [[ "$no_push" == true ]]; then
+        assert_equals "$before" "$(git -C "$root/receiver.git" rev-parse refs/heads/main)" 'No-push preserves the real receiver branch'
+        assert_file_not_exists "$root/received-updates" 'No-push sends no receiver update'
+        assert_file_not_exists "$evidence/publication-recovery.json" 'No-push creates no later publication authorization'
+    else
+        assert_equals "$after" "$(git -C "$root/receiver.git" rev-parse refs/heads/main)" 'The real receiver contains exactly the tested workspace commit'
+    fi
+    [[ "$TF_ASSERTIONS_FAILED" -eq "$failures_before" ]]
+}
+
+test_dep_transaction_native_go_workspaces() {
+    local mode failures=0 TX_GO_BUILD_CACHE
+    if ! go version 2>/dev/null | grep -q '^go version go1\.' || ! command -v python3 >/dev/null; then
+        skip_test 'Native Go workspace transactions require the Go toolchain and Python 3'
+        return
+    fi
+    TX_GO_BUILD_CACHE=$(tx_go_build_cache) || return 1
+    printf 'Native Go workspace build cache: %s\n' "$TX_GO_BUILD_CACHE" >&2
+    for mode in go-workspace-success go-workspace-no-push go-workspace-new-sum go-workspace-ignored-sum go-workspace-sibling-test-failure go-workspace-cache-mutation \
+        go-workspace-other-direct go-workspace-member-identity go-workspace-partial-declaration; do
+        tx_native_go_workspace_case "$mode" || ((failures+=1))
+    done
+    [[ "$failures" -eq 0 ]]
 }
 
 tx_native_npm_workspace_case() (
@@ -2667,6 +2877,7 @@ if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
         run_test test_dep_transaction_native_npm
         run_test test_dep_transaction_native_maven
         run_test test_dep_evidence_native_go_checksums
+        run_test test_dep_transaction_native_go_workspaces
         run_test test_dep_transaction_native_npm_workspaces
         run_test test_dep_transaction_native_yarn
         run_test test_dep_transaction_native_pip

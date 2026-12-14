@@ -63,7 +63,8 @@ for scan_function in _resolve_node_manager _dep_scan_pnpm _dep_scan_yarn_classic
     _is_safe_path_segment _set_out_var _set_out_array _is_valid_var_name \
     cmd_dep_update _dep_update_skipped_json _dep_update_timeout_json _dep_update_interrupted_json run_dep_update_deadline run_interruptible_ai_deadline supervise_ai_deadline _filter_outdated_deps _filter_major_updates \
     validate_ai_session_result detect_test_command detect_dep_update_test_command run_test_gate \
-    dep_update_python_environment_code dep_update_pip_code _dep_update_evidence_file dep_update_go_workspace_safe; do
+    dep_update_python_environment_code dep_update_pip_code _dep_update_evidence_file dep_update_go_workspace_safe \
+    dep_update_go_workspace_file_hash dep_update_go_workspace_inputs dep_update_go_workspace_copy _dep_scan_go_workspace; do
     source_ru_function "$scan_function"
 done
 # Match the function's complete closing line, not the literal JSON's }'.
@@ -856,6 +857,182 @@ test_dep_scan_go_direct_requirements() {
             '.failed == 1 and .results[0].scan.results[0].error_code == "unsupported_scan"' \
             'Go discovery refuses an enclosing physical workspace even with GOWORK disabled'
         assert_equals '' "$(cat "$TEMP_DIR/transactions")" 'Workspace discovery never schedules a transaction'
+        cleanup_test_env
+        [[ "$TF_ASSERTIONS_FAILED" -eq "$before" ]]
+    )
+}
+
+go_workspace_discovery_fixture() {
+    local repo="$1" proxy="$2" name version versions
+    mkdir -p "$repo/alpha" "$repo/nested/beta space" "$proxy"
+    git init -q "$repo" || return 1
+    printf 'go 1.20\nuse (\n ./alpha\n "./nested/beta space"\n)\n' > "$repo/go.work"
+    printf 'module example.test/alpha\n\ngo 1.20\nrequire (\n example.test/shared v1.0.0\n example.test/side v1.0.0\n example.test/beta v0.0.0\n)\n' > "$repo/alpha/go.mod"
+    printf 'module example.test/beta\n\ngo 1.20\nrequire example.test/shared v1.1.0\n' > "$repo/nested/beta space/go.mod"
+    git -C "$repo" add go.work alpha/go.mod 'nested/beta space/go.mod' || return 1
+    for name in shared side indirect beta; do
+        mkdir -p "$proxy/example.test/$name/@v"
+        versions='v1.0.0'
+        [[ "$name" != shared ]] || versions=$'v1.0.0\nv1.1.0\nv1.2.0'
+        [[ "$name" != indirect ]] || versions=$'v1.0.0\nv1.2.0'
+        [[ "$name" != beta ]] || versions=v0.0.0
+        printf '%s\n' "$versions" > "$proxy/example.test/$name/@v/list"
+        while IFS= read -r version; do
+            printf 'module example.test/%s\n\ngo 1.20\n' "$name" > "$proxy/example.test/$name/@v/$version.mod"
+            [[ "$name" != shared ]] || printf 'require example.test/indirect v1.0.0\n' >> "$proxy/example.test/$name/@v/$version.mod"
+            printf '{"Version":"%s","Time":"2024-01-01T00:00:00Z"}\n' "$version" > "$proxy/example.test/$name/@v/$version.info"
+        done < <(printf '%s\n' "$versions")
+    done
+}
+
+test_dep_scan_native_go_workspace() {
+    if ! command -v go >/dev/null 2>&1 || [[ "$(GOTOOLCHAIN=local go version 2>/dev/null)" != 'go version go1.'* ]]; then
+        skip_test 'The native Go toolchain is required for workspace discovery'
+        return 0
+    fi
+    (
+        setup_test_env
+        local before=$TF_ASSERTIONS_FAILED repo="$TEMP_DIR/workspace" proxy="$TEMP_DIR/proxy" inputs result rc original
+        local GOENV=off GOPROXY="file://$proxy" GOSUMDB=off GOTOOLCHAIN=local GOFLAGS='' GO111MODULE=on
+        local GOMODCACHE="$TEMP_DIR/modules" GOCACHE="$TEMP_DIR/build-cache"
+        export GOENV GOPROXY GOSUMDB GOTOOLCHAIN GOFLAGS GO111MODULE GOMODCACHE GOCACHE
+        unset GOWORK
+        go_workspace_discovery_fixture "$repo" "$proxy" || return 1
+        original=$(git -C "$repo" diff --cached --binary)
+        inputs=$(dep_update_go_workspace_inputs "$repo"); rc=$?
+        assert_equals 0 "$rc" 'Native workspace inputs accept two owned tracked members'
+        assert_equals '["alpha","nested/beta space"]' "$(jq -c '[.members[].project]' <<< "$inputs")" 'Workspace inputs preserve paths with spaces'
+        assert_equals '[null,null,null]' "$(jq -c '[.file_hashes["go.work.sum"],.file_hashes["alpha/go.sum"],.file_hashes["nested/beta space/go.sum"]]' <<< "$inputs")" 'Missing checksum files are retained as explicit inputs'
+        result=$(_dep_scan_go_workspace "$repo"); rc=$?
+        assert_dep_scan_result "$result" "$rc" 0 \
+            '.manager == "go" and .status == "ok" and .outdated == [{name:"example.test/shared",current:"v1.1.0",latest:"v1.2.0",workspace:true,projects:["alpha","nested/beta space"]}]' \
+            'Native workspace discovery groups the direct shared module at its actual selected version'
+        assert_equals "$original" "$(git -C "$repo" diff --cached --binary)" 'Workspace discovery leaves the caller index unchanged'
+        assert_equals '' "$(git -C "$repo" diff --name-only)" 'Workspace discovery leaves tracked source bytes unchanged'
+        assert_equals '' "$(git -C "$repo" ls-files --others --exclude-standard)" 'Native checksum additions stay in the private workspace'
+        result=$(GOWORK="$repo/go.work" _dep_scan_go_workspace "$repo"); rc=$?
+        assert_dep_scan_result "$result" "$rc" 0 '.outdated | length == 1' 'An explicit matching workspace remains supported'
+        printf '// Concurrent workspace edit\n' >> "$repo/go.work"
+        mkdir "$TEMP_DIR/copy"
+        rc=0; dep_update_go_workspace_copy "$repo" "$inputs" "$TEMP_DIR/copy" || rc=$?
+        assert_not_equals 0 "$rc" 'A captured workspace cannot be copied after its source bytes change'
+        printf 'module example.test/root\n\ngo 1.20\n' > "$repo/go.mod"
+        git -C "$repo" add go.mod || return 1
+        GOWORK="$repo/go.work" go work edit -use=. "$repo/go.work" || return 1
+        inputs=$(dep_update_go_workspace_inputs "$repo"); rc=$?
+        assert_equals 0 "$rc" 'A tracked root module is supported when explicitly included in the workspace'
+        assert_equals true "$(jq 'any(.members[]; .project == "." and .module == "example.test/root" and .manifest_path == "go.mod")' <<< "$inputs")" 'Root member identity is recorded explicitly'
+        cleanup_test_env
+        [[ "$TF_ASSERTIONS_FAILED" -eq "$before" ]]
+    )
+}
+
+test_dep_go_workspace_input_boundaries() {
+    if ! command -v go >/dev/null 2>&1 || [[ "$(GOTOOLCHAIN=local go version 2>/dev/null)" != 'go version go1.'* ]]; then
+        skip_test 'The native Go toolchain is required for workspace input validation'
+        return 0
+    fi
+    (
+        setup_test_env
+        local before=$TF_ASSERTIONS_FAILED repo proxy result rc variation selected
+        local GOENV=off GOTOOLCHAIN=local GOFLAGS='' GO111MODULE=on
+        local GOMODCACHE="$TEMP_DIR/modules" GOCACHE="$TEMP_DIR/build-cache"
+        export GOENV GOTOOLCHAIN GOFLAGS GO111MODULE GOMODCACHE GOCACHE
+        unset GOWORK
+        for variation in disabled foreign untracked member_untracked external symlink duplicate_module duplicate_member root_outside \
+            workspace_replace member_replace vendor member_vendor nested_workspace parent_workspace untracked_sum missing_tracked_sum; do
+            repo="$TEMP_DIR/$variation/workspace"; proxy="$TEMP_DIR/$variation/proxy"; selected=''
+            go_workspace_discovery_fixture "$repo" "$proxy" || return 1
+            case "$variation" in
+                disabled) selected=off ;;
+                foreign) selected="$TEMP_DIR/foreign.work" ;;
+                untracked) git -C "$repo" rm --cached -q -- go.work || return 1 ;;
+                member_untracked) git -C "$repo" rm --cached -q -- alpha/go.mod || return 1 ;;
+                external)
+                    mkdir "$TEMP_DIR/$variation/outside"
+                    printf 'module example.test/outside\n\ngo 1.20\n' > "$TEMP_DIR/$variation/outside/go.mod"
+                    printf 'go 1.20\nuse ../outside\n' > "$repo/go.work"
+                    ;;
+                symlink)
+                    mv "$repo/alpha" "$repo/alpha-original" || return 1
+                    ln -s alpha-original "$repo/alpha" || return 1
+                    ;;
+                duplicate_module) printf 'module example.test/alpha\n\ngo 1.20\n' > "$repo/nested/beta space/go.mod" ;;
+                duplicate_member) printf '\nuse alpha\n' >> "$repo/go.work" ;;
+                root_outside)
+                    printf 'module example.test/root\n\ngo 1.20\n' > "$repo/go.mod"
+                    git -C "$repo" add go.mod || return 1
+                    ;;
+                workspace_replace) printf '\nreplace example.test/side => ./alpha\n' >> "$repo/go.work" ;;
+                member_replace) printf '\nreplace example.test/shared => ./local\n' >> "$repo/alpha/go.mod" ;;
+                vendor) mkdir "$repo/vendor" ;;
+                member_vendor) mkdir "$repo/alpha/vendor" ;;
+                nested_workspace) printf 'go 1.20\nuse .\n' > "$repo/alpha/go.work" ;;
+                parent_workspace) printf 'go 1.20\nuse ./workspace/alpha\n' > "$TEMP_DIR/$variation/go.work" ;;
+                untracked_sum) printf 'A candidate checksum input\n' > "$repo/alpha/go.sum" ;;
+                missing_tracked_sum)
+                    printf 'A tracked checksum input\n' > "$repo/alpha/go.sum"
+                    git -C "$repo" add alpha/go.sum || return 1
+                    mv "$repo/alpha/go.sum" "$TEMP_DIR/$variation/retained-go.sum" || return 1
+                    ;;
+            esac
+            rc=0; result=$(GOWORK="$selected" dep_update_go_workspace_inputs "$repo") || rc=$?
+            assert_not_equals 0 "$rc" "Workspace inputs refuse $variation"
+            assert_equals '' "$result" "Rejected $variation inputs provide no usable workspace snapshot"
+            if [[ "$variation" == untracked_sum ]]; then
+                rc=0; result=$(GOWORK='' dep_update_go_workspace_inputs "$repo" false) || rc=$?
+                assert_equals 0 "$rc" 'An owned candidate may inspect newly generated regular checksums'
+                assert_equals true "$(jq '.file_hashes["alpha/go.sum"] != null' <<< "$result")" 'New candidate checksums are hashed, not omitted'
+            fi
+        done
+        cleanup_test_env
+        [[ "$TF_ASSERTIONS_FAILED" -eq "$before" ]]
+    )
+}
+
+test_dep_go_workspace_graph_failures() {
+    if ! command -v go >/dev/null 2>&1 || [[ "$(GOTOOLCHAIN=local go version 2>/dev/null)" != 'go version go1.'* ]]; then
+        skip_test 'The native Go toolchain is required for workspace graph validation'
+        return 0
+    fi
+    (
+        setup_test_env
+        local before=$TF_ASSERTIONS_FAILED repo="$TEMP_DIR/workspace" proxy="$TEMP_DIR/proxy" result rc variation graph code
+        local GOENV=off GOTOOLCHAIN=local GOFLAGS='' GO111MODULE=on GOPROXY=off GOSUMDB=off
+        local GOMODCACHE="$TEMP_DIR/modules" GOCACHE="$TEMP_DIR/build-cache"
+        local GO_WORKSPACE_GRAPH GO_WORKSPACE_RETURN=0
+        export GOENV GOTOOLCHAIN GOFLAGS GO111MODULE GOPROXY GOSUMDB GOMODCACHE GOCACHE
+        unset GOWORK
+        go_workspace_discovery_fixture "$repo" "$proxy" || return 1
+        graph='[{"Path":"example.test/alpha","Main":true},{"Path":"example.test/beta","Main":true},
+            {"Path":"example.test/shared","Version":"v1.1.0","Update":{"Path":"example.test/shared","Version":"v1.2.0"}},
+            {"Path":"example.test/side","Version":"v1.0.0"},
+            {"Path":"example.test/indirect","Version":"v1.0.0","Indirect":true,"Update":{"Path":"example.test/indirect","Version":"v1.2.0"}}]'
+        go() {
+            if [[ "$1" == list ]]; then
+                printf '%s\n' "$GO_WORKSPACE_GRAPH" | jq -c '.[]'
+                return "$GO_WORKSPACE_RETURN"
+            fi
+            command go "$@"
+        }
+        for variation in indirect_error indirect_update_error missing_main missing_direct duplicate replacement wrong_update incomplete_exit; do
+            GO_WORKSPACE_RETURN=0; code=invalid_output
+            case "$variation" in
+                indirect_error) GO_WORKSPACE_GRAPH=$(jq '.[4].Error={Err:"registry failure"}' <<< "$graph") ;;
+                indirect_update_error) GO_WORKSPACE_GRAPH=$(jq '.[4].Update.Error={Err:"update failure"}' <<< "$graph") ;;
+                missing_main) GO_WORKSPACE_GRAPH=$(jq 'map(select(.Path!="example.test/beta"))' <<< "$graph") ;;
+                missing_direct) GO_WORKSPACE_GRAPH=$(jq 'map(select(.Path!="example.test/side"))' <<< "$graph") ;;
+                duplicate) GO_WORKSPACE_GRAPH=$(jq '. + [.[2]]' <<< "$graph") ;;
+                replacement) GO_WORKSPACE_GRAPH=$(jq '.[2].Replace={Path:"../outside"}' <<< "$graph") ;;
+                wrong_update) GO_WORKSPACE_GRAPH=$(jq '.[2].Update.Path="example.test/other"' <<< "$graph") ;;
+                incomplete_exit) GO_WORKSPACE_GRAPH=$graph; GO_WORKSPACE_RETURN=42; code=command_failed ;;
+            esac
+            rc=0; result=$(_dep_scan_go_workspace "$repo") || rc=$?
+            assert_dep_scan_result "$result" "$rc" 3 \
+                ".manager==\"go\" and .status==\"error\" and .error_code==\"$code\" and .outdated==[]" \
+                "Workspace graph failure $variation cannot authorize partial work"
+        done
+        assert_equals '' "$(git -C "$repo" diff --name-only)" 'Failed graph readers preserve tracked workspace inputs'
         cleanup_test_env
         [[ "$TF_ASSERTIONS_FAILED" -eq "$before" ]]
     )
@@ -2116,6 +2293,61 @@ test_dep_update_requires_test_command() {
     )
 }
 
+test_detect_test_command_go_workspace_owned_tests() {
+    (
+        setup_test_env
+        local before=$TF_ASSERTIONS_FAILED mode repo directory result rc index_before untracked_before
+        # Native member validation has separate coverage; exercise source ownership
+        # against the validated member list without invoking a package manager.
+        dep_update_go_workspace_inputs() {
+            printf '%s\n' '{"members":[{"project":"."},{"project":"nested/member space"}]}'
+        }
+        for mode in excluded root member; do
+            repo="$TEMP_DIR/workspace-$mode"
+            mkdir -p "$repo/nested/member space" "$repo/nested/not-member" "$repo/pkg" || return 1
+            git init -q "$repo" || return 1
+            printf 'go 1.20\nuse (\n .\n "./nested/member space"\n)\n' > "$repo/go.work"
+            printf 'module example.test/root\n\ngo 1.20\n' > "$repo/go.mod"
+            printf 'module example.test/member\n\ngo 1.20\n' > "$repo/nested/member space/go.mod"
+            printf 'module example.test/nonmember\n\ngo 1.20\n' > "$repo/nested/not-member/go.mod"
+            printf '/ignored_test.go\n' > "$repo/.gitignore"
+            for directory in testdata .hidden _generated pkg/vendor nested/not-member; do
+                mkdir -p "$repo/$directory" || return 1
+                printf 'package excluded\n\nimport "testing"\n\nfunc TestExcluded(t *testing.T) { t.Fatal("outside selected package patterns") }\n' \
+                    > "$repo/$directory/excluded_test.go"
+            done
+            printf 'package excluded\n' > "$repo/.hidden_test.go"
+            printf 'package excluded\n' > "$repo/_ignored_test.go"
+            case "$mode" in
+                root) directory="$repo/pkg" ;;
+                member) directory="$repo/nested/member space" ;;
+                excluded) directory='' ;;
+            esac
+            if [[ -n "$directory" ]]; then
+                printf 'package owned\n\nimport "testing"\n\nfunc TestOwned(t *testing.T) {}\n' > "$directory/owned_test.go"
+            fi
+            git -C "$repo" add --all || return 1
+            printf 'package ignored\n' > "$repo/ignored_test.go"
+            printf 'package untracked\n' > "$repo/untracked_test.go"
+            index_before=$(git -C "$repo" hash-object .git/index) || return 1
+            untracked_before=$(git -C "$repo" ls-files --others --exclude-standard) || return 1
+            rc=0; result=$(detect_test_command "$repo" go) || rc=$?
+            if [[ "$mode" == excluded ]]; then
+                assert_not_equals 0 "$rc" 'Nonmember, Go-excluded and untracked tests cannot authorize a workspace test command'
+                assert_equals '' "$result" 'No test command is emitted without a tracked test in an owned member'
+            else
+                assert_equals 0 "$rc" "$mode member tracked tests are discovered inside their own traversal root"
+                assert_equals 'go test ./... ./nested/member\ space/...' "$result" 'The command retains every owned member, including the root and a path with spaces'
+            fi
+            assert_equals "$index_before" "$(git -C "$repo" hash-object .git/index)" "$mode discovery preserves index bytes"
+            assert_equals '' "$(git -C "$repo" diff --name-only)" "$mode discovery preserves all tracked source bytes"
+            assert_equals "$untracked_before" "$(git -C "$repo" ls-files --others --exclude-standard)" "$mode discovery preserves untracked inputs"
+        done
+        cleanup_test_env
+        [[ "$TF_ASSERTIONS_FAILED" -eq "$before" ]]
+    )
+}
+
 #==============================================================================
 # Main Test Runner
 #==============================================================================
@@ -2172,6 +2404,10 @@ main() {
     run_test test_dep_scan_npm_contract
     run_test test_dep_scan_other_manager_contracts
     run_test test_dep_scan_go_direct_requirements
+    run_test test_dep_scan_native_go_workspace
+    run_test test_dep_go_workspace_input_boundaries
+    run_test test_dep_go_workspace_graph_failures
+    run_test test_detect_test_command_go_workspace_owned_tests
     run_test test_dep_scan_composer_locked_direct_requirements
     run_test test_dep_scan_yarn_classic
     run_test test_dep_scan_pnpm_workspace
