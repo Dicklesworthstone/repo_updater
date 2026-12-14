@@ -24436,9 +24436,46 @@ handle_waiting_session() {
         repo_id=$(get_repo_for_session "$session_id" 2>/dev/null || echo "")
     fi
 
+    # Native text is meaningful only within the delivered turn that produced
+    # it. A reply may be in flight while the coordinator observes WAITING.
+    local native_binding="" native_observation="" observed_binding native_boundary=false
+    if [[ "${LOADED_DRIVER:-${REVIEW_DRIVER:-}}" == ntm ]]; then
+        native_binding=$(ntm_review_question_binding "$session_id") || return 0
+    fi
+
     # Get wait reason
     local recent_output=""
-    recent_output=$(get_session_recent_output "$session_id" 2>/dev/null || true)
+    if ! recent_output=$(get_session_recent_output "$session_id" 2>/dev/null); then
+        [[ -z "$native_binding" ]] || return 0
+    fi
+    if [[ -n "$native_binding" ]]; then
+        local native_token native_answer native_state native_echo native_capture
+        native_token=$(printf '%s' "$native_binding" | jq -r .completion_token) || return 1
+        native_state="$(printf '%s' "$native_binding" | jq -r .worktree)/.ru/session.state"
+        if [[ "$recent_output" == *"$native_token"* ]]; then
+            # The completion contract ends the submitted prompt. Everything
+            # through its current token is old scrollback or our own echo.
+            recent_output=$(printf '%s\n' "$recent_output" | awk -v token="$native_token" '
+                {lines[NR]=$0; if (index($0, token)) boundary=NR}
+                END {for (i=boundary+1; i<=NR; i++) print lines[i]}
+            ') || return 1
+            native_boundary=true
+        else
+            native_answer=$(jq -er --arg token "$native_token" '
+                select(.last_reply.confirmed == true and .last_reply.completion_token == $token) |
+                .last_reply.answer | select(type == "string" and length > 0)
+            ' "$native_state" 2>/dev/null) || native_answer=""
+            native_echo=$'\n'"$native_answer"$'\n'
+            native_capture=$'\n'"$recent_output"$'\n'
+            if [[ -n "$native_answer" && "$native_capture" == *"$native_echo"* ]]; then
+                # Partial echo can be visible before its token. In particular,
+                # grouped answer JSON repeats all the question texts itself.
+                # Require the complete answer block, not a label embedded in
+                # a later prompt or an option such as "a) Yes".
+                recent_output="${native_capture##*"$native_echo"}"
+            fi
+        fi
+    fi
 
     local wait_info reason jq_reason
     jq_reason=".reason // \"unknown\""
@@ -24447,6 +24484,23 @@ handle_waiting_session() {
     [[ -z "$reason" ]] && reason="unknown"
 
     log_verbose "Session $session_id waiting: $reason"
+
+    if [[ -n "$native_binding" && ( "$reason" == ask_user_question || "$reason" == agent_question_text ) ]]; then
+        observed_binding=$(ntm_review_question_binding "$session_id") || return 0
+        if [[ "$observed_binding" != "$native_binding" ]]; then
+            log_verbose "Native question changed turns during observation; waiting for a fresh question"
+            return 0
+        fi
+        native_observation=$(ntm_review_question_observation "$wait_info" "$recent_output") || return 1
+        if [[ "$native_boundary" != true ]] && jq -e --arg observation "$native_observation" '
+            .last_question_observation == $observation
+        ' "$native_state" >/dev/null; then
+            log_verbose "The last answered native question is still in scrollback; waiting for a new occurrence"
+            return 0
+        fi
+        wait_info=$(printf '%s' "$wait_info" | jq -c --argjson binding "$native_binding" \
+            --arg observation "$native_observation" '. + {native_binding:$binding,native_observation:$observation}') || return 1
+    fi
 
     if [[ "${REVIEW_NON_INTERACTIVE:-false}" == "true" ]]; then
         case "$reason" in
@@ -25488,7 +25542,8 @@ review_orchestration_tick() {
                     fi
                     if ! check_cost_budget; then
                         log_warn "Question budget reached, auto-skipping"
-                        driver_send_to_session "$session_id" "Skip this question and continue" 2>/dev/null || true
+                        REVIEW_NON_INTERACTIVE=true REVIEW_NON_INTERACTIVE_POLICY=skip \
+                            handle_waiting_session "$session_id" "$repo_id" || wait_rc=$?
                     else
                         handle_waiting_session "$session_id" "$repo_id" || wait_rc=$?
                     fi
@@ -26969,11 +27024,95 @@ ntm_driver_start_session() {
     return 0
 }
 
-# ntm driver: Send a message to an existing session
+# Capture one delivered native turn and its stable terminal identity. Re-read
+# after the live ownership query so an observation cannot straddle two turns.
+ntm_review_question_binding() {
+    local session_id="$1" wt_path state_file owned current pane_id
+    wt_path=$(get_worktree_for_session "$session_id" 2>/dev/null) || return 1
+    state_file="$wt_path/.ru/session.state"
+    [[ -n "$wt_path" && -f "$state_file" && ! -L "$wt_path/.ru" && ! -L "$state_file" ]] || return 1
+    owned=$(jq -ceS --arg sid "$session_id" --arg wt "$wt_path" '
+        select(type == "object" and .driver == "ntm" and .session_id == $sid and .worktree == $wt and
+               .request_delivered == true and (.completion_token | type == "string" and length > 0) and
+               (.pane_id | type == "string" and test("^[0-9]+\\.[0-9]+$")) and
+               (.pane_uid | type == "string" and test("^%[0-9]+$")) and
+               (.tmux_session_id | type == "string" and test("^\\$[0-9]+$"))) |
+        {session_id,worktree,pane_id,pane_uid,tmux_session_id,completion_token}
+    ' "$state_file") || return 1
+    pane_id=$(printf '%s' "$owned" | jq -r .pane_id) || return 1
+    ntm_review_resolve_activity_pane "$session_id" "$pane_id" >/dev/null || return 1
+    current=$(jq -ceS 'select(.driver == "ntm" and .request_delivered == true) |
+        {session_id,worktree,pane_id,pane_uid,tmux_session_id,completion_token}' "$state_file") || return 1
+    [[ "$current" == "$owned" ]] || return 1
+    printf '%s\n' "$owned"
+}
+
+# Fingerprint the detected question, not unrelated lines in the pane. A text
+# question repeated after a reply needs a visible current-turn boundary;
+# without that evidence an identical screen remains ambiguous.
+ntm_review_question_observation() {
+    local question_info="$1" output="$2" reason context
+    reason=$(printf '%s' "$question_info" | jq -er .reason) || return 1
+    case "$reason" in
+        ask_user_question)
+            context=$(printf '%s' "$question_info" | jq -cS '
+                {id,tool_use_id,questions,prompt,options,recommended,
+                 context:(if (.context | type) == "object" then (.context | del(.detected_at)) else .context end)}
+            ') || return 1
+            ;;
+        agent_question_text)
+            context=$(printf '%s\n' "$output" | awk '
+                {lines[NR]=$0; if (tolower($0) ~ /should i|do you want|would you like|please confirm|choose.*:|which.*\?|what.*\?|how should|\[y\/n\]|enter.*:|press.*to/) last=NR}
+                END {if (!last) exit 1; print lines[last]}
+            ') || return 1
+            ;;
+        *) return 1 ;;
+    esac
+    printf '%s\n%s' "$reason" "$context" | git hash-object --stdin
+}
+
+# Called under the state lock while a native reply owns its session lock.
+# Only immutable question fields are compared; snoozing does not change the
+# request, but a concurrent answer or changed prompt must prevent delivery.
+ntm_review_question_is_pending() {
+    local question_json="$1" pending
+    pending=$(read_questions_queue_snapshot) || return 1
+    printf '%s' "$pending" | jq -e --argjson question "$question_json" '
+        def identity: {id,session_id,repo,source_id,native_binding,native_observation,prompt,context,options,questions};
+        [.[] | select(.id == $question.id and .session_id == $question.session_id)] |
+        length == 1 and (.[0] | (.status == "pending" or .status == "snoozed") and
+            identity == ($question | identity))
+    ' >/dev/null
+}
+
+# Keep the previous confirmed receipt until its queue update succeeds. A
+# later reply must not destroy the only proof needed to repair that history.
+ntm_review_reply_is_recorded() {
+    local receipt="$1" questions
+    questions=$(read_questions_queue_snapshot) || return 1
+    printf '%s' "$questions" | jq -e --argjson receipt "$receipt" '
+        $receipt.request as $request |
+        [.[] | select(.id == $request.question_id and .session_id == $request.binding.session_id)] |
+        $receipt.confirmed == true and length == 1 and (.[0] | .native_binding == $request.binding and
+            .status == $request.outcome and
+            (if $request.outcome == "answered" then .answer == $receipt.answer else true end))
+    ' >/dev/null
+}
+
+# ntm driver: Send a control message or an answer to a bound queued question.
 ntm_driver_send_to_session() {
     (
-        local session_id="$1" message="$2"
-        local wt_path state_file state_tmp token payload pane_id pane_uid tmux_id reply_lock
+        local session_id="$1" message="$2" expected_source="${3:-}" question_json="${4:-}" outcome="${5:-answered}"
+        local wt_path state_file state_tmp token payload pane_id pane_uid tmux_id reply_lock owned
+        local question_id="" binding="" request=null receipt=null previous
+        [[ -n "$message" && "${REVIEW_INTERRUPTED:-false}" != true ]] || return 1
+        case "$outcome" in answered|skipped) ;; *) return 1 ;; esac
+        # Unbound calls are reserved for orchestrator control messages, such
+        # as /compact. A supplied provider ID cannot silently become one.
+        if [[ -n "$expected_source" && -z "$question_json" ]]; then
+            log_error "NTM question replies require their original queued turn"
+            return 1
+        fi
         wt_path=$(get_worktree_for_session "$session_id" 2>/dev/null || true)
         [[ -n "$wt_path" && -d "$wt_path/.ru" && ! -L "$wt_path/.ru" ]] || return 1
         state_file="$wt_path/.ru/session.state"
@@ -26991,38 +27130,82 @@ ntm_driver_send_to_session() {
         fi
         trap 'dir_lock_release "$reply_lock" >/dev/null 2>&1' EXIT
 
-        if [[ ! -f "$state_file" || -L "$state_file" ]] ||
-           ! jq -e --arg sid "$session_id" --arg wt "$wt_path" '
-                type == "object" and .driver == "ntm" and .session_id == $sid and .worktree == $wt and
-                (.pane_id | type == "string" and test("^[0-9]+\\.[0-9]+$")) and
-                (.pane_uid | type == "string" and test("^%[0-9]+$")) and
-                (.completion_token | type == "string" and length > 0) and
-                (.request_delivered | type == "boolean")
-            ' "$state_file" >/dev/null 2>&1; then
+        if ! owned=$(ntm_review_question_binding "$session_id"); then
             log_error "Cannot identify the owned NTM review state for reply: $session_id"
             return 1
         fi
 
-        pane_id=$(jq -r .pane_id "$state_file") || return 1
-        pane_uid=$(jq -r .pane_uid "$state_file") || return 1
-        tmux_id=$(jq -r .tmux_session_id "$state_file") || return 1
-        if ! ntm_review_resolve_activity_pane "$session_id" "$pane_id" >/dev/null; then
-            log_error "The owned NTM review pane changed before the reply: $session_id"
-            return 1
+        if [[ -n "$question_json" ]]; then
+            if ! printf '%s' "$question_json" | jq -e --arg sid "$session_id" --arg source "$expected_source" '
+                type == "object" and .session_id == $sid and (.id | type == "string" and length > 0) and
+                (.source_id // "") == $source and (.native_binding | type == "object") and
+                (.native_observation | type == "string" and length > 0)
+            ' >/dev/null; then
+                log_error "NTM question identity or turn binding is missing"
+                return 1
+            fi
+            with_state_lock ntm_review_question_is_pending "$question_json" || return 1
+            question_id=$(printf '%s' "$question_json" | jq -r .id) || return 1
+            binding=$(printf '%s' "$question_json" | jq -cS .native_binding) || return 1
+            local message_digest
+            message_digest=$(printf '%s' "$message" | git hash-object --stdin) || return 1
+            request=$(printf '%s' "$question_json" | jq -c --arg digest "$message_digest" --arg outcome "$outcome" '
+                {question_id:.id,source_id:(.source_id // ""),binding:.native_binding,
+                 observation:.native_observation,message_digest:$digest,outcome:$outcome}
+            ') || return 1
+            if jq -e --arg qid "$question_id" '.last_reply.request.question_id == $qid' "$state_file" >/dev/null; then
+                # Queue persistence may have failed after a confirmed send.
+                # Reconcile only the exact accepted message and outcome.
+                if jq -e --argjson request "$request" --argjson owned "$owned" '
+                    .driver == "ntm" and .last_reply.request == $request and .last_reply.confirmed == true and .request_delivered == true and
+                    .completion_token == .last_reply.completion_token and
+                    ({session_id,worktree,pane_id,pane_uid,tmux_session_id,completion_token} == $owned) and
+                    (($owned | del(.completion_token)) == ($request.binding | del(.completion_token)))
+                ' "$state_file" >/dev/null; then
+                    return 0
+                fi
+                log_error "The previous NTM reply differs or is unconfirmed; it was not resent"
+                return 1
+            fi
+            if [[ "$binding" != "$owned" ]]; then
+                log_error "NTM question belongs to a different review turn; answer was not sent"
+                return 1
+            fi
         fi
 
+        previous=$(jq -c '.last_reply // null' "$state_file") || return 1
+        if [[ "$previous" != null ]] && ! with_state_lock ntm_review_reply_is_recorded "$previous"; then
+            log_error "Record the previous confirmed NTM answer before starting another reply"
+            return 1
+        fi
+        pane_id=$(printf '%s' "$owned" | jq -r .pane_id) || return 1
+        pane_uid=$(printf '%s' "$owned" | jq -r .pane_uid) || return 1
+        tmux_id=$(printf '%s' "$owned" | jq -r .tmux_session_id) || return 1
         state_tmp=$(mktemp "$wt_path/.ru/session.state.XXXXXXXX") || return 1
         token="${state_tmp##*/}"
-        jq --arg token "$token" '.completion_token=$token | .request_delivered=false' "$state_file" > "$state_tmp" &&
-            mv "$state_tmp" "$state_file" || return 1
         payload=$(ntm_review_prompt_with_completion "$message" "$session_id" "$token") || return 1
+        if [[ -n "$question_json" ]]; then
+            receipt=$(jq -nc --argjson request "$request" --arg answer "$message" --arg token "$token" \
+                '{request:$request,answer:$answer,completion_token:$token,confirmed:false}') || return 1
+        fi
+        jq -e --argjson owned "$owned" --argjson receipt "$receipt" --arg token "$token" '
+            select(.driver == "ntm" and .request_delivered == true and
+                {session_id,worktree,pane_id,pane_uid,tmux_session_id,completion_token} == $owned) |
+            .completion_token=$token | .request_delivered=false | .last_reply=$receipt
+        ' "$state_file" > "$state_tmp" &&
+            [[ -f "$state_file" && ! -L "$state_file" ]] && mv "$state_tmp" "$state_file" || return 1
+        [[ "${REVIEW_INTERRUPTED:-false}" != true ]] || return 5
         ntm_send_prompt "$session_id" "$payload" "$pane_uid" >/dev/null || return $?
+        ntm_review_resolve_activity_pane "$session_id" "$pane_id" >/dev/null || return 1
         state_tmp=$(mktemp "$wt_path/.ru/session.state.XXXXXXXX") || return 1
         if jq -e --arg token "$token" --arg sid "$session_id" --arg wt "$wt_path" \
-            --arg pane "$pane_id" --arg uid "$pane_uid" --arg tmux_id "$tmux_id" '
+            --arg pane "$pane_id" --arg uid "$pane_uid" --arg tmux_id "$tmux_id" --argjson receipt "$receipt" '
             select(.completion_token == $token and .session_id == $sid and .driver == "ntm" and
-                   .worktree == $wt and .pane_id == $pane and .pane_uid == $uid and .tmux_session_id == $tmux_id) |
-            .request_delivered=true
+                   .worktree == $wt and .pane_id == $pane and .pane_uid == $uid and .tmux_session_id == $tmux_id and
+                   .last_reply == $receipt and .request_delivered == false) |
+            .request_delivered=true |
+            if .last_reply != null then .last_reply.confirmed=true |
+                .last_question_observation=.last_reply.request.observation else . end
         ' "$state_file" > "$state_tmp" &&
             [[ ! -d "$state_file" && ! -L "$state_file" ]] && mv "$state_tmp" "$state_file"; then
             return 0
@@ -28081,7 +28264,7 @@ read_questions_queue_snapshot() {
 }
 
 queue_question_locked() {
-    local new_entry="$1" existing updated payload
+    local new_entry="$1" emit_entry="${2:-false}" existing updated payload
     existing=$(read_questions_queue_snapshot) || return 1
     updated=$(printf '%s' "$existing" | jq -c --argjson entry "$new_entry" '
         if any(.[]; .session_id == $entry.session_id and .id == $entry.id) then
@@ -28090,13 +28273,20 @@ queue_question_locked() {
         else . + [$entry] end
     ') || return 1
     payload=$(jq -nc --argjson questions "$updated" '{version:1,questions:$questions}') || return 1
-    write_json_atomic "$(get_questions_file)" "$payload"
+    write_json_atomic "$(get_questions_file)" "$payload" || return 1
+    if [[ "$emit_entry" == true ]]; then
+        printf '%s' "$updated" | jq -ce --argjson entry "$new_entry" '
+            [.[] | select(.session_id == $entry.session_id and .id == $entry.id)] |
+            select(length == 1) | .[0]' || return 1
+    fi
+    return 0
 }
 
 queue_question() {
     local session_id="$1"
     local question_info="${2:-}"
     local repo_id="${3:-}"
+    local emit_entry="${4:-false}"
     [[ -n "$question_info" ]] || question_info='{}'
 
     if ! command -v jq &>/dev/null; then
@@ -28130,7 +28320,7 @@ queue_question() {
         | (($first.prompt // $first.question // .prompt // .message //
             (if ($raw_context | type) == "string" then $raw_context else null end))
             | if type == "string" and length > 0 then . else "Session waiting for input" end) as $prompt_text
-        | (.id // $ctx.tool_use_id // .tool_use_id // null) as $qid
+        | (if has("source_id") then .source_id else (.id // $ctx.tool_use_id // .tool_use_id // null) end) as $qid
         | (($first.options // .options // [])
             | if type == "array" then . else [] end) as $options
         | {
@@ -28143,11 +28333,16 @@ queue_question() {
             context: (if ($raw_context | type) == "string" then {text:$raw_context} else $ctx end),
             options: $options,
             questions: (if ($questions | length) > 0 then $questions
-                        else [{prompt:$prompt_text, options:$options}] end),
+                        else [{prompt:$prompt_text, options:$options,
+                               recommended:($info.recommended // $ctx.recommended // ""),
+                               multiSelect:($info.multiSelect // $info.multi_select // $ctx.multiSelect // $ctx.multi_select // false)}] end),
             created_at: $now
         }
         + (if $info.reason == "external_prompt" then
             {reason:$info.reason,reply_mode:$info.reply_mode,external_binding:$info.external_binding}
+           else {} end)
+        + (if $info.native_binding != null then
+            {reason:$info.reason,native_binding:$info.native_binding,native_observation:$info.native_observation}
            else {} end)
     ') || return 1
 
@@ -28156,15 +28351,16 @@ queue_question() {
     # Without a provider ID, bind every question in the group and its options;
     # timestamps would instead duplicate the same prompt on every poll.
     fingerprint=$(printf '%s' "$new_entry" |
-        jq -cS 'if .source_id != null then {session_id,source_id}
-                else {session_id,repo,prompt,options,questions} end' |
+        jq -cS '(if .source_id != null then {session_id,source_id}
+                 else {session_id,repo,prompt,options,questions} end) +
+                (if .native_binding != null then {native_binding} else {} end)' |
         git hash-object --stdin) || return 1
     new_entry=$(printf '%s' "$new_entry" |
         jq -c --arg id "q-$fingerprint" '.id=$id') || return 1
 
     # Serialize the entire read/modify/write, not only the final rename. A
     # standalone TUI may answer while the coordinator discovers another wait.
-    with_state_lock queue_question_locked "$new_entry"
+    with_state_lock queue_question_locked "$new_entry" "$emit_entry"
 }
 
 has_pending_questions() {
@@ -28304,7 +28500,7 @@ send_question_answer() {
     fi
 
     source_id=$(printf '%s' "$question_json" | jq -r '.source_id // .context.tool_use_id // empty') || return 1
-    driver_send_to_session "$session_id" "$answer" "$source_id" || send_rc=$?
+    driver_send_to_session "$session_id" "$answer" "$source_id" "$question_json" "$outcome" || send_rc=$?
     if [[ "$send_rc" -ne 0 ]]; then
         log_error "Answer delivery was not confirmed for $session_id; question remains pending"
         return "$send_rc"
@@ -30580,7 +30776,7 @@ handle_question_non_interactive() {
     local question_info="$1"
     local session_id="$2"
 
-    local reason recommended source_id
+    local reason recommended source_id native_question=false
     reason=$(echo "$question_info" | jq -r '.reason // ""' 2>/dev/null || echo "")
     source_id=$(printf '%s' "$question_info" | jq -r '
         .source_id // .id // .tool_use_id //
@@ -30594,6 +30790,24 @@ handle_question_non_interactive() {
         return 3
     fi
 
+    if [[ "$REVIEW_NON_INTERACTIVE_POLICY" == auto || "$REVIEW_NON_INTERACTIVE_POLICY" == skip ]] &&
+       { [[ "${LOADED_DRIVER:-${REVIEW_DRIVER:-}}" == ntm ]] ||
+         printf '%s' "$question_info" | jq -e '.native_binding != null' >/dev/null; }; then
+        if ! printf '%s' "$question_info" | jq -e '
+            (.native_binding | type == "object") and (.native_observation | type == "string" and length > 0)
+        ' >/dev/null; then
+            log_error "Native automatic answers require a question observed in its owned turn"
+            return 1
+        fi
+        question_info=$(queue_question "$session_id" "$question_info" "" true) || return 1
+        # A duplicate poll of a recorded question is already handled. For a
+        # pending entry, the driver rechecks the exact binding under its lock.
+        if ! printf '%s' "$question_info" | jq -e '.status == "pending" or .status == "snoozed"' >/dev/null; then
+            return 0
+        fi
+        native_question=true
+    fi
+
     case "$REVIEW_NON_INTERACTIVE_POLICY" in
         fail)
             log_error "[non-interactive] Question requires human input; failing"
@@ -30603,19 +30817,31 @@ handle_question_non_interactive() {
         skip)
             log_warn "[non-interactive] Skipping question"
             log_skipped_question "$question_info" "skip"
-            driver_send_to_session "$session_id" "skip" "$source_id"
+            if [[ "$native_question" == true ]]; then
+                send_question_answer "$question_info" skip skipped
+            else
+                driver_send_to_session "$session_id" "skip" "$source_id"
+            fi
             return $?
             ;;
         auto)
             if [[ "$reason" == "ask_user_question" ]] &&
                recommended=$(question_recommended_answer "$question_info" 2>/dev/null); then
                 log_info "[non-interactive] Auto-selecting: $recommended"
-                driver_send_to_session "$session_id" "$recommended" "$source_id"
+                if [[ "$native_question" == true ]]; then
+                    send_question_answer "$question_info" "$recommended"
+                else
+                    driver_send_to_session "$session_id" "$recommended" "$source_id"
+                fi
                 return $?
             fi
             log_warn "[non-interactive] No complete, valid recommendation, skipping"
             log_skipped_question "$question_info" "skip"
-            driver_send_to_session "$session_id" "skip" "$source_id"
+            if [[ "$native_question" == true ]]; then
+                send_question_answer "$question_info" skip skipped
+            else
+                driver_send_to_session "$session_id" "skip" "$source_id"
+            fi
             return $?
             ;;
         *)

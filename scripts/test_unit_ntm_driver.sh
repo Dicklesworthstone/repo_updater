@@ -1675,6 +1675,290 @@ test_ntm_review_concurrent_replies_do_not_cross_turns() {
     assert_fails "A successful reply releases its lock" test -e "$worktree/.ru/session.reply.lock"
 }
 
+test_ntm_review_bound_reply_recovers_queue_failure_once() {
+    (
+        reset_subshell_counters
+        local fixture_dir worktree question next_question original_token delivered_token saved_mark saved_skip rc=0
+        fixture_dir=$(create_native_review_ntm_fixture) || exit 1
+        local PATH="$fixture_dir:$PATH" NTM_NATIVE_ROOT="$fixture_dir" RU_STATE_DIR="$fixture_dir/state"
+        local REVIEW_RUN_ID=native-review NTM_NATIVE_ACTIVITY_JSON_FILE="$fixture_dir/activity.json"
+        local LOADED_DRIVER=ntm REVIEW_NON_INTERACTIVE=false
+        export PATH NTM_NATIVE_ROOT NTM_NATIVE_ACTIVITY_JSON_FILE
+        worktree="$fixture_dir/worktree"
+        prepare_native_review_completion_fixture "$fixture_dir" || exit 1
+        driver_send_to_session() { ntm_driver_send_to_session "$@"; }
+        printf 'Should I make the focused fix?\na) Yes\nb) No\n' > "$fixture_dir/pane-output"
+        handle_waiting_session review-owned owner/repo || exit 1
+        question=$(jq -c '.questions[0]' "$(get_questions_file)") || exit 1
+        original_token=$(jq -r .completion_token "$worktree/.ru/session.state")
+        assert_equals "$original_token" "$(jq -r .native_binding.completion_token <<< "$question")" "The queued question retains its observed native turn"
+        assert_fails "An old provider identity cannot be ignored" ntm_driver_send_to_session review-owned Yes wrong-old-id "$question"
+        assert_fails "A caller cannot change the displayed question while keeping its queue ID" send_question_answer "$(jq -c '.prompt="A different request"' <<< "$question")" Yes
+        assert_equals "$original_token" "$(jq -r .completion_token "$worktree/.ru/session.state")" "Identity refusal does not rotate the turn"
+
+        saved_mark=$(declare -f mark_question_answered)
+        mark_question_answered() { return 7; }
+        send_question_answer "$question" Yes || rc=$?
+        assert_equals 7 "$rc" "A failed history write remains visible after actual transport confirmation"
+        assert_equals pending "$(jq -r '.questions[0].status' "$(get_questions_file)")" "The queue still needs reconciliation"
+        assert_equals true "$(jq -r '.last_reply.confirmed' "$worktree/.ru/session.state")" "A separate receipt preserves confirmed delivery"
+        delivered_token=$(jq -r .completion_token "$worktree/.ru/session.state")
+        assert_not_equals "$original_token" "$delivered_token" "The one delivered answer creates one new turn"
+        assert_equals 2 "$(grep -c '^--robot-send=' "$fixture_dir/ntm.calls")" "Only the initial prompt and actual answer were submitted"
+        assert_fails "A retry cannot change the accepted answer" send_question_answer "$question" No
+        assert_fails "A retry cannot change answered into skipped" send_question_answer "$question" Yes skipped
+        jq '.request_delivered=false' "$worktree/.ru/session.state" > "$fixture_dir/not-confirmed.state"
+        mv "$fixture_dir/not-confirmed.state" "$worktree/.ru/session.state"
+        assert_fails "A receipt without current delivered state cannot repair history" send_question_answer "$question" Yes
+        jq '.request_delivered=true' "$worktree/.ru/session.state" > "$fixture_dir/confirmed.state"
+        mv "$fixture_dir/confirmed.state" "$worktree/.ru/session.state"
+
+        printf 'Should I review the next file?\na) Yes\nb) No\n' > "$fixture_dir/pane-output"
+        handle_waiting_session review-owned owner/repo || exit 1
+        next_question=$(jq -c '.questions[1]' "$(get_questions_file)") || exit 1
+        assert_contains "$(jq -r .prompt <<< "$next_question")" 'Should I review the next file?' "Reusing the previous Yes answer as an option does not hide a different question"
+        assert_fails "A later question cannot overwrite an unreconciled receipt" send_question_answer "$next_question" Yes
+        assert_equals "$(jq -r .id <<< "$question")" "$(jq -r '.last_reply.request.question_id' "$worktree/.ru/session.state")" "The original delivery evidence survives a later reply attempt"
+        assert_equals 2 "$(grep -c '^--robot-send=' "$fixture_dir/ntm.calls")" "Refused retries and the later question send no extra messages"
+
+        eval "$saved_mark"
+        assert_success "An exact confirmed retry repairs the original pending history" send_question_answer "$question" Yes
+        assert_equals answered "$(jq -r '.questions[0].status' "$(get_questions_file)")" "Recovered history records the original answer"
+        assert_equals Yes "$(jq -r '.questions[0].answer' "$(get_questions_file)")" "Recovered answer bytes match the confirmed delivery"
+        assert_equals "$delivered_token" "$(jq -r .completion_token "$worktree/.ru/session.state")" "Receipt reconciliation never creates another turn"
+        assert_equals 2 "$(grep -c '^--robot-send=' "$fixture_dir/ntm.calls")" "Receipt reconciliation never resubmits the accepted answer"
+        assert_success "The next question proceeds after the original history is recorded" send_question_answer "$next_question" Yes
+        assert_equals answered "$(jq -r '.questions[1].status' "$(get_questions_file)")" "The later confirmed response has its own history"
+        assert_equals 3 "$(grep -c '^--robot-send=' "$fixture_dir/ntm.calls")" "Each distinct accepted reply is delivered once"
+        assert_fails "An already answered old queue item cannot be sent again" send_question_answer "$question" Yes
+
+        printf 'Should I postpone the remaining files?\na) Yes\nb) No\n' > "$fixture_dir/pane-output"
+        handle_waiting_session review-owned owner/repo || exit 1
+        next_question=$(jq -c '.questions[2]' "$(get_questions_file)") || exit 1
+        saved_skip=$(declare -f mark_question_skipped)
+        mark_question_skipped() { return 8; }
+        rc=0
+        send_question_answer "$next_question" skip skipped || rc=$?
+        assert_equals 8 "$rc" "A failed skip-history write also preserves confirmed receipt evidence"
+        assert_equals pending "$(jq -r '.questions[2].status' "$(get_questions_file)")" "The confirmed skip still needs history reconciliation"
+        eval "$saved_skip"
+        assert_success "An exact skipped reply repairs history without delivery" send_question_answer "$next_question" skip skipped
+        assert_equals skipped "$(jq -r '.questions[2].status' "$(get_questions_file)")" "Reconciled skips retain their original outcome"
+        assert_equals 4 "$(grep -c '^--robot-send=' "$fixture_dir/ntm.calls")" "A confirmed skip is never submitted twice"
+        exit "$(get_exit_code)"
+    )
+    assert_equals 0 "$?" "Native replies preserve and reconcile exact delivery receipts across history failures"
+}
+
+test_ntm_review_bound_reply_refuses_stale_and_uncertain_turns() {
+    (
+        reset_subshell_counters
+        local fixture_dir worktree question current_question state_before
+        fixture_dir=$(create_native_review_ntm_fixture) || exit 1
+        local PATH="$fixture_dir:$PATH" NTM_NATIVE_ROOT="$fixture_dir" RU_STATE_DIR="$fixture_dir/state"
+        local REVIEW_RUN_ID=native-review NTM_NATIVE_ACTIVITY_JSON_FILE="$fixture_dir/activity.json"
+        local LOADED_DRIVER=ntm REVIEW_NON_INTERACTIVE=false NTM_NATIVE_SEND_REFUSE=false
+        export PATH NTM_NATIVE_ROOT NTM_NATIVE_ACTIVITY_JSON_FILE NTM_NATIVE_SEND_REFUSE
+        worktree="$fixture_dir/worktree"
+        prepare_native_review_completion_fixture "$fixture_dir" || exit 1
+        driver_send_to_session() { ntm_driver_send_to_session "$@"; }
+        printf 'Should I make the focused fix?\na) Yes\nb) No\n' > "$fixture_dir/pane-output"
+        handle_waiting_session review-owned owner/repo || exit 1
+        question=$(jq -c '.questions[0]' "$(get_questions_file)") || exit 1
+        assert_success "Orchestrator control messages remain supported without question context" ntm_driver_send_to_session review-owned /compact
+        state_before=$(git hash-object "$worktree/.ru/session.state")
+        assert_fails "An unanswered entry from the previous turn is stale" send_question_answer "$question" Yes
+        assert_fails "Legacy unbound queue entries cannot become control sends" send_question_answer "$(jq -c 'del(.native_binding)' <<< "$question")" Yes
+        assert_equals "$state_before" "$(git hash-object "$worktree/.ru/session.state")" "Refused stale answers preserve the current state bytes"
+        assert_equals 2 "$(grep -c '^--robot-send=' "$fixture_dir/ntm.calls")" "Stale queue entries never reach the native transport"
+
+        printf 'Should I inspect the next file?\na) Yes\nb) No\n' > "$fixture_dir/pane-output"
+        handle_waiting_session review-owned owner/repo || exit 1
+        current_question=$(jq -c '.questions[1]' "$(get_questions_file)") || exit 1
+        NTM_NATIVE_SEND_REFUSE=true
+        assert_fails "A refused native reply remains pending" send_question_answer "$current_question" Yes
+        assert_equals pending "$(jq -r '.questions[1].status' "$(get_questions_file)")" "An uncertain delivery is not recorded as answered"
+        assert_equals false "$(jq -r '.last_reply.confirmed' "$worktree/.ru/session.state")" "The retained receipt identifies the unconfirmed send"
+        assert_equals false "$(jq -r .request_delivered "$worktree/.ru/session.state")" "The uncertain turn cannot authorize another question"
+        NTM_NATIVE_SEND_REFUSE=false
+        assert_fails "An uncertain exact retry is not blindly delivered again" send_question_answer "$current_question" Yes
+        assert_fails "An uncertain turn cannot be bypassed by a control send" ntm_driver_send_to_session review-owned /compact
+        assert_equals 3 "$(grep -c '^--robot-send=' "$fixture_dir/ntm.calls")" "Transport uncertainty produces no second submission"
+        assert_file_not_exists "$fixture_dir/fallback" "No direct terminal fallback bypasses reply binding"
+        exit "$(get_exit_code)"
+    )
+    assert_equals 0 "$?" "Native replies refuse stale identities and preserve uncertain deliveries"
+}
+
+test_ntm_review_question_observation_refuses_turn_race() {
+    (
+        reset_subshell_counters
+        local fixture_dir worktree saved_capture
+        fixture_dir=$(create_native_review_ntm_fixture) || exit 1
+        local PATH="$fixture_dir:$PATH" NTM_NATIVE_ROOT="$fixture_dir" RU_STATE_DIR="$fixture_dir/state"
+        local REVIEW_RUN_ID=native-review NTM_NATIVE_ACTIVITY_JSON_FILE="$fixture_dir/activity.json"
+        local LOADED_DRIVER=ntm REVIEW_NON_INTERACTIVE=true REVIEW_NON_INTERACTIVE_POLICY=skip
+        export PATH NTM_NATIVE_ROOT NTM_NATIVE_ACTIVITY_JSON_FILE
+        worktree="$fixture_dir/worktree"
+        prepare_native_review_completion_fixture "$fixture_dir" || exit 1
+        driver_send_to_session() { ntm_driver_send_to_session "$@"; }
+        printf 'Should I make the focused fix?\na) Yes\nb) No\n' > "$fixture_dir/pane-output"
+        saved_capture=$(declare -f get_session_recent_output)
+        get_session_recent_output() {
+            ntm_driver_send_to_session "$1" /compact >/dev/null || return 1
+            cat "$NTM_NATIVE_ROOT/pane-output"
+        }
+        assert_success "A question observed across a new native turn is deferred" handle_waiting_session review-owned owner/repo
+        assert_file_not_exists "$(get_questions_file)" "A raced observation cannot create an answerable queue entry"
+        assert_equals 2 "$(grep -c '^--robot-send=' "$fixture_dir/ntm.calls")" "Only the actual control turn, not a raced automatic skip, was delivered"
+        eval "$saved_capture"
+        assert_success "A fresh stable observation can be skipped normally" handle_waiting_session review-owned owner/repo
+        assert_equals skipped "$(jq -r '.questions[0].status' "$(get_questions_file)")" "The newly bound stable turn is recorded only after delivery"
+        assert_equals 3 "$(grep -c '^--robot-send=' "$fixture_dir/ntm.calls")" "The valid observed question receives one answer"
+        exit "$(get_exit_code)"
+    )
+    assert_equals 0 "$?" "Native question observation binds both sides of pane capture to one turn"
+}
+
+test_ntm_review_question_echo_and_later_repeated_prompt() {
+    (
+        reset_subshell_counters
+        local fixture_dir worktree
+        fixture_dir=$(create_native_review_ntm_fixture) || exit 1
+        local PATH="$fixture_dir:$PATH" NTM_NATIVE_ROOT="$fixture_dir" RU_STATE_DIR="$fixture_dir/state"
+        local REVIEW_RUN_ID=native-review NTM_NATIVE_ACTIVITY_JSON_FILE="$fixture_dir/activity.json"
+        local LOADED_DRIVER=ntm REVIEW_NON_INTERACTIVE=true REVIEW_NON_INTERACTIVE_POLICY=skip
+        export PATH NTM_NATIVE_ROOT NTM_NATIVE_ACTIVITY_JSON_FILE
+        worktree="$fixture_dir/worktree"
+        prepare_native_review_completion_fixture "$fixture_dir" || exit 1
+        driver_send_to_session() { ntm_driver_send_to_session "$@"; }
+        printf 'Should I make the focused fix?\na) Yes\nb) No\n' > "$fixture_dir/pane-output"
+        assert_success "The first native question is skipped with confirmation" handle_waiting_session review-owned owner/repo
+        assert_success "Unchanged WAITING scrollback is harmless after delivery" handle_waiting_session review-owned owner/repo
+        assert_equals 2 "$(grep -c '^--robot-send=' "$fixture_dir/ntm.calls")" "An unchanged pane never causes a second automatic skip"
+        cat "$fixture_dir/delivered" >> "$fixture_dir/pane-output"
+        assert_success "An echoed answer and current completion contract are not another question" handle_waiting_session review-owned owner/repo
+        assert_equals 1 "$(jq '.questions | length' "$(get_questions_file)")" "Echoed transport instructions do not add queue items"
+        assert_equals 2 "$(grep -c '^--robot-send=' "$fixture_dir/ntm.calls")" "Echo-only pane changes do not send another answer"
+        printf '\nShould I make the focused fix?\na) Yes\nb) No\n' >> "$fixture_dir/pane-output"
+        assert_success "The same prompt after the current turn boundary is a new question" handle_waiting_session review-owned owner/repo
+        assert_equals 2 "$(jq '.questions | length' "$(get_questions_file)")" "A genuinely later repeated prompt receives its own queue identity"
+        assert_success "Both repeated questions have distinct turns and confirmed skip history" jq -e '
+            (.questions | length) == 2 and all(.questions[]; .status == "skipped") and
+            .questions[0].id != .questions[1].id and
+            .questions[0].native_binding.completion_token != .questions[1].native_binding.completion_token
+        ' "$(get_questions_file)"
+        assert_equals 3 "$(grep -c '^--robot-send=' "$fixture_dir/ntm.calls")" "Each real repeated question is skipped exactly once"
+        assert_success "Recorded replies do not prevent orchestrator compaction" ntm_driver_send_to_session review-owned /compact
+        assert_success "Old question suppression survives an intervening control turn" handle_waiting_session review-owned owner/repo
+        assert_equals 4 "$(grep -c '^--robot-send=' "$fixture_dir/ntm.calls")" "Compaction cannot make the previous question fresh"
+        exit "$(get_exit_code)"
+    )
+    assert_equals 0 "$?" "Native question polling distinguishes old scrollback, outbound echo and later repeated questions"
+}
+
+test_ntm_review_native_auto_groups_and_skip_history() {
+    (
+        reset_subshell_counters
+        local fixture_dir worktree question binding observation
+        fixture_dir=$(create_native_review_ntm_fixture) || exit 1
+        local PATH="$fixture_dir:$PATH" NTM_NATIVE_ROOT="$fixture_dir" RU_STATE_DIR="$fixture_dir/state"
+        local REVIEW_RUN_ID=native-review NTM_NATIVE_ACTIVITY_JSON_FILE="$fixture_dir/activity.json"
+        local LOADED_DRIVER=ntm REVIEW_NON_INTERACTIVE=true REVIEW_NON_INTERACTIVE_POLICY=auto
+        export PATH NTM_NATIVE_ROOT NTM_NATIVE_ACTIVITY_JSON_FILE
+        worktree="$fixture_dir/worktree"
+        prepare_native_review_completion_fixture "$fixture_dir" || exit 1
+        driver_send_to_session() { ntm_driver_send_to_session "$@"; }
+        question='{"id":"native-direct","reason":"ask_user_question","prompt":"Which path?","options":["short","full"],"recommended":"short"}'
+        binding=$(ntm_review_question_binding review-owned) || exit 1
+        observation=$(ntm_review_question_observation "$question" "$question") || exit 1
+        question=$(jq -c --argjson binding "$binding" --arg observation "$observation" \
+            '. + {native_binding:$binding,native_observation:$observation}' <<< "$question") || exit 1
+        assert_success "Direct native recommendations survive queue normalization" handle_question_non_interactive "$question" review-owned
+        assert_equals short "$(jq -r '.questions[0].answer' "$(get_questions_file)")" "The direct recommended answer is recorded"
+        assert_equals short "$(head -n1 "$fixture_dir/delivered")" "The recommended bytes reached the native transport"
+        assert_success "A duplicate automatic request is already handled" handle_question_non_interactive "$question" review-owned
+        assert_equals 2 "$(grep -c '^--robot-send=' "$fixture_dir/ntm.calls")" "Recorded automatic questions are not delivered twice"
+
+        printf '%s\n' '{"type":"tool_use","name":"AskUserQuestion","id":"native-group","input":{"questions":[{"question":"Should I include these changes?","header":"Changes","options":["small","covered"],"multiSelect":true,"recommended":["small","covered"]},{"question":"Should I retain compatibility?","header":"Compatibility","options":["keep","drop"],"recommended":"keep"}]}}' > "$fixture_dir/pane-output"
+        assert_success "A complete native grouped recommendation is delivered through the queue" handle_waiting_session review-owned owner/repo
+        assert_success "Native grouped history retains every answer and the provider source" jq -e '
+            .questions[1] | .status == "answered" and .source_id == "native-group" and
+            (.answers | length) == 2 and .answers[0].answer == ["small","covered"] and .answers[1].answer == "keep"
+        ' "$(get_questions_file)"
+        assert_success "The actual grouped payload contains both labeled answers" jq -e '.answers | length == 2' < <(head -n1 "$fixture_dir/delivered")
+        assert_equals 3 "$(grep -c '^--robot-send=' "$fixture_dir/ntm.calls")" "The complete group is one native submission"
+
+        cp "$fixture_dir/delivered" "$fixture_dir/pane-output"
+        assert_success "Full compound-answer echo with a current token creates no question" handle_waiting_session review-owned owner/repo
+        head -n1 "$fixture_dir/delivered" > "$fixture_dir/pane-output"
+        assert_success "Compound-answer echo without its token also creates no question" handle_waiting_session review-owned owner/repo
+        assert_equals 2 "$(jq '.questions | length' "$(get_questions_file)")" "Echoed answer JSON cannot impersonate an agent request"
+        assert_equals 3 "$(grep -c '^--robot-send=' "$fixture_dir/ntm.calls")" "No answer echo reaches native delivery again"
+
+        printf '%s\n' '{"type":"tool_use","name":"AskUserQuestion","id":"native-incomplete","input":{"questions":[{"question":"Should I keep this?","options":["yes","no"],"recommended":"yes"},{"question":"Which other option?","options":["first","second"]}]}}' > "$fixture_dir/pane-output"
+        assert_success "An incomplete grouped recommendation is skipped as one bound request" handle_waiting_session review-owned owner/repo
+        assert_equals skipped "$(jq -r '.questions[2].status' "$(get_questions_file)")" "Automatic fallback skip is recorded in the question queue"
+        assert_equals skipped "$(jq -r '.last_reply.request.outcome' "$worktree/.ru/session.state")" "The receipt distinguishes skip from an ordinary answer"
+        assert_equals skip "$(head -n1 "$fixture_dir/delivered")" "Only the explicit skip response was submitted"
+        assert_equals 4 "$(grep -c '^--robot-send=' "$fixture_dir/ntm.calls")" "Each native automatic response is delivered once"
+        exit "$(get_exit_code)"
+    )
+    assert_equals 0 "$?" "Native automatic answers and skips retain complete confirmed history"
+}
+
+test_ntm_review_question_budget_uses_bound_skip() {
+    local mode
+    for mode in confirmed refused; do
+        (
+            reset_subshell_counters
+            local fixture_dir worktree
+            fixture_dir=$(create_native_review_ntm_fixture) || exit 1
+            local PATH="$fixture_dir:$PATH" NTM_NATIVE_ROOT="$fixture_dir" RU_STATE_DIR="$fixture_dir/state"
+            local REVIEW_RUN_ID=native-review NTM_NATIVE_ACTIVITY_JSON_FILE="$fixture_dir/activity.json"
+            local LOADED_DRIVER=ntm REVIEW_NON_INTERACTIVE=false REVIEW_NON_INTERACTIVE_POLICY=fail REVIEW_DASHBOARD=true
+            local NTM_NATIVE_SEND_REFUSE=false ORCH_INITIALIZED=true REVIEW_INTERRUPTED=false
+            local -a ORCH_PENDING_REPOS=() ORCH_EXIT_CODES=()
+            local -A ORCH_ACTIVE_SESSIONS=([owner/repo]=review-owned) ORCH_SESSION_STATES=() ORCH_QUESTION_COUNTED=()
+            export PATH NTM_NATIVE_ROOT NTM_NATIVE_ACTIVITY_JSON_FILE NTM_NATIVE_SEND_REFUSE
+            worktree="$fixture_dir/worktree"
+            prepare_native_review_completion_fixture "$fixture_dir" || exit 1
+            driver_send_to_session() { ntm_driver_send_to_session "$@"; }
+            driver_stop_session() { ntm_driver_stop_session "$@"; }
+            review_orchestration_is_done() { return 1; }
+            check_review_runtime() { return 0; }
+            governor_update() { :; }
+            can_start_new_session() { return 1; }
+            detect_session_state_raw() { printf 'waiting\n'; }
+            apply_state_hysteresis() { printf -v "$4" '%s' waiting; }
+            increment_questions_asked() { :; }
+            check_cost_budget() { return 1; }
+            update_review_state() { :; }
+            record_session_outcome() { :; }
+            review_orchestration_record_failure() { ORCH_EXIT_CODES+=("$3"); }
+            printf 'Should I make the focused fix?\na) Yes\nb) No\n' > "$fixture_dir/pane-output"
+            [[ "$mode" != refused ]] || NTM_NATIVE_SEND_REFUSE=true
+            assert_success "The orchestration tick handles $mode budget-limited delivery" review_orchestration_tick
+            assert_equals false "$REVIEW_NON_INTERACTIVE" "Budget skip does not change the configured interactive mode"
+            assert_equals fail "$REVIEW_NON_INTERACTIVE_POLICY" "Budget skip does not change the configured automatic policy"
+            assert_equals 2 "$(grep -c '^--robot-send=' "$fixture_dir/ntm.calls")" "Budget handling attempts one bound skip"
+            if [[ "$mode" == confirmed ]]; then
+                assert_equals skipped "$(jq -r '.questions[0].status' "$(get_questions_file)")" "A confirmed budget skip enters queue history"
+                assert_success "A second WAITING poll does not repeat the budget skip" review_orchestration_tick
+                assert_equals 2 "$(grep -c '^--robot-send=' "$fixture_dir/ntm.calls")" "Budget polls cannot repeatedly send an old question"
+                assert_equals 0 "${#ORCH_EXIT_CODES[@]}" "Confirmed budget delivery records no failure"
+            else
+                assert_equals pending "$(jq -r '.questions[0].status' "$(get_questions_file)")" "Refused budget delivery remains pending"
+                assert_equals 1 "${ORCH_EXIT_CODES[0]:-}" "The actual budget-skip delivery failure reaches orchestration results"
+                assert_equals 0 "${#ORCH_ACTIVE_SESSIONS[@]}" "Failed budget delivery stops the blocked session"
+                assert_file_exists "$fixture_dir/stopped" "Failure handling stops the owned native session"
+            fi
+            exit "$(get_exit_code)"
+        )
+        assert_equals 0 "$?" "Question-budget $mode handling uses the confirmed native reply path"
+    done
+}
+
 test_ntm_review_native_activity_ignores_stale_stream_logs() {
     local fixture_dir worktree output pair
     fixture_dir=$(create_native_review_ntm_fixture) || return 1
@@ -3316,6 +3600,12 @@ run_test test_ntm_review_replacement_before_capture_is_not_adopted
 run_test test_ntm_review_failed_start_preserves_replacement_session
 run_test test_ntm_review_reply_confirmation_keeps_current_token
 run_test test_ntm_review_concurrent_replies_do_not_cross_turns
+run_test test_ntm_review_bound_reply_recovers_queue_failure_once
+run_test test_ntm_review_bound_reply_refuses_stale_and_uncertain_turns
+run_test test_ntm_review_question_observation_refuses_turn_race
+run_test test_ntm_review_question_echo_and_later_repeated_prompt
+run_test test_ntm_review_native_auto_groups_and_skip_history
+run_test test_ntm_review_question_budget_uses_bound_skip
 run_test test_ntm_review_native_activity_ignores_stale_stream_logs
 run_test test_ntm_review_stream_terminates_on_completion_and_error
 

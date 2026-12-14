@@ -1840,6 +1840,16 @@ remain unambiguous. Questions that allow several choices accept comma-separated
 option numbers. Canceling any selection sends nothing and leaves the whole
 group pending; confirmed delivery records every answer in the question history.
 
+Native NTM questions are bound to the review turn and owned terminal pane that
+produced them. A stale queue entry cannot send an answer into a later turn.
+Automatic answers and question-budget skips use the same queued delivery path.
+Confirmed replies retain a receipt, so retrying after a history-write failure
+records the accepted answer without submitting it twice. Unconfirmed delivery
+remains pending for inspection, and a later reply cannot overwrite an unreconciled
+receipt. Echoed answers and completion instructions are excluded from question
+detection; an identical text question needs a visible new-turn boundary before
+ru treats it as another request.
+
 External terminal prompts have a separate recovery path. A live yes/no
 confirmation appears in the question queue with explicit `yes` and `no`
 choices. Before answering, inspect the host identity or other details in the
