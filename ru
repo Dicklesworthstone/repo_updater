@@ -24993,7 +24993,7 @@ handle_waiting_session() {
 # Returns:
 #   0 on success
 handle_stalled_session() {
-    local session_id="$1"
+    local session_id="$1" observed_token="${2:-}" recovery_rc=0
 
     local stall_count="${SESSION_STALL_COUNTS[$session_id]:-0}"
     ((stall_count++))
@@ -25003,16 +25003,42 @@ handle_stalled_session() {
 
     if [[ $stall_count -le 2 ]]; then
         # Soft restart: send Ctrl+C
-        driver_interrupt_session "$session_id" 2>/dev/null || true
+        driver_interrupt_session "$session_id" "$observed_token" 2>/dev/null || recovery_rc=$?
+        if [[ "$recovery_rc" -eq 75 ]]; then
+            SESSION_STALL_COUNTS["$session_id"]=0
+            return 75
+        fi
+        if [[ "$recovery_rc" -ne 0 ]]; then
+            log_error "Could not confirm interruption of stalled session $session_id"
+            return 3
+        fi
         sleep 5
     elif [[ $stall_count -le 4 ]]; then
         # Try /compact to reduce context
-        driver_send_to_session "$session_id" "/compact" 2>/dev/null || true
+        if [[ "${LOADED_DRIVER:-${REVIEW_DRIVER:-}}" == ntm ]]; then
+            ntm_driver_compact_session "$session_id" "$observed_token" 2>/dev/null || recovery_rc=$?
+        else
+            driver_send_to_session "$session_id" "/compact" 2>/dev/null || recovery_rc=$?
+        fi
+        if [[ "$recovery_rc" -eq 75 ]]; then
+            SESSION_STALL_COUNTS["$session_id"]=0
+            return 75
+        fi
+        [[ "$recovery_rc" -eq 0 ]] || return 3
         sleep 10
     else
         # Hard restart - stop and restart session
         log_error "Session $session_id persistently stalled, stopping"
-        driver_stop_session "$session_id" 2>/dev/null || return 3
+        if [[ "${LOADED_DRIVER:-${REVIEW_DRIVER:-}}" == ntm ]]; then
+            driver_stop_session "$session_id" "$observed_token" 2>/dev/null || recovery_rc=$?
+        else
+            driver_stop_session "$session_id" 2>/dev/null || recovery_rc=$?
+        fi
+        if [[ "$recovery_rc" -eq 75 ]]; then
+            SESSION_STALL_COUNTS["$session_id"]=0
+            return 75
+        fi
+        [[ "$recovery_rc" -eq 0 ]] || return 3
         SESSION_STALL_COUNTS["$session_id"]=0
 
         # Signal that session needs restart
@@ -25678,6 +25704,7 @@ declare -gA ORCH_NTM_ATTEMPTS=()
 declare -gA ORCH_NTM_WORKTREES=()
 declare -gA ORCH_NTM_PANES=()
 declare -gA ORCH_NTM_SESSION_IDS=()
+declare -gA ORCH_NTM_SERVER_PIDS=()
 declare -ga ORCH_PENDING_REPOS=()
 declare -ga ORCH_COMPLETED_REPOS=()
 declare -ga ORCH_FAILED_REPOS=()
@@ -25830,6 +25857,7 @@ review_orchestration_init() {
     ORCH_NTM_WORKTREES=()
     ORCH_NTM_PANES=()
     ORCH_NTM_SESSION_IDS=()
+    ORCH_NTM_SERVER_PIDS=()
     ORCH_PENDING_REPOS=()
     ORCH_COMPLETED_REPOS=()
     ORCH_FAILED_REPOS=()
@@ -25968,7 +25996,10 @@ review_orchestration_tick() {
         local session_id="${ORCH_ACTIVE_SESSIONS[$repo_id]:-}"
         [[ -z "$session_id" ]] && continue
 
-        local raw_state confirmed_state="" prev_state
+        local raw_state confirmed_state="" prev_state observed_native_token=""
+        if [[ "${LOADED_DRIVER:-${REVIEW_DRIVER:-}}" == ntm ]]; then
+            observed_native_token=$(ntm_review_recorded_token "$session_id" 2>/dev/null) || observed_native_token=""
+        fi
         raw_state=$(detect_session_state_raw "$session_id" 2>/dev/null || echo "generating")
         prev_state="${ORCH_SESSION_STATES[$session_id]:-generating}"
         apply_state_hysteresis "$session_id" "$raw_state" "$prev_state" confirmed_state
@@ -26066,8 +26097,27 @@ review_orchestration_tick() {
                 ;;
             stalled)
                 local stalled_code=0
-                handle_stalled_session "$session_id" || stalled_code=$?
-                if [[ "$stalled_code" -ne 0 ]]; then
+                if [[ "${LOADED_DRIVER:-${REVIEW_DRIVER:-}}" == ntm && "$raw_state" != stalled ]]; then
+                    # Hysteresis can retain the previous stall for the first
+                    # healthy or unavailable sample. It cannot authorize input.
+                    ORCH_SESSION_STATES["$session_id"]="$raw_state"
+                    SESSION_STALL_COUNTS["$session_id"]=0
+                    SESSION_STATE_HISTORY["$session_id"]=""
+                    REVIEW_TRANSITIONING_SESSION=false
+                    [[ "${REVIEW_INTERRUPTED:-false}" != true ]] || return 5
+                    continue
+                fi
+                if [[ "${LOADED_DRIVER:-${REVIEW_DRIVER:-}}" == ntm && -z "$observed_native_token" ]]; then
+                    stalled_code=3
+                else
+                    handle_stalled_session "$session_id" "$observed_native_token" || stalled_code=$?
+                fi
+                if [[ "$stalled_code" -eq 75 ]]; then
+                    # A newly delivered turn must earn its own stall history.
+                    # The stale observation did not authorize any interruption.
+                    ORCH_SESSION_STATES["$session_id"]=generating
+                    SESSION_STATE_HISTORY["$session_id"]=""
+                elif [[ "$stalled_code" -ne 0 ]]; then
                     if [[ "$stalled_code" == 3 ]]; then
                         review_orchestration_record_failure "$repo_id" "stop_failed" 3
                         REVIEW_TRANSITIONING_SESSION=false
@@ -26923,15 +26973,19 @@ ntm_kill_session() {
     return 0
 }
 
-# Send Ctrl+C interrupt to agent panes in an ntm session.
-# Used to stop long-running agent work before sending new prompts.
-# Usage: ntm_interrupt_session session_name
-# Returns: 0 on success, 1 on failure
+# Send Ctrl+C only to an explicitly selected native agent pane. The review
+# driver validates ownership and the returned receipt around this transport.
+# Usage: ntm_interrupt_session session_name stable_pane_id
 ntm_interrupt_session() {
-    local session="${1:-}"
-    [[ -z "$session" ]] && return 1
-    ntm --robot-interrupt="$session" >/dev/null 2>&1 || return 1
-    return 0
+    local session="${1:-}" pane_uid="${2:-}" output rc=0
+    [[ -n "$session" && "$pane_uid" =~ ^%[0-9]+$ ]] || return 1
+    sweep_capture_transport output 0 10 ntm --robot-interrupt="$session" \
+        --panes="$pane_uid" --type=claude --timeout=10s || rc=$?
+    case "$rc" in
+        124|130|143) sweep_transport_failure "$session" "$rc" interrupt "$output"; return "$rc" ;;
+    esac
+    printf '%s\n' "$output"
+    return "$rc"
 }
 
 # Read only this invocation's confirmed ownership records. A session name
@@ -27538,7 +27592,7 @@ ntm_driver_start_session() {
     local session_name="$2"
     local prompt="$3"
 
-    [[ -d "$wt_path" && -n "$session_name" && -n "$prompt" ]] || {
+    [[ -d "$wt_path" && "$session_name" =~ ^[A-Za-z0-9_-]+$ && -n "$prompt" ]] || {
         log_error "An existing worktree, session name and prompt are required"
         return 1
     }
@@ -27602,14 +27656,16 @@ ntm_driver_start_session() {
 
     # Bind through the stable pane returned by spawn. Looking up the name
     # alone could adopt a replacement created before ownership was captured.
-    local tmux_id binding
+    local tmux_id server_pid binding
     if ! binding=$(tmux display-message -p -t "$pane_uid" \
-        '#{session_id} #{session_name} #{window_index}.#{pane_index} #{pane_id}'); then
+        '#{session_id} #{session_name} #{window_index}.#{pane_index} #{pane_id} #{pid}'); then
         log_error "Could not identify the spawned pane for $session_name"
         return "$identity_exit"
     fi
     tmux_id="${binding%% *}"
-    if [[ ! "$tmux_id" =~ ^\$[0-9]+$ || "$binding" != "$tmux_id $session_name $pane_id $pane_uid" ]]; then
+    server_pid="${binding##* }"
+    if [[ ! "$tmux_id" =~ ^\$[0-9]+$ || ! "$server_pid" =~ ^[1-9][0-9]*$ ||
+          "$binding" != "$tmux_id $session_name $pane_id $pane_uid $server_pid" ]]; then
         log_error "The spawned pane no longer belongs to NTM review session $session_name"
         return "$identity_exit"
     fi
@@ -27617,18 +27673,19 @@ ntm_driver_start_session() {
     # A readiness, delivery, or artifact error can occur after creation.
     # Save the stable identity now so the orchestrator can confirm shutdown
     # even when this driver never reaches its successful return path.
-    declare -gA ORCH_NTM_PANES ORCH_NTM_SESSION_IDS
+    declare -gA ORCH_NTM_PANES ORCH_NTM_SESSION_IDS ORCH_NTM_SERVER_PIDS
     ORCH_NTM_PANES["$session_name"]="$pane_id"
     ORCH_NTM_SESSION_IDS["$session_name"]="$tmux_id"
+    ORCH_NTM_SERVER_PIDS["$session_name"]="$server_pid"
     REVIEW_LAUNCH_OWNED_SESSION="$session_name"
     if [[ "$operation_exit" -ne 0 ]]; then
-        local_driver_stop_session "$session_name" "$tmux_id"
+        ntm_review_stop_session_identity "$session_name" "$tmux_id" "$server_pid"
         return "$operation_exit"
     fi
 
     local send_result delivered_prompt
     if ! delivered_prompt=$(ntm_review_prompt_with_completion "$prompt" "$session_name" "$completion_token"); then
-        local_driver_stop_session "$session_name" "$tmux_id"
+        ntm_review_stop_session_identity "$session_name" "$tmux_id" "$server_pid"
         return 1
     fi
     if send_result=$(ntm_send_prompt "$session_name" "$delivered_prompt" "$pane_uid"); then
@@ -27636,16 +27693,16 @@ ntm_driver_start_session() {
     else
         operation_exit=$?
         log_error "NTM initial prompt was not confirmed: $send_result"
-        local_driver_stop_session "$session_name" "$tmux_id"
+        ntm_review_stop_session_identity "$session_name" "$tmux_id" "$server_pid"
         return "$operation_exit"
     fi
 
     # Update state to running
     if ! jq -n --arg session "$session_name" --arg pane "$pane_id" --arg worktree "$wt_path" \
-        --arg uid "$pane_uid" --arg tmux_id "$tmux_id" --arg log "$log_file" --arg started "$(date -u +%Y-%m-%dT%H:%M:%SZ)" --arg token "$completion_token" \
-        '{session_id:$session,pane_id:$pane,pane_uid:$uid,tmux_session_id:$tmux_id,state:"generating",driver:"ntm",worktree:$worktree,log_file:$log,started_at:$started,completion_token:$token,request_delivered:true}' \
+        --arg uid "$pane_uid" --arg tmux_id "$tmux_id" --arg server "$server_pid" --arg log "$log_file" --arg started "$(date -u +%Y-%m-%dT%H:%M:%SZ)" --arg token "$completion_token" \
+        '{session_id:$session,pane_id:$pane,pane_uid:$uid,tmux_session_id:$tmux_id,server_pid:$server,state:"generating",driver:"ntm",worktree:$worktree,log_file:$log,started_at:$started,completion_token:$token,request_delivered:true}' \
         > "$state_tmp" || [[ -d "$state_file" || -L "$state_file" ]] || ! mv "$state_tmp" "$state_file"; then
-        local_driver_stop_session "$session_name" "$tmux_id"
+        ntm_review_stop_session_identity "$session_name" "$tmux_id" "$server_pid"
         return 1
     fi
 
@@ -28025,27 +28082,250 @@ ntm_driver_get_session_state() {
 
 # ntm driver: Stop a session
 ntm_driver_stop_session() {
-    local session_id="${1:-}" owned_id="" wt_path state_file
+    local session_id="${1:-}" owned_id="" server_pid="" wt_path state_file record
     [[ -n "$session_id" ]] || return 1
+    if [[ -n "${2:-}" ]]; then
+        ntm_review_control_session "$session_id" 15 "$2" ntm_review_stop_observed_turn "$session_id" "$2"
+        return $?
+    fi
     if declare -p ORCH_NTM_SESSION_IDS &>/dev/null; then
         owned_id="${ORCH_NTM_SESSION_IDS[$session_id]:-}"
+    fi
+    if declare -p ORCH_NTM_SERVER_PIDS &>/dev/null; then
+        server_pid="${ORCH_NTM_SERVER_PIDS[$session_id]:-}"
     fi
     if [[ -z "$owned_id" ]]; then
         wt_path=$(get_worktree_for_session "$session_id" 2>/dev/null || true)
         state_file="$wt_path/.ru/session.state"
         [[ -n "$wt_path" && -f "$state_file" && ! -L "$wt_path/.ru" && ! -L "$state_file" ]] || return 1
-        owned_id=$(jq -er --arg sid "$session_id" --arg wt "$wt_path" '
-            select(.driver == "ntm" and .session_id == $sid and .worktree == $wt) | .tmux_session_id
+        record=$(jq -cer --arg sid "$session_id" --arg wt "$wt_path" '
+            select(.driver == "ntm" and .session_id == $sid and .worktree == $wt) |
+            {tmux_session_id,server_pid}
         ' "$state_file" 2>/dev/null) || return 1
+        owned_id=$(printf '%s' "$record" | jq -r .tmux_session_id) || return 1
+        server_pid=$(printf '%s' "$record" | jq -r .server_pid) || return 1
     fi
-    [[ "$owned_id" =~ ^\$[0-9]+$ ]] || return 1
-    # A replaced name must never transfer ownership of the old session.
-    local_driver_stop_session "$session_id" "$owned_id"
+    ntm_review_stop_session_identity "$session_id" "$owned_id" "$server_pid"
 }
 
-# ntm driver: Interrupt/pause a session
+# Check the original server, ID and name in the same tmux request that stops
+# the session. Numeric IDs can be reused after a server restart. This native
+# guard deliberately does not relax the separate sweep session-name policy.
+ntm_review_stop_session_identity() {
+    local session_id="$1" tmux_id="$2" server_pid="$3" condition observed line rc=0
+    # shellcheck disable=SC2034 # The guarded stop needs only its command status.
+    local stop_output sweep_transport_cleanup=true deadline
+    [[ "$session_id" =~ ^[A-Za-z0-9_-]+$ && "$tmux_id" =~ ^\$[0-9]+$ &&
+       "$server_pid" =~ ^[1-9][0-9]*$ ]] || return 1
+    deadline=$(($(date +%s) + 5))
+    condition="#{&&:#{==:#{pid},$server_pid},#{&&:#{==:#{session_id},$tmux_id},#{==:#{session_name},$session_id}}}"
+    sweep_capture_transport stop_output "$deadline" 5 tmux if-shell -F -t "$tmux_id:" \
+        "$condition" "kill-session -t '$tmux_id'" >/dev/null 2>&1 || rc=$?
+    [[ "$rc" -ne 0 ]] || return 0
+    case "$rc" in 124|130|143) return "$rc" ;; esac
+    rc=0
+    sweep_capture_transport observed "$deadline" 5 sweep_cleanup_session_listing 2>/dev/null || rc=$?
+    case "$rc" in 124|130|143) return "$rc" ;; esac
+    if [[ "$rc" -ne 0 ]]; then
+        [[ "$rc" == 1 && "$observed" != *$'\n'* ]] || return 1
+        case "$observed" in
+            'no server running on /'?*|'error connecting to /'?*' (No such file or directory)') return 0 ;;
+            *) return 1 ;;
+        esac
+    fi
+    while IFS= read -r line; do
+        [[ "$line" != "$server_pid $tmux_id $session_id" ]] || return 1
+    done < <(printf '%s\n' "$observed")
+    return 0
+}
+
+# Take the turn token before the coordinator observes native activity. A
+# reply that wins the lock afterward makes that old stall observation stale.
+ntm_review_recorded_token() {
+    local session_id="$1" wt_path state_file
+    wt_path=$(get_worktree_for_session "$session_id" 2>/dev/null) || return 1
+    state_file="$wt_path/.ru/session.state"
+    [[ -n "$wt_path" && -f "$state_file" && ! -L "$wt_path/.ru" && ! -L "$state_file" ]] || return 1
+    jq -er --arg sid "$session_id" --arg wt "$wt_path" '
+        select(.driver == "ntm" and .session_id == $sid and .worktree == $wt and .request_delivered == true) |
+        .completion_token | select(type == "string" and length > 0)
+    ' "$state_file"
+}
+
+# Interrupt ownership additionally binds the server lifetime. Keep this out
+# of question fingerprints so previously queued questions retain their IDs.
+ntm_review_interrupt_binding() {
+    local session_id="$1" owned record current state_file
+    owned=$(ntm_review_question_binding "$session_id") || return 1
+    state_file="$(printf '%s' "$owned" | jq -r .worktree)/.ru/session.state"
+    record=$(jq -ceS --argjson owned "$owned" '
+        select(.driver == "ntm" and .request_delivered == true and
+               {session_id,worktree,pane_id,pane_uid,tmux_session_id,completion_token} == $owned and
+               (.server_pid | type == "string" and test("^[1-9][0-9]*$"))) |
+        $owned + {server_pid}
+    ' "$state_file") || return 1
+    ntm_review_server_identity_ok "$record" || return 1
+    current=$(jq -ceS 'select(.driver == "ntm" and .request_delivered == true) |
+        {session_id,worktree,pane_id,pane_uid,tmux_session_id,server_pid,completion_token}' "$state_file") || return 1
+    [[ "$current" == "$record" ]] || return 1
+    printf '%s\n' "$record"
+}
+
+ntm_review_server_identity_ok() {
+    local record="$1" pane_uid expected observed
+    pane_uid=$(printf '%s' "$record" | jq -r .pane_uid) || return 1
+    expected=$(printf '%s' "$record" | jq -r '[.tmux_session_id,.session_id,.pane_id,.pane_uid,.server_pid] | join(" ")') || return 1
+    observed=$(tmux display-message -p -t "$pane_uid" \
+        '#{session_id} #{session_name} #{window_index}.#{pane_index} #{pane_id} #{pid}') || return 1
+    [[ "$observed" == "$expected" ]]
+}
+
+# The whole worker runs inside one owned deadline, including live identity
+# queries and receipt inspection. A native idle no-op is confirmed readiness;
+# an empty/foreign target list or an exit-zero error envelope is not success.
+ntm_review_interrupt_owned() {
+    local session_id="$1" observed_token="${2:-}" owned current pane_uid output key rc=0
+    owned=$(ntm_review_interrupt_binding "$session_id") || return 1
+    if [[ -n "$observed_token" && "$(printf '%s' "$owned" | jq -r .completion_token)" != "$observed_token" ]]; then
+        return 75
+    fi
+    pane_uid=$(printf '%s' "$owned" | jq -r .pane_uid) || return 1
+    output=$(ntm_interrupt_session "$session_id" "$pane_uid") || rc=$?
+    # The enclosing capture keeps this receipt in a private transport artifact.
+    # Preserve refusals and partial output without printing them in the UI.
+    printf '%s\n' "$output"
+    [[ "$rc" -eq 0 ]] || return "$rc"
+    key=$(printf '%s' "$output" | jq -ers --arg sid "$session_id" '
+        select(length == 1) | .[0] |
+        select(type == "object" and .success == true and .session == $sid and
+               (.error // "") == "" and (.error_code // "") == "" and
+               (.dry_run // false) == false and (.blocked // false) == false and
+               (.timed_out // false) == false and .method == "ctrl_c" and .message_sent == false and
+               (.failed | type == "array" and length == 0) and
+               (.previous_states | type == "object" and length == 1)) |
+        (.previous_states | keys[0]) as $pane |
+        select(.previous_states[$pane].agent_type == "claude" and .ready_for_input == [$pane] and
+               (.interrupted == [$pane] or
+                (.interrupted == [] and .previous_states[$pane].state == "idle"))) | $pane
+    ') || return 1
+    # Bare indices are only unambiguous in a single-window session. Resolve
+    # the receipt through the same live inventory as native activity checks.
+    ntm_review_resolve_activity_pane "$session_id" "$key" >/dev/null || return 1
+    current=$(ntm_review_interrupt_binding "$session_id") || return 1
+    [[ "$current" == "$owned" ]]
+}
+
+# Hard recovery stops only the turn whose stall was observed, under the same
+# reply lock as Ctrl+C and /compact. Final shutdown uses the retained server
+# identity directly, including partial launches without a delivered turn.
+ntm_review_stop_observed_turn() {
+    local session_id="$1" observed_token="$2" owned tmux_id server_pid
+    owned=$(ntm_review_interrupt_binding "$session_id") || return 1
+    [[ "$(printf '%s' "$owned" | jq -r .completion_token)" == "$observed_token" ]] || return 75
+    tmux_id=$(printf '%s' "$owned" | jq -r .tmux_session_id) || return 1
+    server_pid=$(printf '%s' "$owned" | jq -r .server_pid) || return 1
+    ntm_review_stop_session_identity "$session_id" "$tmux_id" "$server_pid"
+}
+
+# Automatic compaction shares the coordinator's interruptible control owner.
+# Keep ordinary queued-answer delivery unchanged; preserve the same prior
+# reply receipt gate and completion-token protocol for this recovery prompt.
+ntm_review_compact_owned() {
+    local session_id="$1" observed_token="$2" owned state_file state_tmp token payload previous pane_uid output rc=0
+    owned=$(ntm_review_interrupt_binding "$session_id") || return 1
+    [[ "$(printf '%s' "$owned" | jq -r .completion_token)" == "$observed_token" ]] || return 75
+    state_file="$(printf '%s' "$owned" | jq -r .worktree)/.ru/session.state"
+    previous=$(jq -c '.last_reply // null' "$state_file") || return 1
+    if [[ "$previous" != null ]] && ! with_state_lock ntm_review_reply_is_recorded "$previous"; then
+        log_error "Record the previous confirmed NTM answer before compacting"
+        return 1
+    fi
+    state_tmp=$(mktemp "${state_file}.XXXXXXXX") || return 1
+    token="${state_tmp##*/}"
+    payload=$(ntm_review_prompt_with_completion /compact "$session_id" "$token") || return 1
+    pane_uid=$(printf '%s' "$owned" | jq -r .pane_uid) || return 1
+    jq -e --argjson owned "$owned" --arg token "$token" '
+        select(.driver == "ntm" and .request_delivered == true and
+               {session_id,worktree,pane_id,pane_uid,tmux_session_id,server_pid,completion_token} == $owned) |
+        .completion_token=$token | .request_delivered=false | .last_reply=null
+    ' "$state_file" > "$state_tmp" && [[ -f "$state_file" && ! -L "$state_file" ]] &&
+        mv "$state_tmp" "$state_file" || return 1
+    output=$(ntm_send_prompt "$session_id" "$payload" "$pane_uid") || rc=$?
+    printf '%s\n' "$output"
+    [[ "$rc" -eq 0 ]] || return "$rc"
+    ntm_review_server_identity_ok "$owned" || return 1
+    ntm_review_resolve_activity_pane "$session_id" "$(printf '%s' "$owned" | jq -r .pane_id)" >/dev/null || return 1
+    state_tmp=$(mktemp "${state_file}.XXXXXXXX") || return 1
+    jq -e --argjson owned "$owned" --arg token "$token" '
+        select(.driver == "ntm" and .request_delivered == false and .completion_token == $token and
+               .last_reply == null and
+               {session_id,worktree,pane_id,pane_uid,tmux_session_id,server_pid} == ($owned | del(.completion_token))) |
+        .request_delivered=true
+    ' "$state_file" > "$state_tmp" && [[ -f "$state_file" && ! -L "$state_file" ]] &&
+        mv "$state_tmp" "$state_file"
+}
+
+# Serialize Ctrl+C with answer delivery. Keep the lock in the supervisor's
+# parent so timeout/cancellation drains every owned child before releasing it.
+# Args: session, host budget, observed turn, worker function and arguments.
+ntm_review_control_session() {
+    local session_id="${1:-}" timeout="${2:-15}" observed_token="${3:-}"
+    shift 3
+    local wt_path reply_lock rc=0 control_signal="" previous_int previous_term acquired=false owner_pid=""
+    local sweep_startup_signal=""
+    # shellcheck disable=SC2034 # The worker emits no successful user output.
+    local interrupt_output
+    [[ -n "$session_id" && "$timeout" =~ ^[1-9][0-9]{0,8}$ ]] || return 1
+    [[ "${REVIEW_INTERRUPTED:-false}" != true ]] || return 143
+    wt_path=$(get_worktree_for_session "$session_id" 2>/dev/null) || return 1
+    [[ -n "$wt_path" && -d "$wt_path/.ru" && ! -L "$wt_path/.ru" ]] || return 1
+    reply_lock="$wt_path/.ru/session.reply.lock"
+    [[ ! -L "$reply_lock" && ! -L "$reply_lock/owner" ]] || return 1
+    previous_int=$(trap -p INT)
+    previous_term=$(trap -p TERM)
+    # The supervisor replays cancellation here after draining its worker.
+    # Defer the real checkpoint handler until this parent releases the lock.
+    trap 'control_signal=INT; sweep_startup_signal=INT' INT
+    trap 'control_signal=TERM; sweep_startup_signal=TERM' TERM
+    if dir_lock_try_acquire "$reply_lock"; then
+        acquired=true
+    elif [[ -f "$reply_lock/owner" ]] && IFS= read -r owner_pid < "$reply_lock/owner" &&
+         dir_lock_pid_is_dead "$owner_pid" && dir_lock_release "$reply_lock" >/dev/null 2>&1 &&
+         dir_lock_try_acquire "$reply_lock"; then
+        acquired=true
+    else
+        log_error "Another reply or interruption owns NTM review session: $session_id"
+        rc=1
+        if [[ -n "$observed_token" && -f "$reply_lock/owner" ]] &&
+           IFS= read -r owner_pid < "$reply_lock/owner" && [[ "$owner_pid" =~ ^[1-9][0-9]*$ ]] &&
+           ! dir_lock_pid_is_dead "$owner_pid"; then
+            rc=75
+        fi
+    fi
+    if [[ "$acquired" == true ]]; then
+        if [[ -n "$control_signal" || "${REVIEW_INTERRUPTED:-false}" == true ]]; then
+            rc=143
+        else
+            sweep_capture_transport interrupt_output 0 "$timeout" "$@" || rc=$?
+        fi
+        dir_lock_release "$reply_lock" >/dev/null 2>&1 || rc=1
+    fi
+    [[ -z "$control_signal" ]] || rc=143
+    trap - INT TERM
+    [[ -z "$previous_int" ]] || eval "$previous_int"
+    [[ -z "$previous_term" ]] || eval "$previous_term"
+    [[ -z "$control_signal" ]] || kill -s "$control_signal" "${BASHPID:-$$}"
+    return "$rc"
+}
+
+# Optional arguments: observed completion token, host budget (default 15s).
 ntm_driver_interrupt_session() {
-    ntm_interrupt_session "$1"
+    ntm_review_control_session "${1:-}" "${3:-15}" "${2:-}" ntm_review_interrupt_owned "${1:-}" "${2:-}"
+}
+
+ntm_driver_compact_session() {
+    [[ -n "${2:-}" ]] || return 1
+    ntm_review_control_session "${1:-}" "${3:-15}" "$2" ntm_review_compact_owned "$1" "$2"
 }
 
 # ntm driver: Stream events from session (polling-based)

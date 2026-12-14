@@ -1384,9 +1384,17 @@ case "${1:-}" in
             printf '%s\n' '{"success":false,"error_code":"INVALID_FLAG"}'
             exit 4
         }
+        if [[ "${NTM_NATIVE_COMPACT_BLOCK:-false}" == true ]]; then
+            printf '%s\n' "$BASHPID" > "$NTM_NATIVE_ROOT/compact.pid"
+            sleep 8
+            printf 'late compact\n' > "$NTM_NATIVE_ROOT/late-compact"
+        fi
         cat > "$NTM_NATIVE_ROOT/delivered"
         if [[ "${NTM_NATIVE_REPLACE_ON_SEND:-false}" == true ]]; then
             printf 'replacement\n' > "$NTM_NATIVE_ROOT/replaced"
+        fi
+        if [[ "${NTM_NATIVE_REPLACE_SERVER_ON_SEND:-false}" == true ]]; then
+            printf '41002\n' > "$NTM_NATIVE_ROOT/server-pid"
         fi
         if [[ -n "${NTM_NATIVE_SEND_BLOCK:-}" ]]; then
             printf 'ready\n' > "$NTM_NATIVE_SEND_BLOCK.ready"
@@ -1413,7 +1421,41 @@ case "${1:-}" in
         exit "${NTM_NATIVE_ACTIVITY_EXIT:-0}"
         ;;
     --robot-health=review-owned) printf '%s\n' '{"success":true,"session":"review-owned","alerts":[]}' ;;
-    --robot-interrupt=review-owned) printf '%s' review-owned > "$NTM_NATIVE_ROOT/interrupted" ;;
+    --robot-interrupt=review-owned)
+        if [[ "${NTM_NATIVE_INTERRUPT_BLOCK:-false}" == true ]]; then
+            printf '%s\n' "$BASHPID" > "$NTM_NATIVE_ROOT/interrupt.pid"
+            sleep 8
+            printf 'late interrupt\n' > "$NTM_NATIVE_ROOT/late-interrupt"
+        fi
+        printf '%s' review-owned > "$NTM_NATIVE_ROOT/interrupted"
+        if [[ "$#" == 1 ]]; then
+            printf '%s\n' '%101' '%102' >> "$NTM_NATIVE_ROOT/interrupted-panes"
+        elif [[ "$#" == 4 && "$2" == --panes=%101 && "$3" == --type=claude && "$4" == --timeout=10s ]]; then
+            printf '%s\n' '%101' >> "$NTM_NATIVE_ROOT/interrupted-panes"
+        else
+            printf '%s\n' '{"success":false,"error_code":"INVALID_FLAG"}'
+            exit 4
+        fi
+        if [[ "${NTM_NATIVE_REPLACE_ON_INTERRUPT:-false}" == true ]]; then
+            printf 'replacement\n' > "$NTM_NATIVE_ROOT/replaced"
+        fi
+        if [[ "${NTM_NATIVE_REPLACE_SERVER_ON_INTERRUPT:-false}" == true ]]; then
+            printf '41002\n' > "$NTM_NATIVE_ROOT/server-pid"
+        fi
+        if [[ -n "${NTM_NATIVE_INTERRUPT_REWRITE_STATE:-}" ]]; then
+            jq '.completion_token="replacement-turn"' "$NTM_NATIVE_INTERRUPT_REWRITE_STATE" > "$NTM_NATIVE_ROOT/replaced-state"
+            mv "$NTM_NATIVE_ROOT/replaced-state" "$NTM_NATIVE_INTERRUPT_REWRITE_STATE"
+        fi
+        if [[ -n "${NTM_NATIVE_INTERRUPT_JSON_FILE:-}" ]]; then
+            cat "$NTM_NATIVE_INTERRUPT_JSON_FILE"
+        else
+            jq -cn --arg key "${NTM_NATIVE_INTERRUPT_KEY:-1}" --arg mode "${NTM_NATIVE_INTERRUPT_MODE:-active}" \
+                '{success:true,session:"review-owned",method:"ctrl_c",message_sent:false,timed_out:false,failed:[],
+                  interrupted:(if $mode == "idle" then [] else [$key] end),ready_for_input:[$key],
+                  previous_states:{($key):{state:$mode,agent_type:"claude"}}}'
+        fi
+        exit "${NTM_NATIVE_INTERRUPT_EXIT:-0}"
+        ;;
     kill) printf '%s' "$2" > "$NTM_NATIVE_ROOT/stopped" ;;
     *) printf '%s\n' '{"success":false,"error_code":"INVALID_FLAG"}'; exit 4 ;;
 esac
@@ -1422,11 +1464,22 @@ NTM_NATIVE
 #!/usr/bin/env bash
 set -uo pipefail
 printf '%s\n' "$*" >> "$NTM_NATIVE_ROOT/tmux.calls"
+server_pid="${NTM_NATIVE_SERVER_PID:-41001}"
+[[ ! -f "$NTM_NATIVE_ROOT/server-pid" ]] || server_pid=$(cat "$NTM_NATIVE_ROOT/server-pid")
 case "${1:-}" in
     display-message)
+        if [[ "${NTM_NATIVE_BLOCK_OWNERSHIP:-false}" == true ]]; then
+            printf '%s\n' "$BASHPID" > "$NTM_NATIVE_ROOT/ownership.pid"
+            sleep 8
+            printf 'late ownership\n' > "$NTM_NATIVE_ROOT/late-ownership"
+        fi
         if [[ "${4:-}" == %101 ]]; then
             [[ ! -f "$NTM_NATIVE_ROOT/replaced" ]] || exit 1
-            printf '%s %s %s %s\n' '$42' "$(cat "$NTM_NATIVE_ROOT/session")" '0.1' '%101'
+            if [[ "${5:-}" == *'#{pid}'* ]]; then
+                printf '%s %s %s %s %s\n' '$42' "$(cat "$NTM_NATIVE_ROOT/session")" '0.1' '%101' "$server_pid"
+            else
+                printf '%s %s %s %s\n' '$42' "$(cat "$NTM_NATIVE_ROOT/session")" '0.1' '%101'
+            fi
         elif [[ -f "$NTM_NATIVE_ROOT/replaced" ]]; then printf '%s\n' '$43';
         else printf '%s\n' '$42'; fi
         ;;
@@ -1454,8 +1507,18 @@ case "${1:-}" in
         [[ ! -f "$NTM_NATIVE_ROOT/replaced" ]] || exit 1
         printf '%s' review-owned > "$NTM_NATIVE_ROOT/stopped"
         ;;
+    if-shell)
+        [[ "$2" == -F && "$3" == -t && "$4" == '$42:' ]] || exit 2
+        [[ "${NTM_NATIVE_STOP_REFUSE:-false}" != true ]] || exit 2
+        if [[ ! -f "$NTM_NATIVE_ROOT/replaced" && "$5" == *"#{pid},$server_pid}"* &&
+              "$5" == *'#{session_id},$42'* && "$5" == *'#{session_name},review-owned'* ]]; then
+            printf '%s' review-owned > "$NTM_NATIVE_ROOT/stopped"
+        fi
+        ;;
     list-sessions)
-        if [[ -f "$NTM_NATIVE_ROOT/replaced" ]]; then printf '%s\n' '$43';
+        if [[ "${3:-}" == '#{pid} #{session_id} #{session_name}' ]]; then
+            [[ -f "$NTM_NATIVE_ROOT/stopped" ]] || printf '%s %s %s\n' "$server_pid" '$42' review-owned
+        elif [[ -f "$NTM_NATIVE_ROOT/replaced" ]]; then printf '%s\n' '$43';
         elif [[ ! -f "$NTM_NATIVE_ROOT/stopped" ]]; then printf '%s\n' '$42'; fi
         ;;
     send-keys) printf 'fallback submission\n' >> "$NTM_NATIVE_ROOT/fallback" ;;
@@ -1646,6 +1709,367 @@ prepare_native_review_completion_fixture() {
     ntm_driver_start_session "$worktree" review-owned 'Finish the review' > "$fixture_dir/start.json" || return 1
     printf '%s\n' '{"success":true,"session":"review-owned","agents":[{"pane":"1","agent_type":"claude","state":"WAITING","velocity":0,"confidence":1}]}' > "$NTM_NATIVE_ACTIVITY_JSON_FILE"
     printf '%s\n' '{"questions":[],"items":[]}' > "$worktree/.ru/review-plan.json"
+}
+
+test_ntm_review_interrupt_targets_owned_pane() {
+    (
+        reset_subshell_counters
+        local fixture_dir worktree binding mode token
+        fixture_dir=$(create_native_review_ntm_fixture) || exit 1
+        local PATH="$fixture_dir:$PATH" NTM_NATIVE_ROOT="$fixture_dir" RU_STATE_DIR="$fixture_dir/state"
+        local REVIEW_RUN_ID=native-review NTM_NATIVE_ACTIVITY_JSON_FILE="$fixture_dir/activity.json"
+        local NTM_NATIVE_INTERRUPT_MODE=active
+        export PATH NTM_NATIVE_ROOT NTM_NATIVE_ACTIVITY_JSON_FILE NTM_NATIVE_INTERRUPT_MODE
+        worktree="$fixture_dir/worktree"
+        prepare_native_review_completion_fixture "$fixture_dir" || exit 1
+        assert_equals 41001 "$(jq -r .server_pid "$worktree/.ru/session.state")" "Native startup records the server that owns the spawned pane"
+        binding=$(ntm_review_question_binding review-owned) || exit 1
+        for mode in active idle; do
+            NTM_NATIVE_INTERRUPT_MODE="$mode"
+            assert_success "$mode interruption confirms only the owned Claude pane" ntm_driver_interrupt_session review-owned
+            assert_file_not_exists "$worktree/.ru/session.reply.lock/owner" "$mode interruption releases the shared reply lock"
+            assert_equals "$binding" "$(ntm_review_question_binding review-owned)" "$mode interruption preserves the queued question fingerprint"
+        done
+        assert_equals $'%101\n%101' "$(cat "$fixture_dir/interrupted-panes")" "An unrelated agent pane receives no interrupt"
+        assert_contains "$(cat "$fixture_dir/ntm.calls")" '--robot-interrupt=review-owned --panes=%101 --type=claude --timeout=10s' "Native interrupt carries the stable pane, agent type and ready timeout"
+        assert_file_not_exists "$fixture_dir/fallback" "Native interruption never falls back to terminal send-keys"
+        token=$(jq -r .completion_token "$worktree/.ru/session.state")
+        assert_success "Confirmed automatic compaction delivers a fresh owned turn" ntm_driver_compact_session review-owned "$token"
+        assert_not_equals "$token" "$(jq -r .completion_token "$worktree/.ru/session.state")" "Compaction rotates the completion token"
+        assert_success "The compact turn is confirmed only after native delivery" jq -e '.request_delivered == true' "$worktree/.ru/session.state"
+        assert_contains "$(cat "$fixture_dir/delivered")" /compact "The native agent receives the actual compact request"
+        assert_contains "$(cat "$fixture_dir/delivered")" 'INTERACTIVE REVIEW COMPLETION:' "Compaction retains the review completion protocol"
+        assert_success "Confirmed hard recovery stops the same owned turn" ntm_driver_stop_session review-owned "$(jq -r .completion_token "$worktree/.ru/session.state")"
+        assert_file_exists "$fixture_dir/stopped" "Hard recovery stops the original owned session"
+        exit "$(get_exit_code)"
+    )
+    assert_equals 0 "$?" "Owned native interruption and already-idle confirmation preserve scope"
+}
+
+test_ntm_review_interrupt_refuses_unowned_state() {
+    local mode
+    for mode in missing-state missing-server undelivered replaced-session replaced-pane replaced-server reply-lock; do
+        (
+            reset_subshell_counters
+            local fixture_dir worktree state_file rc=0
+            fixture_dir=$(create_native_review_ntm_fixture) || exit 1
+            local PATH="$fixture_dir:$PATH" NTM_NATIVE_ROOT="$fixture_dir" RU_STATE_DIR="$fixture_dir/state"
+            local REVIEW_RUN_ID=native-review NTM_NATIVE_ACTIVITY_JSON_FILE="$fixture_dir/activity.json"
+            local NTM_NATIVE_SERVER_PID=41001 NTM_NATIVE_PANES_FILE=''
+            export PATH NTM_NATIVE_ROOT NTM_NATIVE_ACTIVITY_JSON_FILE NTM_NATIVE_SERVER_PID NTM_NATIVE_PANES_FILE
+            worktree="$fixture_dir/worktree" state_file="$fixture_dir/worktree/.ru/session.state"
+            prepare_native_review_completion_fixture "$fixture_dir" || exit 1
+            case "$mode" in
+                missing-state) mv "$state_file" "$fixture_dir/retained-state" ;;
+                missing-server) jq 'del(.server_pid)' "$state_file" > "$fixture_dir/changed-state"; mv "$fixture_dir/changed-state" "$state_file" ;;
+                undelivered) jq '.request_delivered=false' "$state_file" > "$fixture_dir/changed-state"; mv "$fixture_dir/changed-state" "$state_file" ;;
+                replaced-session) printf 'replacement\n' > "$fixture_dir/replaced" ;;
+                replaced-pane) NTM_NATIVE_PANES_FILE="$fixture_dir/panes"; printf '%s\n' '0.0 %100' '0.1 %201' > "$NTM_NATIVE_PANES_FILE" ;;
+                replaced-server) NTM_NATIVE_SERVER_PID=41002 ;;
+                reply-lock) dir_lock_try_acquire "$worktree/.ru/session.reply.lock" || exit 1 ;;
+            esac
+            ntm_driver_interrupt_session review-owned > "$fixture_dir/result" 2> "$fixture_dir/error" || rc=$?
+            assert_not_equals 0 "$rc" "$mode cannot authorize native interruption"
+            assert_file_not_exists "$fixture_dir/interrupted" "$mode refuses before provider actuation"
+            assert_file_not_exists "$fixture_dir/fallback" "$mode has no broad fallback"
+            [[ "$mode" != reply-lock ]] || dir_lock_release "$worktree/.ru/session.reply.lock"
+            exit "$(get_exit_code)"
+        )
+        assert_equals 0 "$?" "$mode native interrupt ownership is enforced"
+    done
+}
+
+test_ntm_review_interrupt_rejects_unconfirmed_receipts() {
+    (
+        reset_subshell_counters
+        local fixture_dir worktree mutation rc
+        fixture_dir=$(create_native_review_ntm_fixture) || exit 1
+        local PATH="$fixture_dir:$PATH" NTM_NATIVE_ROOT="$fixture_dir" RU_STATE_DIR="$fixture_dir/state"
+        local REVIEW_RUN_ID=native-review NTM_NATIVE_ACTIVITY_JSON_FILE="$fixture_dir/activity.json"
+        local NTM_NATIVE_INTERRUPT_JSON_FILE="$fixture_dir/interrupt.json" NTM_NATIVE_INTERRUPT_EXIT=0
+        export PATH NTM_NATIVE_ROOT NTM_NATIVE_ACTIVITY_JSON_FILE NTM_NATIVE_INTERRUPT_JSON_FILE NTM_NATIVE_INTERRUPT_EXIT
+        worktree="$fixture_dir/worktree"
+        prepare_native_review_completion_fixture "$fixture_dir" || exit 1
+        printf '%s\n' '{"success":true,"session":"review-owned","method":"ctrl_c","message_sent":false,"timed_out":false,"failed":[],"interrupted":["1"],"ready_for_input":["1"],"previous_states":{"1":{"state":"active","agent_type":"claude"}}}' > "$fixture_dir/valid-interrupt.json"
+        for mutation in '.success=false' '.session="foreign"' '.dry_run=true' '.blocked=true' '.timed_out=true' \
+            '.failed=[{pane:"1",reason:"refused"}]' '.interrupted=["2"]' '.ready_for_input=[]' \
+            '.previous_states["2"]={state:"active",agent_type:"codex"}' '.method="ctrl_c_then_send"' \
+            '.message_sent=true' '.interrupted=[]' '.previous_states["1"].agent_type="user"' \
+            '.ready_for_input=["1","1"]'; do
+            jq "$mutation" "$fixture_dir/valid-interrupt.json" > "$NTM_NATIVE_INTERRUPT_JSON_FILE"
+            rc=0
+            ntm_driver_interrupt_session review-owned >/dev/null 2>&1 || rc=$?
+            assert_not_equals 0 "$rc" "An unconfirmed receipt is refused: $mutation"
+            assert_file_not_exists "$worktree/.ru/session.reply.lock/owner" "Receipt refusal releases the reply lock"
+        done
+        printf 'not JSON\n' > "$NTM_NATIVE_INTERRUPT_JSON_FILE"
+        assert_fails "Malformed native interrupt output is not confirmation" ntm_driver_interrupt_session review-owned
+        cat "$fixture_dir/valid-interrupt.json" "$fixture_dir/valid-interrupt.json" > "$NTM_NATIVE_INTERRUPT_JSON_FILE"
+        assert_fails "Multiple native envelopes are not confirmation" ntm_driver_interrupt_session review-owned
+        cp "$fixture_dir/valid-interrupt.json" "$NTM_NATIVE_INTERRUPT_JSON_FILE"
+        NTM_NATIVE_INTERRUPT_EXIT=7
+        assert_fails "A successful-looking receipt with failed transport is not confirmation" ntm_driver_interrupt_session review-owned
+        exit "$(get_exit_code)"
+    )
+    assert_equals 0 "$?" "Native interrupt receipts cannot confirm foreign or uncertain actions"
+}
+
+test_ntm_review_interrupt_stall_failure_reaches_tick() {
+    (
+        reset_subshell_counters
+        local fixture_dir worktree rc=0
+        fixture_dir=$(create_native_review_ntm_fixture) || exit 1
+        local PATH="$fixture_dir:$PATH" NTM_NATIVE_ROOT="$fixture_dir" RU_STATE_DIR="$fixture_dir/state"
+        local REVIEW_RUN_ID=native-review NTM_NATIVE_ACTIVITY_JSON_FILE="$fixture_dir/activity.json"
+        local NTM_NATIVE_INTERRUPT_EXIT=7 LOADED_DRIVER=ntm REVIEW_NON_INTERACTIVE=true REVIEW_INTERRUPTED=false ORCH_INITIALIZED=true
+        local -A ORCH_ACTIVE_SESSIONS=([owner/repo]=review-owned) ORCH_SESSION_STATES=([review-owned]=stalled)
+        local -A SESSION_STALL_COUNTS=() SESSION_STATE_HISTORY=([review-owned]='stalled,stalled,stalled,stalled')
+        local -a ORCH_PENDING_REPOS=() ORCH_EXIT_CODES=()
+        export PATH NTM_NATIVE_ROOT NTM_NATIVE_ACTIVITY_JSON_FILE NTM_NATIVE_INTERRUPT_EXIT
+        worktree="$fixture_dir/worktree"
+        prepare_native_review_completion_fixture "$fixture_dir" || exit 1
+        printf '%s\n' '{"success":true,"session":"review-owned","agents":[{"pane":"1","agent_type":"claude","state":"STALLED","velocity":0,"confidence":1},{"pane":"2","agent_type":"codex","state":"GENERATING","velocity":10,"confidence":1}]}' > "$NTM_NATIVE_ACTIVITY_JSON_FILE"
+        _enable_ntm_driver
+        governor_update() { :; }
+        can_start_new_session() { return 1; }
+        check_review_runtime() { return 0; }
+        review_orchestration_record_failure() { ORCH_EXIT_CODES+=("$3"); }
+        sleep() {
+            case "$*" in
+                5|10) printf '%s\n' "$*" >> "$fixture_dir/recovery-sleep" ;;
+                *) command sleep "$@" ;;
+            esac
+        }
+        review_orchestration_tick || rc=$?
+        assert_equals 3 "$rc" "An unconfirmed native interrupt fails the actual orchestration tick"
+        assert_equals 3 "${ORCH_EXIT_CODES[0]:-}" "Recovery failure reaches orchestration results"
+        assert_file_not_exists "$fixture_dir/recovery-sleep" "Failed interruption cannot sleep and continue recovery"
+        assert_equals review-owned "${ORCH_ACTIVE_SESSIONS[owner/repo]:-}" "Failed recovery retains the session for guarded finalization"
+        assert_equals 1 "$(grep -c '^--robot-send=' "$fixture_dir/ntm.calls")" "Failed interruption cannot send a compact request"
+        exit "$(get_exit_code)"
+    )
+    assert_equals 0 "$?" "Native stall recovery propagates confirmed delivery failures"
+}
+
+test_ntm_review_interrupt_topology_and_postflight() {
+    local mode
+    for mode in qualified ambiguous replaced-session replaced-server changed-turn; do
+        (
+            reset_subshell_counters
+            local fixture_dir rc=0
+            fixture_dir=$(create_native_review_ntm_fixture) || exit 1
+            local PATH="$fixture_dir:$PATH" NTM_NATIVE_ROOT="$fixture_dir" RU_STATE_DIR="$fixture_dir/state"
+            local REVIEW_RUN_ID=native-review NTM_NATIVE_ACTIVITY_JSON_FILE="$fixture_dir/activity.json"
+            local NTM_NATIVE_PANES_FILE='' NTM_NATIVE_INTERRUPT_KEY=1 NTM_NATIVE_REPLACE_ON_INTERRUPT=false
+            local NTM_NATIVE_REPLACE_SERVER_ON_INTERRUPT=false NTM_NATIVE_INTERRUPT_REWRITE_STATE=''
+            export PATH NTM_NATIVE_ROOT NTM_NATIVE_ACTIVITY_JSON_FILE NTM_NATIVE_PANES_FILE NTM_NATIVE_INTERRUPT_KEY
+            export NTM_NATIVE_REPLACE_ON_INTERRUPT NTM_NATIVE_REPLACE_SERVER_ON_INTERRUPT NTM_NATIVE_INTERRUPT_REWRITE_STATE
+            prepare_native_review_completion_fixture "$fixture_dir" || exit 1
+            case "$mode" in
+                qualified|ambiguous)
+                    NTM_NATIVE_PANES_FILE="$fixture_dir/panes"
+                    printf '%s\n' '0.0 %100' '0.1 %101' '2.0 %202' > "$NTM_NATIVE_PANES_FILE"
+                    [[ "$mode" != qualified ]] || NTM_NATIVE_INTERRUPT_KEY=0.1
+                    ;;
+                replaced-session) NTM_NATIVE_REPLACE_ON_INTERRUPT=true ;;
+                replaced-server) NTM_NATIVE_REPLACE_SERVER_ON_INTERRUPT=true ;;
+                changed-turn) NTM_NATIVE_INTERRUPT_REWRITE_STATE="$fixture_dir/worktree/.ru/session.state" ;;
+            esac
+            ntm_driver_interrupt_session review-owned >/dev/null 2>&1 || rc=$?
+            if [[ "$mode" == qualified ]]; then
+                assert_equals 0 "$rc" "A window-qualified receipt maps to the recorded physical pane"
+            else
+                assert_not_equals 0 "$rc" "$mode cannot confirm the interrupted owned turn"
+            fi
+            assert_file_not_exists "$fixture_dir/worktree/.ru/session.reply.lock/owner" "$mode releases the reply lock after receipt inspection"
+            assert_equals '%101' "$(cat "$fixture_dir/interrupted-panes")" "$mode never broadens the requested pane scope"
+            exit "$(get_exit_code)"
+        )
+        assert_equals 0 "$?" "$mode native interrupt receipt and postflight checks hold"
+    done
+}
+
+test_ntm_review_interrupt_bounds_identity_and_transport() {
+    local mode
+    for mode in ownership interrupt; do
+        (
+            reset_subshell_counters
+            local fixture_dir rc=0 pid state
+            fixture_dir=$(create_native_review_ntm_fixture) || exit 1
+            local PATH="$fixture_dir:$PATH" NTM_NATIVE_ROOT="$fixture_dir" RU_STATE_DIR="$fixture_dir/state"
+            local REVIEW_RUN_ID=native-review NTM_NATIVE_ACTIVITY_JSON_FILE="$fixture_dir/activity.json"
+            local NTM_NATIVE_BLOCK_OWNERSHIP=false NTM_NATIVE_INTERRUPT_BLOCK=false
+            export PATH NTM_NATIVE_ROOT NTM_NATIVE_ACTIVITY_JSON_FILE NTM_NATIVE_BLOCK_OWNERSHIP NTM_NATIVE_INTERRUPT_BLOCK
+            prepare_native_review_completion_fixture "$fixture_dir" || exit 1
+            if [[ "$mode" == ownership ]]; then NTM_NATIVE_BLOCK_OWNERSHIP=true; else NTM_NATIVE_INTERRUPT_BLOCK=true; fi
+            ntm_driver_interrupt_session review-owned '' 1 >/dev/null 2>&1 || rc=$?
+            assert_equals 124 "$rc" "$mode blocking consumes the single host-owned interrupt budget"
+            assert_file_exists "$fixture_dir/$mode.pid" "$mode blocking reaches the real endpoint"
+            pid=$(cat "$fixture_dir/$mode.pid")
+            state=$(ps -o stat= -p "$pid" 2>/dev/null) || state=''
+            state="${state//[[:space:]]/}"
+            assert_true "[[ -z '$state' || '$state' == Z* ]]" "$mode endpoint is drained before returning"
+            assert_file_not_exists "$fixture_dir/late-$mode" "$mode cannot perform its delayed side effect"
+            assert_file_not_exists "$fixture_dir/worktree/.ru/session.reply.lock/owner" "$mode timeout releases the reply lock after drain"
+            assert_file_not_exists "$fixture_dir/interrupted" "$mode timeout cannot claim completed interruption"
+            exit "$(get_exit_code)"
+        )
+        assert_equals 0 "$?" "$mode native interruption stays bounded and leaves no active owner"
+    done
+}
+
+test_ntm_review_stall_turn_and_server_races() {
+    local mode attempt
+    for mode in new-turn new-server busy-lock; do
+        for attempt in 1 3 5; do
+            (
+                reset_subshell_counters
+                local fixture_dir rc=0
+                fixture_dir=$(create_native_review_ntm_fixture) || exit 1
+                local PATH="$fixture_dir:$PATH" NTM_NATIVE_ROOT="$fixture_dir" RU_STATE_DIR="$fixture_dir/state"
+                local REVIEW_RUN_ID=native-review NTM_NATIVE_ACTIVITY_JSON_FILE="$fixture_dir/activity.json"
+                local LOADED_DRIVER=ntm REVIEW_NON_INTERACTIVE=true REVIEW_INTERRUPTED=false ORCH_INITIALIZED=true
+                local ORCH_ITEMS_COMPLETED=0 ORCH_LOCK_FILE='' REVIEW_FINALIZING=false
+                local -A ORCH_ACTIVE_SESSIONS=([owner/repo]=review-owned) ORCH_SESSION_STATES=([review-owned]=stalled)
+                local -A SESSION_STALL_COUNTS=([review-owned]=$((attempt - 1))) SESSION_STATE_HISTORY=([review-owned]='stalled,stalled,stalled,stalled')
+                local -a ORCH_PENDING_REPOS=() ORCH_EXIT_CODES=() ORCH_COMPLETED_REPOS=() ORCH_FAILED_REPOS=() ORCH_DEFERRED_REPOS=()
+                export PATH NTM_NATIVE_ROOT NTM_NATIVE_ACTIVITY_JSON_FILE
+                prepare_native_review_completion_fixture "$fixture_dir" || exit 1
+                if [[ "$mode" == busy-lock ]]; then
+                    dir_lock_try_acquire "$fixture_dir/worktree/.ru/session.reply.lock" || exit 1
+                fi
+                printf '%s\n' '{"success":true,"session":"review-owned","agents":[{"pane":"1","agent_type":"claude","state":"STALLED","velocity":0,"confidence":1}]}' > "$NTM_NATIVE_ACTIVITY_JSON_FILE"
+                _enable_ntm_driver
+                governor_update() { :; }
+                can_start_new_session() { return 1; }
+                check_review_runtime() { return 0; }
+                review_orchestration_record_failure() { ORCH_EXIT_CODES+=("$3"); }
+                review_save_orchestration_checkpoint() { :; }
+                record_review_run() { :; }
+                sleep() { case "$*" in 5|10) printf '%s\n' "$*" >> "$fixture_dir/recovery-sleep" ;; *) command sleep "$@" ;; esac; }
+                tmux() {
+                    local native_rc=0
+                    command tmux "$@" || native_rc=$?
+                    if [[ "${1:-}" == list-panes && ! -f "$fixture_dir/observation-raced" ]]; then
+                        if [[ "$mode" == new-turn ]]; then
+                            jq '.completion_token="newly-delivered-turn"' "$fixture_dir/worktree/.ru/session.state" > "$fixture_dir/new-state"
+                            mv "$fixture_dir/new-state" "$fixture_dir/worktree/.ru/session.state"
+                        elif [[ "$mode" == new-server ]]; then
+                            printf '41002\n' > "$fixture_dir/server-pid"
+                        fi
+                        printf 'raced\n' > "$fixture_dir/observation-raced"
+                    fi
+                    return "$native_rc"
+                }
+                review_orchestration_tick || rc=$?
+                if [[ "$mode" == new-turn || "$mode" == busy-lock ]]; then
+                    assert_equals 0 "$rc" "Recovery attempt $attempt defers the newly delivered turn"
+                    assert_equals generating "${ORCH_SESSION_STATES[review-owned]}" "A new turn starts with fresh stall history"
+                    assert_equals 0 "${SESSION_STALL_COUNTS[review-owned]}" "A stale recovery does not consume the new turn's attempts"
+                    assert_equals 0 "${#ORCH_EXIT_CODES[@]}" "A stale observation does not become a failed review"
+                    if [[ "$mode" == busy-lock ]]; then
+                        assert_file_exists "$fixture_dir/worktree/.ru/session.reply.lock/owner" "Deferred recovery preserves the live reply owner's lock"
+                        dir_lock_release "$fixture_dir/worktree/.ru/session.reply.lock" || exit 1
+                    fi
+                    printf '%s\n' '{"success":true,"session":"review-owned","agents":[{"pane":"1","agent_type":"claude","state":"GENERATING","velocity":10,"confidence":1}]}' > "$NTM_NATIVE_ACTIVITY_JSON_FILE"
+                    ORCH_SESSION_STATES[review-owned]=stalled
+                    SESSION_STATE_HISTORY[review-owned]=stalled,stalled,stalled,stalled
+                    assert_success "A current generating sample prevents hysteresis from repeating recovery" review_orchestration_tick
+                else
+                    assert_equals 3 "$rc" "Recovery attempt $attempt refuses a replacement server reusing all numeric IDs"
+                    rc=0
+                    review_orchestration_finalize 3 || rc=$?
+                    assert_equals 3 "$rc" "Detected server replacement remains a failed review through finalization"
+                    assert_not_contains "$(cat "$fixture_dir/tmux.calls")" $'\nkill-session -t ' "Finalization never issues an unguarded numeric-ID kill"
+                    assert_contains "$(cat "$fixture_dir/tmux.calls")" '#{pid},41001}' "Finalization retains the original server in its atomic guard"
+                fi
+                assert_file_not_exists "$fixture_dir/interrupted" "$mode attempt $attempt delivers no stale Ctrl+C"
+                assert_file_not_exists "$fixture_dir/stopped" "$mode attempt $attempt preserves the new turn or replacement session"
+                assert_file_not_exists "$fixture_dir/recovery-sleep" "$mode attempt $attempt never advances through a recovery sleep"
+                assert_equals 1 "$(grep -c '^--robot-send=' "$fixture_dir/ntm.calls")" "$mode attempt $attempt delivers no stale compact request"
+                exit "$(get_exit_code)"
+            )
+            assert_equals 0 "$?" "$mode recovery stage $attempt preserves ownership and turn identity"
+        done
+    done
+}
+
+test_ntm_review_interrupt_coordinator_signal() {
+    local fixture_dir coordinator deadline rc elapsed pid state mode
+    for mode in interrupt compact; do
+    fixture_dir=$(create_native_review_ntm_fixture) || return 1
+    rc=0
+    (
+        local PATH="$fixture_dir:$PATH" NTM_NATIVE_ROOT="$fixture_dir" RU_STATE_DIR="$fixture_dir/state"
+        local REVIEW_RUN_ID=native-review NTM_NATIVE_ACTIVITY_JSON_FILE="$fixture_dir/activity.json"
+        local LOADED_DRIVER=ntm REVIEW_NON_INTERACTIVE=true REVIEW_INTERRUPTED=false ORCH_INITIALIZED=true
+        local REVIEW_STARTING_SESSION=false REVIEW_TRANSITIONING_SESSION=false REVIEW_FINALIZING=false
+        local -A ORCH_ACTIVE_SESSIONS=([owner/repo]=review-owned) ORCH_SESSION_STATES=([review-owned]=stalled)
+        local -A SESSION_STALL_COUNTS=() SESSION_STATE_HISTORY=([review-owned]='stalled,stalled,stalled,stalled')
+        local -a ORCH_PENDING_REPOS=() ORCH_EXIT_CODES=()
+        export PATH NTM_NATIVE_ROOT NTM_NATIVE_ACTIVITY_JSON_FILE
+        prepare_native_review_completion_fixture "$fixture_dir" || exit 1
+        printf '%s\n' '{"success":true,"session":"review-owned","agents":[{"pane":"1","agent_type":"claude","state":"STALLED","velocity":0,"confidence":1}]}' > "$NTM_NATIVE_ACTIVITY_JSON_FILE"
+        if [[ "$mode" == interrupt ]]; then
+            export NTM_NATIVE_INTERRUPT_BLOCK=true
+        else
+            export NTM_NATIVE_COMPACT_BLOCK=true
+            SESSION_STALL_COUNTS[review-owned]=2
+        fi
+        _enable_ntm_driver
+        governor_update() { :; }
+        can_start_new_session() { return 1; }
+        check_review_runtime() { return 0; }
+        review_orchestration_record_failure() { ORCH_EXIT_CODES+=("$3"); }
+        trap review_handle_interrupt INT TERM
+        printf '%s\n' "$BASHPID" > "$fixture_dir/coordinator.pid"
+        local tick_rc=0
+        review_orchestration_tick || tick_rc=$?
+        printf '%s %s\n' "$tick_rc" "$REVIEW_INTERRUPTED" > "$fixture_dir/tick-result"
+        date +%s > "$fixture_dir/finished-at"
+    ) > "$fixture_dir/coordinator.stdout" 2> "$fixture_dir/coordinator.stderr" &
+    coordinator=$!
+    deadline=$((SECONDS + 20))
+    while [[ ! -f "$fixture_dir/$mode.pid" ]] && (( SECONDS < deadline )); do command sleep 0.02; done
+    assert_file_exists "$fixture_dir/$mode.pid" "The real coordinator reaches the blocking $mode endpoint"
+    date +%s > "$fixture_dir/signaled-at"
+    kill -TERM "$coordinator" 2>/dev/null || true
+    wait "$coordinator" || rc=$?
+    assert_equals 0 "$rc" "The coordinator returns through its real review handler"
+    assert_equals "$coordinator" "$(cat "$fixture_dir/coordinator.pid")" "The signal targets the coordinator rather than its helper"
+    assert_equals '5 true' "$(cat "$fixture_dir/tick-result")" "Cancellation reaches the actual tick interruption contract"
+    elapsed=$(( $(cat "$fixture_dir/finished-at") - $(cat "$fixture_dir/signaled-at") ))
+    assert_true "(( $elapsed <= 5 ))" "Cancellation drains the endpoint before the eight-second delayed actuation"
+    pid=$(cat "$fixture_dir/$mode.pid")
+    state=$(ps -o stat= -p "$pid" 2>/dev/null) || state=''
+    state="${state//[[:space:]]/}"
+    assert_true "[[ -z '$state' || '$state' == Z* ]]" "The interrupted native endpoint is no longer live"
+    assert_file_not_exists "$fixture_dir/late-$mode" "Coordinator-only TERM prevents the delayed $mode"
+    assert_file_not_exists "$fixture_dir/worktree/.ru/session.reply.lock/owner" "Real cancellation releases the reply lock after draining"
+    done
+}
+
+test_ntm_review_partial_start_server_reuse_is_not_stopped() {
+    (
+        reset_subshell_counters
+        local fixture_dir rc=0
+        fixture_dir=$(create_native_review_ntm_fixture) || exit 1
+        local PATH="$fixture_dir:$PATH" NTM_NATIVE_ROOT="$fixture_dir"
+        local NTM_NATIVE_REPLACE_SERVER_ON_SEND=true NTM_NATIVE_SEND_REFUSE=true
+        export PATH NTM_NATIVE_ROOT NTM_NATIVE_REPLACE_SERVER_ON_SEND NTM_NATIVE_SEND_REFUSE
+        mkdir -p "$fixture_dir/worktree"
+        ntm_driver_start_session "$fixture_dir/worktree" review-owned 'Complete the review' > "$fixture_dir/result" 2> "$fixture_dir/error" || rc=$?
+        assert_equals 1 "$rc" "An unconfirmed initial prompt remains a failed launch"
+        assert_equals 41001 "${ORCH_NTM_SERVER_PIDS[review-owned]:-}" "A partial launch retains its original server ownership"
+        assert_file_not_exists "$fixture_dir/stopped" "Partial-start cleanup preserves a replacement server reusing session IDs"
+        assert_contains "$(cat "$fixture_dir/tmux.calls")" '#{pid},41001}' "Partial-start cleanup uses the original server in its atomic guard"
+        assert_success "Final cleanup also recognizes the old server is gone" ntm_driver_stop_session review-owned
+        assert_file_not_exists "$fixture_dir/stopped" "Repeated cleanup still preserves the replacement"
+        ORCH_NTM_SERVER_PIDS=()
+        assert_fails "A numeric session ID without its recorded server never authorizes a stop" ntm_driver_stop_session review-owned
+        exit "$(get_exit_code)"
+    )
+    assert_equals 0 "$?" "Partial native launch ownership survives server replacement"
 }
 
 write_native_review_completion() {
@@ -2023,7 +2447,7 @@ test_ntm_review_failed_start_preserves_replacement_session() {
     ntm_driver_start_session "$worktree" review-owned 'Finish the review' > "$fixture_dir/result" 2> "$fixture_dir/error" || rc=$?
     assert_equals 1 "$rc" "A refused startup delivery remains a failure after session replacement"
     assert_file_not_exists "$fixture_dir/stopped" "Startup cleanup preserves the replacement session"
-    assert_contains "$(cat "$fixture_dir/tmux.calls")" 'kill-session -t $42' "Cleanup targets only the original stable session ID"
+    assert_contains "$(cat "$fixture_dir/tmux.calls")" 'if-shell -F -t $42:' "Cleanup guards the original server, session name and stable ID"
     assert_not_contains "$(cat "$fixture_dir/tmux.calls")" 'kill-session -t =review-owned' "Cleanup never retargets the reused name"
     assert_success "The replacement remains alive" tmux has-session -t =review-owned
     assert_equals '$43' "$(tmux display-message -p -t =review-owned: '#{session_id}')" "The surviving session has the replacement identity"
@@ -3997,6 +4421,15 @@ run_test test_ntm_review_driver_atomic_start_and_reply
 run_test test_ntm_review_driver_refusal_preserves_session_ownership
 run_test test_ntm_review_driver_reads_native_activity_and_sessions
 run_test test_ntm_review_driver_streams_native_state_events
+run_test test_ntm_review_interrupt_targets_owned_pane
+run_test test_ntm_review_interrupt_refuses_unowned_state
+run_test test_ntm_review_interrupt_rejects_unconfirmed_receipts
+run_test test_ntm_review_interrupt_stall_failure_reaches_tick
+run_test test_ntm_review_interrupt_topology_and_postflight
+run_test test_ntm_review_interrupt_bounds_identity_and_transport
+run_test test_ntm_review_stall_turn_and_server_races
+run_test test_ntm_review_interrupt_coordinator_signal
+run_test test_ntm_review_partial_start_server_reuse_is_not_stopped
 run_test test_ntm_review_completion_requires_current_exact_artifacts
 run_test test_ntm_review_questions_use_owned_live_pane
 run_test test_ntm_review_external_confirmation_literal_roundtrip

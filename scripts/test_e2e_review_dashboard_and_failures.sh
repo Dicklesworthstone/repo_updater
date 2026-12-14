@@ -265,7 +265,10 @@ NTM
 case "$1" in
     has-session) [[ -f "$NTM_MOCK_STATE_FILE" && ! -f "$NTM_MOCK_STATE_FILE.stopped" && "${3#=}" == "$(cat "$NTM_MOCK_STATE_FILE")" ]] ;;
     display-message)
-        if [[ "$4" == %101 && "$5" == '#{session_id} #{session_name} #{window_index}.#{pane_index} #{pane_id}' ]]; then
+        if [[ "$4" == %101 && "$5" == '#{session_id} #{session_name} #{window_index}.#{pane_index} #{pane_id} #{pid}' ]]; then
+            printf '$42 %s 0.1 %%101 41001\n' "$(cat "$NTM_MOCK_STATE_FILE")"
+            exit 0
+        elif [[ "$4" == %101 && "$5" == '#{session_id} #{session_name} #{window_index}.#{pane_index} #{pane_id}' ]]; then
             printf '$42 %s 0.1 %%101\n' "$(cat "$NTM_MOCK_STATE_FILE")"
             exit 0
         fi
@@ -284,7 +287,19 @@ case "$1" in
         [[ "$3" == '$42' ]] || exit 2
         [[ "$NTM_HANDOFF_SCENARIO" != *stop-failed ]] || exit 2
         printf '%s\n' "${3#=}" > "$NTM_MOCK_STATE_FILE.stopped" ;;
-    list-sessions) echo '$42' ;;
+    if-shell)
+        [[ "$2" == -F && "$3" == -t && "$4" == '$42:' ]] || exit 2
+        [[ "$NTM_HANDOFF_SCENARIO" != *stop-failed ]] || exit 2
+        [[ "$NTM_HANDOFF_SCENARIO" != renamed || ! -f "$NTM_MOCK_STATE_FILE.final" ]] || exit 1
+        [[ "$5" == *'#{pid},41001}'* && "$5" == *'#{session_id},$42}'* &&
+           "$5" == *"#{session_name},$(cat "$NTM_MOCK_STATE_FILE")}"* ]] || exit 2
+        printf '%s\n' '$42' > "$NTM_MOCK_STATE_FILE.stopped" ;;
+    list-sessions)
+        if [[ "$3" == '#{pid} #{session_id} #{session_name}' ]]; then
+            id='$42'
+            [[ "$NTM_HANDOFF_SCENARIO" != renamed || ! -f "$NTM_MOCK_STATE_FILE.final" ]] || id='$43'
+            [[ -f "$NTM_MOCK_STATE_FILE.stopped" ]] || printf '41001 %s %s\n' "$id" "$(cat "$NTM_MOCK_STATE_FILE")"
+        else echo '$42'; fi ;;
     *) exit 2 ;;
 esac
 TMUX
@@ -1654,7 +1669,9 @@ case "${1:-}" in
         [[ "${3#=}" == "$(cat "$NATIVE_REVIEW_ROOT/session")" ]] || exit 1
         ;;
     display-message)
-        if [[ "$4" == %101 && "$5" == '#{session_id} #{session_name} #{window_index}.#{pane_index} #{pane_id}' ]]; then
+        if [[ "$4" == %101 && "$5" == '#{session_id} #{session_name} #{window_index}.#{pane_index} #{pane_id} #{pid}' ]]; then
+            printf '$42 %s 0.1 %%101 41001\n' "$(cat "$NATIVE_REVIEW_ROOT/session")"
+        elif [[ "$4" == %101 && "$5" == '#{session_id} #{session_name} #{window_index}.#{pane_index} #{pane_id}' ]]; then
             printf '$42 %s 0.1 %%101\n' "$(cat "$NATIVE_REVIEW_ROOT/session")"
         elif [[ "$4" == "=$(cat "$NATIVE_REVIEW_ROOT/session"):" && "$5" == '#{session_id}' ]]; then
             printf '$42\n'
@@ -1666,8 +1683,14 @@ case "${1:-}" in
             printf 'Should I make the focused fix?\na) Yes\nb) Skip\n'
         else printf 'Review completed.\n'; fi
         ;;
-    kill-session)
-        [[ "$#" -eq 3 && "$2" == -t && "$3" == '$42' ]] || exit 2
+    kill-session|if-shell)
+        if [[ "$1" == if-shell ]]; then
+            [[ "$#" -eq 6 && "$2" == -F && "$3" == -t && "$4" == '$42:' &&
+               "$5" == *'#{pid},41001}'* && "$5" == *'#{session_id},$42}'* &&
+               "$5" == *"#{session_name},$(cat "$NATIVE_REVIEW_ROOT/session")}"* ]] || exit 2
+        else
+            [[ "$#" -eq 3 && "$2" == -t && "$3" == '$42' ]] || exit 2
+        fi
         if [[ "$NATIVE_REVIEW_MODE" == stop-mutation ]]; then
             worktree=$(cat "$NATIVE_REVIEW_ROOT/worktree")
             jq '.items[0].notes="Edited while the completed session was stopping"' \
@@ -1705,7 +1728,9 @@ test_native_interactive_review_completion_and_questions() {
         assert_equals "$expected" "$rc" "$mode has the actual expected CLI exit code"
         assert_success "$mode emits one structured completion result" jq -e -s 'length == 1 and (.[0] | .data.repos | type == "object")' "$out"
         assert_file_exists "$NATIVE_REVIEW_ROOT/stopped" "$mode stops the owned interactive session"
-        assert_file_contains "$NATIVE_REVIEW_ROOT/tmux-calls" 'kill-session -t $42' "$mode stops the stable owned session ID"
+        local expected_stop='if-shell -F -t $42: #{&&:#{==:#{pid},41001},#{&&:#{==:#{session_id},$42},#{==:#{session_name},'
+        expected_stop+="$(cat "$NATIVE_REVIEW_ROOT/session")}}} kill-session -t '\$42'"
+        assert_file_contains "$NATIVE_REVIEW_ROOT/tmux-calls" "$expected_stop" "$mode stops only the original server, session name and stable ID"
         worktree=$(cat "$NATIVE_REVIEW_ROOT/worktree")
         run_id=$(jq -r .run_id "$worktree/.ru/review-plan.json")
         assert_equals 2 "$(git -C "$worktree" rev-list --count HEAD)" "$mode preserves the real candidate commit in its isolated worktree"

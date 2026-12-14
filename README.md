@@ -1826,6 +1826,15 @@ An idle pane, an old receipt, or an old event log cannot finish a review.
 Activity and replies must belong to the captured tmux session and stable pane
 identity, including sessions whose activity reports a bare pane index.
 
+Automatic stall recovery interrupts only the recorded Claude pane. A stale
+stall observation cannot interrupt, compact or stop a newly delivered turn.
+Recovery serializes the interrupt with replies, checks the recorded turn and tmux server
+identity, and requires NTM to confirm the selected pane is ready for input.
+Changed ownership, missing server evidence, or an unconfirmed interrupt stops
+recovery with a failure and leaves the review unfinished. Session cleanup also
+checks the captured server, session name and session ID inside its tmux stop
+request, including cleanup after a partially completed startup.
+
 ru stops the owned session once, then rechecks the final receipt, repository
 identity, and assigned review items before accepting the plan. Normal approval
 and application quality gates still apply. Questions appear in ordinary
