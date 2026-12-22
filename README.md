@@ -101,6 +101,12 @@ ru list --paths            # Repo paths (stdout)
 - Never parse human output → use `--json`
 ````
 
+### Companion skill
+
+The [ru-multi-repo-workflow skill](https://jeffreys-skills.md/skills/ru-multi-repo-workflow?utm_source=github&utm_campaign=repo_updater) on Jeffrey's Skills.md teaches Claude Code, Codex and other coding
+agents to maintain many repositories with ru: syncing, commits, and issue and PR review.
+It needs a paid subscription; ru works without it.
+
 ---
 
 ## 🎯 The Primary Use Case: Keeping Your Projects Directory in Sync
